@@ -34,6 +34,8 @@ pub struct Modo {
     /// Entrega a resposta de mídia 300 ms depois dos candidatos.
     pub atrasar_resposta: bool,
     pub engolir_resposta: bool,
+    /// Entrega a oferta 300 ms depois dos candidatos.
+    pub atrasar_oferta: bool,
 }
 
 struct Cliente {
@@ -241,12 +243,13 @@ impl Servidor {
             }
             "signal" => {
                 let resposta = v["data"]["kind"] == "answer";
+                let oferta = v["data"]["kind"] == "offer";
                 if resposta && d.modo.engolir_resposta {
                     return;
                 }
                 if let Some(c) = v["to"].as_str().and_then(|para| d.clientes.get(para)) {
                     let m = Message::text(json!({"type":"signal","from":id,"data":v["data"]}).to_string());
-                    if resposta && d.modo.atrasar_resposta {
+                    if (resposta && d.modo.atrasar_resposta) || (oferta && d.modo.atrasar_oferta) {
                         // Referência fraca: não pode manter viva uma conexão que o teste derrubou.
                         let saida = c.saida.downgrade();
                         tokio::spawn(async move {

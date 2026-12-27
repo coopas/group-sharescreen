@@ -3,7 +3,7 @@
 pub mod servidor;
 
 use prova::{
-    emissor::Ice,
+    conexao::Ice,
     encoder::{Fonte, FonteAudio},
     niveis::por_nome,
     sessao::*,
@@ -154,7 +154,7 @@ pub async fn transmitir_de(serv: &Servidor, tempos: Tempos, fonte: Fonte) -> Tra
         nome: "Prova Rust".into(),
         sala: SALA.into(),
         captcha: Arc::new(|| Box::pin(async { Ok("t".to_owned()) })),
-        tempos: tempos.clone(),
+        tempos,
     };
     let (sessao, eventos) = Sessao::abrir(c).await.unwrap();
     Transmissao::abrir(

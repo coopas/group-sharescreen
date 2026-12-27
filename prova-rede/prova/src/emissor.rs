@@ -1,9 +1,9 @@
 //! Uma conexão de envio: um canal para uma pessoa.
 
 use crate::{
-    encoder::{acertar_relogio, mostrar_erros},
+    conexao::{Conexao, Estado, Ice},
     hub::Assinatura,
-    proto::{Candidato, Midia, Papel, Sdp, Tipo},
+    proto::{Midia, Papel, Sdp, Tipo},
     sessao::Sessao,
 };
 use anyhow::{Context, Result};
@@ -11,13 +11,12 @@ use gstreamer as gst;
 use gstreamer_app as gst_app;
 use gstreamer_rtp as gst_rtp;
 use gstreamer_rtp::prelude::*;
-use gstreamer_sdp as gst_sdp;
 use gstreamer_video as gst_video;
 use gstreamer_webrtc as gst_webrtc;
 use std::{
     net::IpAddr,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed},
     },
 };
@@ -31,33 +30,8 @@ const BANDA_INICIAL: u32 = 8_000;
 const REENVIO_MS: u32 = 500;
 const BANDA_MAX: u32 = 20_000;
 
-#[derive(Clone, Default)]
-pub struct Ice {
-    pub stun: Option<String>,
-    pub turn: Vec<String>,
-    /// Só aceita caminho pelo TURN. Serve para provar que ele funciona.
-    pub so_turn: bool,
-}
-
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub enum Estado {
-    Conectando,
-    Ligado,
-    Falhou,
-}
-
-#[derive(Default)]
-struct Remoto {
-    descrito: bool,
-    /// Candidatos que chegaram antes da resposta.
-    guardados: Vec<(u32, String)>,
-}
-
 pub struct Emissor {
-    pipeline: gst::Pipeline,
-    webrtc: gst::Element,
-    remoto: Mutex<Remoto>,
-    estado: watch::Receiver<Estado>,
+    c: Conexao,
     video: Option<Arc<Assinatura>>,
     pedidos: Arc<AtomicU64>,
     banda: Arc<AtomicU32>,
@@ -73,28 +47,12 @@ impl Emissor {
         video: Option<Assinatura>,
         audio: Option<Assinatura>,
     ) -> Result<Self> {
-        gst::init()?;
-        let pipeline = gst::Pipeline::new();
-        acertar_relogio(&pipeline);
-        mostrar_erros(&pipeline, "envio");
-        let webrtc = gst::ElementFactory::make("webrtcbin")
-            .property_from_str("bundle-policy", "max-bundle")
-            .property("latency", 0u32)
-            .build()?;
-        if let Some(stun) = &ice.stun {
-            webrtc.set_property("stun-server", stun);
-        }
-        for t in &ice.turn {
-            webrtc.emit_by_name::<bool>("add-turn-server", &[t]);
-        }
-        if ice.so_turn {
-            webrtc.set_property_from_str("ice-transport-policy", "relay");
-        }
-        let banda = medir_banda(&webrtc);
-        esquecer_o_velho(&webrtc);
-        pipeline.add(&webrtc)?;
-
-        let (muda, estado) = watch::channel(Estado::Conectando);
+        let c = Conexao::nova(canal, para, Papel::Broadcaster, &s, &ice)?;
+        let (pipeline, webrtc) = (&c.pipeline, &c.webrtc);
+        // Quem envia não guarda nada esperando.
+        webrtc.set_property("latency", 0u32);
+        let banda = medir_banda(webrtc);
+        esquecer_o_velho(webrtc);
         let mut tarefas = vec![];
         let pedidos = Arc::new(AtomicU64::new(0));
         let conjunto = format!("golive-{canal}");
@@ -110,8 +68,8 @@ impl Emissor {
                  extmap-1=(string){TWCC},ssrc=(uint){ssrc}"
             );
             let entrada = trilha(
-                &pipeline,
-                &webrtc,
+                pipeline,
+                webrtc,
                 "video/x-h264,stream-format=byte-stream,alignment=au",
                 &format!("rtph264pay name=pay pt=96 ssrc={ssrc} aggregate-mode=zero-latency"),
                 &caps,
@@ -140,70 +98,32 @@ impl Emissor {
                  rtcp-fb-transport-cc=(boolean)true,extmap-1=(string){TWCC},ssrc=(uint){ssrc}"
             );
             let entrada = trilha(
-                &pipeline,
-                &webrtc,
+                pipeline,
+                webrtc,
                 &format!("audio/x-opus,rate=48000,channels={canais},channel-mapping-family=0"),
                 &format!("rtpopuspay name=pay pt=111 ssrc={ssrc}"),
                 &caps,
                 &conjunto,
             )?;
-            tarefas.push(tokio::spawn(tocar(a, entrada, estado.clone())));
+            tarefas.push(tokio::spawn(tocar(a, entrada, c.avisos())));
         }
 
-        webrtc.connect_notify(Some("connection-state"), move |w, _| {
-            use gst_webrtc::WebRTCPeerConnectionState as E;
-            let novo = match w.property::<E>("connection-state") {
-                E::Connected => Estado::Ligado,
-                E::Failed | E::Closed => Estado::Falhou,
-                _ => return,
-            };
-            let _ = muda.send(novo);
-        });
-        oferecer_uma_vez(&webrtc, canal, para, &s);
-        let (canal, para) = (canal.to_owned(), para.to_owned());
-        webrtc.connect("on-ice-candidate", false, move |v| {
-            let (linha, candidate) = (v[1].get::<u32>().ok()?, v[2].get::<String>().ok()?);
-            if !candidate.is_empty() {
-                let c = Candidato { candidate, sdp_mid: None, sdp_m_line_index: linha };
-                s.enviar(&para, Midia { candidate: Some(c), ..Midia::nova(&canal, Papel::Broadcaster, Tipo::Ice) });
-            }
-            None
-        });
-        pipeline.set_state(gst::State::Playing)?;
-        Ok(Self { pipeline, webrtc, remoto: Default::default(), estado, video, pedidos, banda, tarefas })
+        oferecer_uma_vez(webrtc, canal, para, &s);
+        c.ligar()?;
+        Ok(Self { c, video, pedidos, banda, tarefas })
     }
 
     /// Resposta ou candidato vindo de quem assiste.
     pub fn sinal(&self, m: Midia) {
-        let mut r = self.remoto.lock().unwrap();
-        match m.kind {
-            Tipo::Answer => {
-                let Some(sdp) = m.sdp.and_then(|s| gst_sdp::SDPMessage::parse_buffer(s.sdp.as_bytes()).ok()) else { return };
-                let d = gst_webrtc::WebRTCSessionDescription::new(gst_webrtc::WebRTCSDPType::Answer, sdp);
-                self.webrtc.emit_by_name::<()>("set-remote-description", &[&d, &None::<gst::Promise>]);
-                r.descrito = true;
-                for (linha, c) in r.guardados.drain(..) {
-                    self.candidato(linha, &c);
-                }
-            }
-            Tipo::Ice => {
-                let Some(c) = m.candidate.filter(|c| !c.candidate.is_empty()) else { return };
-                if r.descrito {
-                    self.candidato(c.sdp_m_line_index, &c.candidate);
-                } else {
-                    r.guardados.push((c.sdp_m_line_index, c.candidate));
-                }
-            }
+        match (m.kind, m.sdp, m.candidate) {
+            (Tipo::Answer, Some(sdp), _) => self.c.remota(gst_webrtc::WebRTCSDPType::Answer, &sdp.sdp, None),
+            (Tipo::Ice, _, Some(c)) => self.c.candidato(c),
             _ => {}
         }
     }
 
-    fn candidato(&self, linha: u32, c: &str) {
-        self.webrtc.emit_by_name::<()>("add-ice-candidate", &[&linha, &c]);
-    }
-
     pub fn estado(&self) -> Estado {
-        *self.estado.borrow()
+        self.c.estado()
     }
 
     /// Quantas vezes a pessoa perdeu imagem e pediu para recomeçar.
@@ -224,14 +144,8 @@ impl Emissor {
         }
     }
 
-    /// O endereço deste computador que a conexão usa agora.
     pub fn endereco(&self) -> Option<IpAddr> {
-        let t = self.webrtc.static_pad("sink_0")?.property::<Option<gst_webrtc::WebRTCRTPTransceiver>>("transceiver")?;
-        let par = t.sender()?.transport()?.transport()?.selected_candidate_pair()?;
-        let c = par.local()?.stats()?;
-        // Fora da rede local, o endereço do candidato é o público; o daqui vem como relacionado.
-        let daqui = if c.type_() == Some("host") { c.ipaddr() } else { c.related_address() };
-        daqui?.parse().ok()
+        self.c.endereco()
     }
 
     /// Quanto a conexão parece aguentar.
@@ -243,11 +157,6 @@ impl Emissor {
 impl Drop for Emissor {
     fn drop(&mut self) {
         self.tarefas.iter().for_each(|t| t.abort());
-        // Fechar o webrtcbin espera a rede; não pode segurar quem chamou.
-        let p = self.pipeline.clone();
-        std::thread::spawn(move || {
-            let _ = p.set_state(gst::State::Null);
-        });
     }
 }
 

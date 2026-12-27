@@ -31,7 +31,7 @@ pub struct Config {
     pub tempos: Tempos,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Copy, Clone, Debug)]
 pub struct Tempos {
     /// Sem resposta ao `register`, desiste da conexão.
     pub registro: Duration,

@@ -8,6 +8,12 @@ pub struct Nivel {
     pub kbps: u32,
 }
 
+impl Nivel {
+    pub fn nome(self) -> String {
+        format!("{}p{}", self.altura, self.fps)
+    }
+}
+
 const fn nivel(largura: u32, altura: u32, fps: u32, kbps: u32) -> Nivel {
     Nivel { largura, altura, fps, kbps }
 }

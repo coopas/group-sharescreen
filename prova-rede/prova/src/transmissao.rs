@@ -2,17 +2,18 @@
 
 use crate::{
     adaptacao::{Adaptacao, Decisao, alvo_kbps},
-    emissor::{Emissor, Estado, Ice},
+    conexao::{Estado, Ice},
+    emissor::Emissor,
     encoder::{Codificador, CodificadorAudio, Fonte, FonteAudio},
     hub::Hub,
     niveis::{Nivel, escada, por_nome},
     proto::{Ligado, Midia, Papel, Tipo},
+    rede::Rede,
     sessao::{Evento, Sessao, Tempos},
 };
 use anyhow::Result;
 use std::{
-    collections::{BTreeMap, HashSet},
-    net::IpAddr,
+    collections::BTreeMap,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering::Relaxed},
@@ -27,8 +28,6 @@ use tokio::{
 
 /// Tempos do site: ofertas espaçadas para não abrir trinta conexões no mesmo instante.
 const ENTRE_OFERTAS: Duration = Duration::from_millis(150);
-/// De quanto em quanto tempo conferir se o computador trocou de rede.
-const ENDERECOS: Duration = Duration::from_millis(500);
 const AMOSTRA: Duration = Duration::from_secs(1);
 const REFAZER_MIN: Duration = Duration::from_secs(2);
 const REFAZER_MAX: Duration = Duration::from_secs(30);
@@ -74,7 +73,7 @@ impl Transmissao {
             codificador: codificador.clone(),
             pessoas: BTreeMap::new(),
             ultima_oferta: None,
-            enderecos: (Instant::now(), enderecos()),
+            rede: Rede::nova(),
             vivos: vivos.clone(),
         };
         let tarefa = tokio::spawn(async move {
@@ -148,7 +147,7 @@ struct Sala {
     codificador: Arc<Codificador>,
     pessoas: BTreeMap<String, Quem>,
     ultima_oferta: Option<Instant>,
-    enderecos: (Instant, HashSet<IpAddr>),
+    rede: Rede,
     vivos: Arc<AtomicUsize>,
 }
 
@@ -219,13 +218,9 @@ impl Sala {
         }
     }
 
-    /// Refaz na hora as conexões presas a um endereço que sumiu: sozinhas, levariam 30 s para notar.
+    /// Refaz na hora as conexões presas a um endereço que sumiu.
     fn trocou_de_rede(&mut self, agora: Instant) {
-        if agora < self.enderecos.0 + ENDERECOS {
-            return;
-        }
-        let antes = std::mem::replace(&mut self.enderecos, (agora, enderecos())).1;
-        let sumiram: HashSet<_> = antes.difference(&self.enderecos.1).collect();
+        let sumiram = self.rede.sumiram(agora);
         if sumiram.is_empty() {
             return;
         }
@@ -281,10 +276,6 @@ impl Sala {
         self.vivos.store(self.pessoas.values().filter(|q| matches!(q.vez, Vez::Aberta(_))).count(), Relaxed);
         Ok(())
     }
-}
-
-fn enderecos() -> HashSet<IpAddr> {
-    if_addrs::get_if_addrs().unwrap_or_default().into_iter().filter(|i| !i.is_loopback()).map(|i| i.ip()).collect()
 }
 
 impl Aberta {

@@ -3,10 +3,11 @@
 use anyhow::{Context, Result, bail};
 use prova::{
     captura,
-    emissor::Ice,
+    conexao::Ice,
     encoder::{Fonte, FonteAudio},
     niveis::por_nome,
     proto::Pessoa,
+    receptor::Plateia,
     sessao::{Captcha, Config, Evento, Sessao, Tempos},
     transmissao::{self, Transmissao},
 };
@@ -15,7 +16,7 @@ use std::{collections::HashMap, process::Stdio, sync::Arc, time::Duration};
 const OFICIAL: &str = "wss://apigolive.nemtudo.me/ws";
 /// Convidado não tem direito ao TURN do Go Live; só descobre o próprio endereço.
 const STUN: &str = "stun://stun.l.google.com:19302";
-const USO: &str = "uso: prova entrar|transmitir --sala <nome> [--url <ws>] [--nome <nome>]
+const USO: &str = "uso: prova entrar|transmitir|assistir --sala <nome> [--url <ws>] [--nome <nome>]
   transmitir: [--fonte tela|teste] [--som sistema|teste|nenhum] [--nivel 1080p60] [--texto sim]";
 
 struct Opcoes {
@@ -79,6 +80,7 @@ async fn main() -> Result<()> {
     match args.next().as_deref() {
         Some("entrar") => entrar(opcoes(args)?).await,
         Some("transmitir") => transmitir(opcoes(args)?).await,
+        Some("assistir") => assistir(opcoes(args)?).await,
         _ => bail!(USO),
     }
 }
@@ -135,6 +137,34 @@ async fn transmitir(o: Opcoes) -> Result<()> {
                 s.sair().await;
                 println!("saí da sala");
                 return Ok(());
+            }
+        }
+    }
+}
+
+/// Recebe tudo o que a sala mostra e só conta: nada aparece nem toca neste computador.
+async fn assistir(o: Opcoes) -> Result<()> {
+    let (s, eventos) = Sessao::abrir(config(&o)).await?;
+    let ice = Ice { stun: Some(STUN.into()), ..Default::default() };
+    let p = Plateia::abrir(s.clone(), eventos, ice, Tempos::default());
+    let mut antes: HashMap<(String, &str), (u64, f64)> = HashMap::new();
+    let fim = tokio::signal::ctrl_c();
+    tokio::pin!(fim);
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            _ = &mut fim => {
+                s.sair().await;
+                println!("saí da sala");
+                return Ok(());
+            }
+        }
+        for x in p.pessoas().iter().filter(|x| x.aparece()) {
+            for canal in ["screen", "camera", "mic"] {
+                let Some(n) = p.numeros(&x.id, canal) else { continue };
+                let a = antes.insert((x.id.clone(), canal), (n.quadros, n.energia_audio)).unwrap_or_default();
+                let som = (n.energia_audio - a.1).max(0.0).sqrt();
+                println!("{} {canal}: {} quadros/s, largura {}, som {som:.1}", x.name, n.quadros.saturating_sub(a.0), n.largura);
             }
         }
     }

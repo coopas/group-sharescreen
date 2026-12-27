@@ -45,6 +45,50 @@ async function oferta(d) {
   sinal("answer", { sdp });
 }
 
+// --- O outro lado: a página mostra uma imagem ou abre o microfone, como quem transmite no site.
+const envia = P.get("envia");
+const envios = {};
+let midia = null;
+function produzir() {
+  const ctx = new AudioContext(), osc = ctx.createOscillator(), saida = ctx.createMediaStreamDestination();
+  osc.frequency.value = 440;
+  osc.connect(saida);
+  osc.start();
+  const faixas = saida.stream.getTracks();
+  if (envia !== "mic") {
+    const c = Object.assign(document.createElement("canvas"), { width: 1280, height: 720 }), d = c.getContext("2d");
+    let n = 0;
+    setInterval(() => { d.fillStyle = `hsl(${n % 360} 80% 50%)`; d.fillRect(0, 0, 1280, 720); d.fillStyle = "#fff"; d.fillRect((n++ * 7) % 1280, 200, 90, 300); }, 33);
+    faixas.push(...c.captureStream(30).getTracks());
+  }
+  return new MediaStream(faixas);
+}
+const estereo = (sdp) => { const pt = /a=rtpmap:(\d+) opus/i.exec(sdp)[1]; return sdp.replace(new RegExp(`(a=fmtp:${pt} [^\\r\\n]*)`), "$1;stereo=1;sprop-stereo=1"); };
+const mandar = (to, kind, extra) => manda({ type: "signal", to, data: { channel: envia, role: "broadcaster", kind, ...extra } });
+async function oferecer(id, iceRestart) {
+  midia ??= produzir();
+  if (!iceRestart) {
+    envios[id]?.close();
+    const p = envios[id] = new RTCPeerConnection({ bundlePolicy: "max-bundle" });
+    p.onicecandidate = (e) => e.candidate && envios[id] === p && mandar(id, "ice", { candidate: e.candidate.toJSON() });
+    p.guardados = [];
+    for (const f of midia.getTracks()) p.addTrack(f, midia);
+  }
+  const p = envios[id], o = await p.createOffer({ iceRestart });
+  const sdp = { type: "offer", sdp: envia === "mic" ? o.sdp : estereo(o.sdp) };
+  await p.setLocalDescription(sdp);
+  mandar(id, "offer", iceRestart ? { sdp, iceRestart: true } : { sdp });
+}
+async function deQuemAssiste(id, d) {
+  const p = envios[id];
+  if (d.kind === "resume") return oferecer(id, false);
+  if (d.kind === "answer") {
+    await p.setRemoteDescription(d.sdp);
+    for (const c of p.guardados.splice(0)) await p.addIceCandidate(c);
+  }
+  if (d.kind === "ice") p.remoteDescription ? await p.addIceCandidate(d.candidate) : p.guardados.push(d.candidate);
+}
+
 ws.onopen = () => manda({ type: "register", name: nome, role: P.get("cargo") ?? undefined });
 let fila = Promise.resolve();
 ws.onmessage = ({ data }) => {
@@ -52,6 +96,10 @@ ws.onmessage = ({ data }) => {
   if (m.type === "registered" && m.guestToken) manda({ type: "join", room: P.get("sala"), turnstileToken: "teste" });
   if (m.type === "room-state") entrei = performance.now();
   if (m.type === "teste") ordem(m);
+  if (envia && m.type === "room-state") m.peers.forEach((p) => oferecer(p.id, false));
+  if (envia && m.type === "peer-joined") oferecer(m.id, false);
+  if (envia && m.type === "signal" && m.data.channel === envia && m.data.role === "viewer")
+    fila = fila.then(() => deQuemAssiste(m.from, m.data)).catch((e) => { erro = String(e); });
   if (m.type !== "signal" || m.data.channel !== canal || m.data.role !== "broadcaster") return;
   de = m.from;
   // Em ordem: o candidato não pode passar na frente da oferta que ainda está sendo aplicada.
@@ -65,6 +113,7 @@ ws.onmessage = ({ data }) => {
 // Ordens do teste, para fazer o que uma pessoa faria.
 function ordem(m) {
   if (m.recarregar) location.reload();
+  if (m.oferecer) for (const id in envios) oferecer(id, !!m.iceRestart);
   if (m.sinal) sinal(m.sinal, m.extra || {});
 }
 
