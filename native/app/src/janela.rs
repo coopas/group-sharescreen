@@ -110,21 +110,6 @@ impl<T: Clone> Troca<T> {
     }
 }
 
-#[cfg(test)]
-mod testes {
-    use super::*;
-
-    #[test]
-    fn janela_escondida_nao_acumula_quadros() {
-        let mut t = Troca::nova();
-        t.por(0);
-        t.pintar();
-        (1..1000).for_each(|n| t.por(n));
-        assert_eq!(t.velhos, [0], "só o que foi pintado espera para sair da placa");
-        assert_eq!(t.pintar(), Some(999));
-    }
-}
-
 /// Mensagens guardadas; as mais antigas continuam no site.
 const CONVERSA_MAX: usize = 500;
 
@@ -1032,4 +1017,19 @@ fn explicar(motivo: &str) -> (String, String) {
         m => ("Não deu para continuar na sala", m),
     };
     (t.into(), x.into())
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+
+    #[test]
+    fn janela_escondida_nao_acumula_quadros() {
+        let mut t = Troca::nova();
+        t.por(0);
+        t.pintar();
+        (1..1000).for_each(|n| t.por(n));
+        assert_eq!(t.velhos, [0], "só o que foi pintado espera para sair da placa");
+        assert_eq!(t.pintar(), Some(999));
+    }
 }
