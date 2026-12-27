@@ -1,12 +1,12 @@
 //! Mostra um canal para a sala inteira: abre, refaz e fecha a conexão de cada pessoa.
 
 use crate::{
-    adaptacao::{Adaptacao, Decisao, TURN_KBPS, alvo_kbps},
+    adaptacao::{Adaptacao, Decisao, Bits, TURN_KBPS, alvo_kbps, fundo},
     conexao::{Estado, Ice},
     emissor::Emissor,
     encoder::{Codificador, CodificadorAudio, Fonte, FonteAudio},
     hub::Hub,
-    niveis::{Nivel, escada, por_nome},
+    niveis::{Codec, Nivel, escada, por_nome},
     proto::{Midia, Papel, Tipo},
     rede::Rede,
     sessao::{Evento, Sessao, Tempos},
@@ -39,6 +39,7 @@ pub struct Opcoes {
     pub som: Option<FonteAudio>,
     pub escolhido: Nivel,
     pub texto: bool,
+    pub codec: Codec,
     pub ice: Ice,
     pub tempos: Tempos,
 }
@@ -56,7 +57,7 @@ impl Transmissao {
     pub fn abrir(s: Sessao, eventos: mpsc::Receiver<Evento>, o: Opcoes) -> Result<Self> {
         let escada = if o.fonte.is_some() { escada(o.escolhido, o.texto) } else { vec![] };
         let hub = Hub::novo(escada.len());
-        let codificador = o.fonte.map(|f| Codificador::novo(f, &escada, hub.clone()).map(Arc::new)).transpose()?;
+        let codificador = o.fonte.map(|f| Codificador::com(o.codec, f, &escada, hub.clone()).map(Arc::new)).transpose()?;
         let hub_som = Hub::novo(1);
         let som = o.som.map(|f| CodificadorAudio::novo(f, o.canal != "mic", hub_som.clone()).map(Arc::new)).transpose()?;
         let (vivos, ligados) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
@@ -72,7 +73,8 @@ impl Transmissao {
             hub_som: som.is_some().then_some(hub_som),
             _som: som.clone(),
             texto: o.texto,
-            kbps: vec![],
+            codec: o.codec,
+            bits: vec![],
             codificador: codificador.clone(),
             pessoas: BTreeMap::new(),
             ultima_oferta: None,
@@ -161,8 +163,8 @@ struct Sala {
     hub_som: Option<Hub>,
     _som: Option<Arc<CodificadorAudio>>,
     texto: bool,
-    /// Bits que cada nível está usando.
-    kbps: Vec<u32>,
+    codec: Codec,
+    bits: Vec<Bits>,
     codificador: Option<Arc<Codificador>>,
     pessoas: BTreeMap<String, Quem>,
     ultima_oferta: Option<Instant>,
@@ -213,10 +215,10 @@ impl Sala {
     }
 
     fn chegou(&mut self, id: String) {
-        let (escada, texto) = (&self.escada, self.texto);
+        let (escada, texto, codec) = (&self.escada, self.texto, self.codec);
         self.pessoas.entry(id).or_insert_with(|| Quem {
             vez: Vez::Fila(Instant::now()),
-            adaptacao: Adaptacao::nova(escada.clone(), texto, Instant::now().into_std()),
+            adaptacao: Adaptacao::nova(escada.clone(), texto, codec, Instant::now().into_std()),
             pedido: escada.first().copied().unwrap_or(por_nome("1080p60").expect("nível da tabela")),
             falhas: 0,
         });
@@ -283,7 +285,7 @@ impl Sala {
                 Vez::Fila(quando) if agora >= *quando && self.ultima_oferta.is_none_or(|u| agora >= u + ENTRE_OFERTAS) => {
                     self.ultima_oferta = Some(agora);
                     let som = self.hub_som.as_ref().map(|h| h.assinar(0));
-                    let imagem = self.codificador.is_some().then(|| self.hub.assinar(q.adaptacao.decisao().nivel));
+                    let imagem = self.codificador.is_some().then(|| (self.codec, self.hub.assinar(q.adaptacao.decisao().nivel)));
                     let e = Emissor::novo(&self.canal, id, self.s.clone(), self.ice.clone(), imagem, som)?;
                     q.vez = Vez::Aberta(Aberta {
                         e,
@@ -298,13 +300,12 @@ impl Sala {
                 _ => {}
             }
         }
-        self.kbps.resize(self.escada.len(), 0);
+        self.bits.resize(self.escada.len(), Bits::novo(agora.into_std()));
         for ((n, nivel), codificador) in self.escada.iter().enumerate().zip(self.codificador.iter().cycle()) {
             codificador.ativar(n, self.hub.pessoas(n) > 0)?;
             let bandas: Vec<_> = self.pessoas.values().filter_map(|q| q.banda_em(n)).collect();
-            let alvo = alvo_kbps(*nivel, &bandas);
-            if alvo.abs_diff(self.kbps[n]) > self.kbps[n] / 10 {
-                self.kbps[n] = alvo;
+            let alvo = alvo_kbps(*nivel, self.codec, n >= fundo(&self.escada, self.texto), &bandas);
+            if self.bits[n].seguir(alvo, agora.into_std()) {
                 codificador.kbps(n, alvo);
             }
         }

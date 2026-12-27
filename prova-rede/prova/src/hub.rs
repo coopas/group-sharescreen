@@ -7,8 +7,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Meio segundo a 60 quadros: mais que isso, a pessoa já está atrasada demais.
-const FILA: usize = 30;
+/// Dois segundos a 60 quadros: o tempo de um quadro inteiro escoar numa internet fraca, com sobra.
+const FILA: usize = 120;
 /// Um quadro-chave pesa muitas vezes um comum e vai para todos do nível.
 const ESPACO: Duration = Duration::from_millis(1000);
 const ESPACO_MUITOS: Duration = Duration::from_millis(2500);
@@ -32,6 +32,10 @@ struct Pessoa {
     pausada: bool,
     espera_chave: bool,
     fila: flume::Sender<Quadro>,
+    /// O outro lado da fila, para tirar dela o que envelheceu.
+    velhos: flume::Receiver<Quadro>,
+    /// Já recebeu quadro que depende de outro. Som nunca recebe.
+    dependentes: bool,
 }
 
 impl Pessoa {
@@ -109,7 +113,7 @@ impl Hub {
             let mut d = self.tranca();
             d.proximo += 1;
             let id = d.proximo;
-            d.pessoas.push(Pessoa { id, atual: nivel, alvo: None, pausada: false, espera_chave: true, fila });
+            d.pessoas.push(Pessoa { id, atual: nivel, alvo: None, pausada: false, espera_chave: true, fila, velhos: recebe.clone(), dependentes: false });
             id
         };
         self.pedir_chave(nivel, Instant::now());
@@ -131,6 +135,11 @@ impl Hub {
                 } else if p.atual != nivel || (p.espera_chave && !q.chave) {
                     continue;
                 }
+                if q.chave && std::mem::take(&mut p.dependentes) {
+                    // Daqui dá para recomeçar: o que ainda esperava só atrasaria a pessoa.
+                    p.velhos.drain();
+                }
+                p.dependentes |= !q.chave;
                 // Fila cheia: larga este e recomeça limpo na próxima chave, sem segurar os outros.
                 p.espera_chave = p.fila.try_send(q.clone()).is_err();
             }

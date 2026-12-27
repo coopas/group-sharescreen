@@ -1,6 +1,6 @@
 //! Decide o que cada pessoa recebe conforme a internet dela. Sem relógio nem rede próprios.
 
-use crate::niveis::{Nivel, cobre, por_nome};
+use crate::niveis::{Codec, Nivel, cobre};
 use std::time::{Duration, Instant};
 
 const CARENCIA: Duration = Duration::from_secs(8);
@@ -16,6 +16,13 @@ const SUBIR: Duration = Duration::from_secs(15);
 const SUBIR_MAX: Duration = Duration::from_secs(300);
 /// O máximo que o site manda por uma conexão que passa por TURN.
 pub const TURN_KBPS: u32 = 4000;
+/// Um aumento de bits que durou isto deu certo.
+const FIRME: Duration = Duration::from_secs(60);
+const DESCER_BITS: Duration = Duration::from_secs(2);
+const SUBIR_BITS: Duration = Duration::from_secs(10);
+const SUBIR_BITS_MAX: Duration = Duration::from_secs(120);
+/// No último nível, abaixo disto não há imagem que preste.
+const MINIMO: u32 = 300;
 /// O maior valor que o site usa por conexão.
 const TETO: u32 = 6000;
 
@@ -28,6 +35,7 @@ pub struct Decisao {
 pub struct Adaptacao {
     escada: Vec<Nivel>,
     texto: bool,
+    codec: Codec,
     inicio: Instant,
     pedido: usize,
     parado: bool,
@@ -46,8 +54,9 @@ pub struct Adaptacao {
 }
 
 impl Adaptacao {
-    pub fn nova(escada: Vec<Nivel>, texto: bool, agora: Instant) -> Self {
+    pub fn nova(escada: Vec<Nivel>, texto: bool, codec: Codec, agora: Instant) -> Self {
         Self {
+            codec,
             escada,
             texto,
             inicio: agora,
@@ -78,8 +87,8 @@ impl Adaptacao {
 
     /// O TURN é pago por quem mantém o serviço; o site não passa de 1080p60 por ele.
     pub fn por_turn(&mut self, sim: bool) {
-        let teto = por_nome("1080p60").expect("nível da tabela");
-        self.rota = if sim { cobre(&self.escada, teto) } else { 0 };
+        let cabe = |n: &Nivel| n.altura <= 1080 && n.fps <= 60;
+        self.rota = if sim { self.escada.iter().position(cabe).unwrap_or(0) } else { 0 };
     }
 
     pub fn decisao(&self) -> Decisao {
@@ -105,16 +114,17 @@ impl Adaptacao {
         let nivel = self.decisao().nivel;
         let limite_tempo = if self.texto { PERDENDO_TEXTO } else { PERDENDO };
         let perdendo = perdeu && self.perda.is_some_and(|(d, _)| agora.duration_since(d) >= limite_tempo);
+        let falta = piso_kbps(self.escada[nivel], self.codec) * 5 / 6;
         self.curta = match banda_kbps {
-            Some(b) if b < self.escada[nivel].kbps / 2 && (self.curta.0 == 0 || b <= self.curta.1) => (self.curta.0 + 1, b),
-            Some(b) if b < self.escada[nivel].kbps / 2 => (1, b),
+            Some(b) if b < falta && (self.curta.0 == 0 || b <= self.curta.1) => (self.curta.0 + 1, b),
+            Some(b) if b < falta => (1, b),
             _ => (0, 0),
         };
         if perdendo || self.curta.0 >= SEM_BANDA {
             self.descer(nivel, banda_kbps, agora);
         } else if self.limite == 0
             || self.perda.is_some()
-            || banda_kbps.is_some_and(|b| !cabe(self.escada[self.limite - 1], b))
+            || banda_kbps.is_some_and(|b| !cabe(self.escada[self.limite - 1], self.codec, b))
         {
             self.folga = None;
         } else if agora.duration_since(*self.folga.get_or_insert(agora)) >= self.espera {
@@ -127,10 +137,10 @@ impl Adaptacao {
     fn descer(&mut self, nivel: usize, banda: Option<u32>, agora: Instant) {
         (self.perda, self.folga, self.curta) = (None, None, (0, 0));
         let novo = match banda {
-            Some(b) => (nivel + 1..self.escada.len()).find(|i| cabe(self.escada[*i], b)).unwrap_or(self.escada.len() - 1),
+            Some(b) => (nivel + 1..self.escada.len()).find(|i| cabe(self.escada[*i], self.codec, b)).unwrap_or(self.escada.len() - 1),
             None => nivel + 1,
         }
-        .min(self.fundo());
+        .min(fundo(&self.escada, self.texto));
         if novo <= nivel {
             return;
         }
@@ -141,16 +151,22 @@ impl Adaptacao {
         self.limite = novo;
         self.trocou = Some(agora);
     }
-
-    /// Até onde a falta de banda pode levar. Texto em 576p não se lê.
-    fn fundo(&self) -> usize {
-        let ultimo = self.escada.len() - 1;
-        if self.texto { self.escada.iter().rposition(|n| n.altura >= 720).unwrap_or(ultimo) } else { ultimo }
-    }
 }
 
-fn piso_kbps(n: Nivel) -> u32 {
-    (n.kbps * 6 / 10).min(teto_kbps(n))
+/// Até onde a falta de banda pode levar. Texto em 576p não se lê.
+pub fn fundo(escada: &[Nivel], texto: bool) -> usize {
+    let ultimo = escada.len().saturating_sub(1);
+    if texto { escada.iter().rposition(|n| n.altura >= 720).unwrap_or(ultimo) } else { ultimo }
+}
+
+/// O mínimo para o nível valer a pena. Medido na RX 7600: o H.264 dela nem obedece a menos que isto,
+/// e o AV1 com 900 kbps em 1080p60 ainda dá 39 dB em vídeo e 47 em texto.
+fn piso_kbps(n: Nivel, codec: Codec) -> u32 {
+    let parte = match codec {
+        Codec::H264 => 60,
+        Codec::Av1 => 18,
+    };
+    (n.kbps * parte / 100).min(teto_kbps(n))
 }
 
 /// O quanto usar de uma banda estimada, com folga para som e retransmissão.
@@ -158,8 +174,8 @@ fn usar(banda: u32) -> u32 {
     (banda as u64 * 85 / 100) as u32
 }
 
-fn cabe(n: Nivel, banda: u32) -> bool {
-    usar(banda) >= piso_kbps(n)
+fn cabe(n: Nivel, codec: Codec, banda: u32) -> bool {
+    usar(banda) >= piso_kbps(n, codec)
 }
 
 /// O maior valor que o site usa neste nível.
@@ -167,10 +183,42 @@ pub fn teto_kbps(n: Nivel) -> u32 {
     (2 * n.kbps).max(n.kbps * 6 / 9).min(TETO)
 }
 
-/// Bits do nível, seguindo a conexão mais fraca de quem está nele.
-pub fn alvo_kbps(n: Nivel, bandas: &[Option<u32>]) -> u32 {
-    let teto = teto_kbps(n);
-    bandas.iter().flatten().map(|b| usar(*b)).min().map_or(teto, |a| a.clamp(piso_kbps(n), teto))
+/// Bits do nível, seguindo a conexão mais fraca de quem está nele. No `ultimo` não há para onde descer,
+/// então ele segue a rede até onde der.
+pub fn alvo_kbps(n: Nivel, codec: Codec, ultimo: bool, bandas: &[Option<u32>]) -> u32 {
+    let (teto, piso) = (teto_kbps(n), piso_kbps(n, codec));
+    let piso = if ultimo { piso.min(MINIMO) } else { piso };
+    bandas.iter().flatten().map(|b| usar(*b)).min().map_or(teto, |a| a.clamp(piso, teto))
+}
+
+/// Os bits de um nível. Cada mudança custa um quadro inteiro a todos dele: só quando compensa.
+#[derive(Copy, Clone)]
+pub struct Bits {
+    pub kbps: u32,
+    desde: Instant,
+    subiu: bool,
+    espera: Duration,
+}
+
+impl Bits {
+    pub fn novo(agora: Instant) -> Self {
+        Self { kbps: 0, desde: agora, subiu: false, espera: SUBIR_BITS }
+    }
+
+    /// Aproxima do alvo e diz se mudou.
+    pub fn seguir(&mut self, alvo: u32, agora: Instant) -> bool {
+        let (atual, novo, passou) = (self.kbps as u64, alvo as u64, agora.duration_since(self.desde));
+        let desce = novo * 100 <= atual * 85 && passou >= DESCER_BITS;
+        let sobe = novo * 100 >= atual * 130 && passou >= self.espera;
+        if atual != 0 && !desce && !sobe {
+            return false;
+        }
+        if desce && self.subiu {
+            self.espera = if passou >= FIRME { SUBIR_BITS } else { (self.espera * 2).min(SUBIR_BITS_MAX) };
+        }
+        (self.kbps, self.desde, self.subiu) = (alvo, agora, atual != 0 && sobe);
+        true
+    }
 }
 
 #[cfg(test)]
@@ -191,8 +239,12 @@ mod testes {
 
     impl Cena {
         fn nova(texto: bool) -> Self {
+            Self::com(texto, Codec::H264)
+        }
+
+        fn com(texto: bool, codec: Codec) -> Self {
             let t0 = Instant::now();
-            Self { a: Adaptacao::nova(escada(n("1080p60"), texto), texto, t0), t0, s: 0 }
+            Self { a: Adaptacao::nova(escada(n("1080p60"), texto), texto, codec, t0), t0, s: 0 }
         }
 
         fn passa(&mut self, segundos: u64, banda: Option<u32>, perdeu: bool) -> usize {
@@ -307,9 +359,9 @@ mod testes {
     #[test]
     fn texto_nao_passa_de_720p_por_falta_de_banda() {
         let mut c = Cena::nova(true);
-        assert_eq!(c.passa(120, Some(100), true), 1);
+        assert_eq!(c.passa(120, Some(100), true), 2, "720p30");
         c.a.pedido(n("576p30"), false);
-        assert_eq!(c.passa(1, None, false), 2, "miniatura pedida continua valendo");
+        assert_eq!(c.passa(1, None, false), 3, "miniatura pedida continua valendo");
     }
 
     #[test]
@@ -324,7 +376,7 @@ mod testes {
     #[test]
     fn por_turn_nao_passa_de_1080p60() {
         let t0 = Instant::now();
-        let mut a = Adaptacao::nova(escada(n("1440p60"), false), false, t0);
+        let mut a = Adaptacao::nova(escada(n("1440p60"), false), false, Codec::H264, t0);
         assert_eq!(a.decisao().nivel, 0);
         a.por_turn(true);
         assert_eq!(a.decisao().nivel, 1, "1080p60");
@@ -333,6 +385,33 @@ mod testes {
         a.pedido(n("1440p60"), false);
         a.por_turn(false);
         assert_eq!(a.decisao().nivel, 0);
+    }
+
+    #[test]
+    fn por_turn_nao_passa_de_60_quadros() {
+        for texto in [false, true] {
+            let e = escada(n("1080p120"), texto);
+            let mut a = Adaptacao::nova(e.clone(), texto, Codec::H264, Instant::now());
+            a.por_turn(true);
+            let foi = e[a.decisao().nivel];
+            assert!(foi.fps <= 60 && foi.altura <= 1080, "{foi:?}");
+        }
+    }
+
+    #[test]
+    fn texto_perde_quadros_antes_de_perder_nitidez() {
+        let mut c = Cena::nova(true);
+        c.passa(20, None, false);
+        assert_eq!(c.passa(3, Some(2400), false), 1, "1080p30");
+        assert_eq!(c.passa(3, Some(1300), false), 2, "720p30");
+    }
+
+    #[test]
+    fn av1_fica_em_1080p_com_pouca_banda() {
+        for texto in [false, true] {
+            assert_eq!(Cena::com(texto, Codec::Av1).passa(60, Some(1100), false), 0);
+        }
+        assert_ne!(Cena::com(false, Codec::Av1).passa(3, Some(700), false), 0);
     }
 
     #[test]
@@ -356,9 +435,62 @@ mod testes {
     #[test]
     fn alvo_segue_o_mais_fraco() {
         let hd = n("1080p60");
-        assert_eq!(alvo_kbps(hd, &[None]), 6000);
-        assert_eq!(alvo_kbps(hd, &[None, Some(4000)]), 3400);
-        assert_eq!(alvo_kbps(hd, &[None, Some(4000), Some(2000)]), 3000, "piso");
-        assert_eq!(alvo_kbps(n("2160p60"), &[Some(2000)]), 6000, "o piso nunca passa do teto");
+        let h264 = |n, b: &[_]| alvo_kbps(n, Codec::H264, false, b);
+        assert_eq!(h264(hd, &[None]), 6000);
+        assert_eq!(h264(hd, &[None, Some(4000)]), 3400);
+        assert_eq!(h264(hd, &[None, Some(4000), Some(2000)]), 3000, "piso");
+        assert_eq!(h264(n("2160p60"), &[Some(2000)]), 6000, "o piso nunca passa do teto");
+        assert_eq!(alvo_kbps(hd, Codec::Av1, false, &[Some(1000)]), 900, "piso");
+    }
+
+    /// Bits já em `kbps`, e uma função que tenta outro alvo tantos segundos depois da última mudança.
+    fn bits(kbps: u32) -> (Bits, Instant) {
+        let t = Instant::now();
+        let mut b = Bits::novo(t);
+        assert!(b.seguir(kbps, t), "o primeiro valor vale na hora");
+        (b, t)
+    }
+
+    #[test]
+    fn bits_mudam_so_quando_compensa() {
+        let s = Duration::from_secs;
+        let muda = |de, para, depois| {
+            let (mut b, t) = bits(de);
+            b.seguir(para, t + s(depois))
+        };
+        assert!(muda(2000, 1600, 2));
+        assert!(!muda(2000, 1600, 1), "acabou de mudar");
+        assert!(!muda(2000, 1800, 60), "pouca diferença");
+        assert!(muda(1000, 1300, 10));
+        assert!(!muda(1000, 1300, 9), "subir pode esperar");
+        assert!(!muda(1000, 1200, 60), "pouca diferença");
+    }
+
+    #[test]
+    fn aumento_de_bits_que_falha_dobra_a_espera() {
+        let s = Duration::from_secs;
+        let (mut b, mut t) = bits(1000);
+        for espera in [10, 20, 40, 80, 120, 120] {
+            assert!(!b.seguir(3000, t + s(espera - 1)), "{espera}");
+            t += s(espera);
+            assert!(b.seguir(3000, t), "{espera}");
+            t += s(3);
+            assert!(b.seguir(1000, t));
+        }
+        // Um aumento que durou apaga as falhas.
+        t += s(120);
+        assert!(b.seguir(3000, t));
+        t += s(61);
+        assert!(b.seguir(1000, t));
+        assert!(b.seguir(3000, t + s(10)));
+    }
+
+    #[test]
+    fn ultimo_nivel_acompanha_a_rede() {
+        // Dali não se desce mais: mandar além do que a rede leva só congela a imagem.
+        let alvo = |b| alvo_kbps(n("576p30"), Codec::H264, true, &[Some(b)]);
+        assert_eq!(alvo(1000), 850);
+        assert_eq!(alvo(500), 425);
+        assert_eq!(alvo(100), 300);
     }
 }

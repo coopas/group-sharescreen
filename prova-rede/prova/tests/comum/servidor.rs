@@ -5,6 +5,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
+    path::PathBuf,
     sync::{Arc, Mutex, MutexGuard},
 };
 use tokio::{
@@ -36,6 +37,8 @@ pub struct Modo {
     pub engolir_resposta: bool,
     /// Entrega a oferta 300 ms depois dos candidatos.
     pub atrasar_oferta: bool,
+    /// Serve o que está aqui em `/arquivo/` e guarda ali o que a página mandar.
+    pub pasta: Option<PathBuf>,
 }
 
 struct Cliente {
@@ -282,9 +285,49 @@ impl Servidor {
         }
     }
 
+    async fn arquivo(tcp: &mut TcpStream, mut pedido: Vec<u8>, alvo: PathBuf) -> std::io::Result<()> {
+        let mut corpo = vec![];
+        if pedido.starts_with(b"POST") {
+            let fim = loop {
+                if let Some(i) = pedido.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break i + 4;
+                }
+                if tcp.read_buf(&mut pedido).await? == 0 {
+                    return Ok(());
+                }
+            };
+            let cabeca = String::from_utf8_lossy(&pedido[..fim]).to_lowercase();
+            let tamanho = cabeca.lines().find_map(|l| l.strip_prefix("content-length:")?.trim().parse::<usize>().ok()).unwrap_or(0);
+            while pedido.len() < fim + tamanho {
+                if tcp.read_buf(&mut pedido).await? == 0 {
+                    return Ok(());
+                }
+            }
+            std::fs::write(alvo, &pedido[fim..])?;
+        } else {
+            let tipo = match alvo.extension().and_then(|e| e.to_str()) {
+                Some("js") => "text/javascript",
+                Some("mp4") => "video/mp4",
+                _ => "application/octet-stream",
+            };
+            corpo = std::fs::read(alvo).unwrap_or_default();
+            tcp.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: {tipo}\r\n").as_bytes()).await?;
+            tcp.write_all(format!("content-length: {}\r\nconnection: close\r\n\r\n", corpo.len()).as_bytes()).await?;
+            return tcp.write_all(&corpo).await;
+        }
+        corpo.extend(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+        tcp.write_all(&corpo).await
+    }
+
     async fn http(&self, tcp: &mut TcpStream, caminho: &str) -> std::io::Result<()> {
-        let mut pedido = [0u8; 4096];
-        let _ = tcp.read(&mut pedido).await?;
+        let mut pedido = vec![0u8; 4096];
+        let n = tcp.read(&mut pedido).await?;
+        pedido.truncate(n);
+        let pasta = self.tranca().modo.pasta.clone();
+        let nome = caminho.split('?').next().unwrap_or_default().strip_prefix("/arquivo/");
+        if let Some(alvo) = pasta.zip(nome.filter(|n| !n.contains(".."))).map(|(p, n)| p.join(n)) {
+            return Self::arquivo(tcp, pedido, alvo).await;
+        }
         let (tipo, corpo) = match caminho.split('?').next().unwrap_or_default() {
             "/relatorio" => {
                 let d = self.tranca();

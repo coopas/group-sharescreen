@@ -45,6 +45,7 @@ async fn trinta_microfones() {
         som: Some(FonteAudio::Teste),
         escolhido: por_nome("1080p60").unwrap(),
         texto: false,
+        codec: Default::default(),
         ice: Ice::default(),
         tempos: Tempos::default(),
     };

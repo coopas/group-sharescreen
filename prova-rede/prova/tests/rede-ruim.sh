@@ -1,14 +1,16 @@
 #!/bin/sh
 # Roda um teste em uma rede de mentira, sem internet e sem tocar na rede do computador:
 #   tests/rede-ruim.sh uma_ruim_nao_estraga_a_outra
-# "boa" é livre; "ruim" passa 1,5 Mbps. O servidor atende em 10.9.9.1, que não muda nunca.
+# "boa" é livre; "ruim" passa 1,5 Mbps, ou o que estiver em RITMO. TESTE escolhe o arquivo. O servidor atende em 10.9.9.1, que não muda nunca.
 set -eu
 eu=$(realpath "$0")
 cd "$(dirname "$eu")/.."
+PERFIL=${PERFIL:-}
 if [ "${DENTRO:-}" != 1 ]; then
-    cargo test -q -p prova --test adaptacao --no-run
-    exe=$(cargo test -p prova --test adaptacao --no-run --message-format=json 2>/dev/null |
-        grep '"name":"adaptacao"' | grep -o '"executable":"[^"]*"' | tail -1 | cut -d'"' -f4)
+    t=${TESTE:-adaptacao}
+    cargo test -q -p prova $PERFIL --test "$t" --no-run
+    exe=$(cargo test -p prova $PERFIL --test "$t" --no-run --message-format=json 2>/dev/null |
+        grep "\"name\":\"$t\"" | grep -o '"executable":"[^"]*"' | tail -1 | cut -d'"' -f4)
     DENTRO=1 EXE="$exe" exec unshare -r -n -m "$eu" "$@"
 fi
 mount -t tmpfs t /run
@@ -26,5 +28,5 @@ for r in boa ruim; do
     ip -n $r route add 10.9.9.1 dev eth0
     n=$((n + 1))
 done
-tc qdisc add dev ruim0 root tbf rate 1500kbit burst 16kb latency 200ms
+tc qdisc add dev ruim0 root tbf rate "${RITMO:-1500kbit}" burst 16kb latency 200ms
 exec "$EXE" --ignored --nocapture "$@"

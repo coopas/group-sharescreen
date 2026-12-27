@@ -1,6 +1,9 @@
 use gstreamer as gst;
-use prova::{encoder::*, hub::*, niveis::por_nome};
+use prova::{encoder::*, hub::*, niveis::{Codec, por_nome}};
 use std::time::{Duration, Instant};
+
+/// A placa é uma só: codificando tudo ao mesmo tempo, nenhum teste mede nada.
+static PLACA: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Horário marcado e hora de chegada de cada quadro, no relógio comum.
 fn colher(a: &Assinatura, tempo: Duration) -> Vec<(i64, i64, bool)> {
@@ -22,6 +25,7 @@ fn no_relogio(v: &[(i64, i64, bool)], quem: &str) {
 
 #[test]
 fn horario_do_quadro_e_o_do_relogio_comum() {
+    let _so_eu = PLACA.lock().unwrap_or_else(|e| e.into_inner());
     gst::init().unwrap();
     agora();
     std::thread::sleep(Duration::from_millis(1500));
@@ -42,6 +46,7 @@ fn horario_do_quadro_e_o_do_relogio_comum() {
 
 #[test]
 fn horario_do_som_e_o_do_relogio_comum() {
+    let _so_eu = PLACA.lock().unwrap_or_else(|e| e.into_inner());
     gst::init().unwrap();
     agora();
     std::thread::sleep(Duration::from_millis(1500));
@@ -55,6 +60,7 @@ fn horario_do_som_e_o_do_relogio_comum() {
 
 #[test]
 fn tres_niveis_ao_mesmo_tempo() {
+    let _so_eu = PLACA.lock().unwrap_or_else(|e| e.into_inner());
     gst::init().unwrap();
     let escada = prova::niveis::escada(por_nome("1080p60").unwrap(), false);
     let hub = Hub::novo(escada.len());
@@ -77,6 +83,7 @@ fn tres_niveis_ao_mesmo_tempo() {
 
 #[test]
 fn nivel_baixo_que_entra_depois_tem_30_quadros() {
+    let _so_eu = PLACA.lock().unwrap_or_else(|e| e.into_inner());
     gst::init().unwrap();
     let escada = prova::niveis::escada(por_nome("1080p60").unwrap(), false);
     let hub = Hub::novo(escada.len());
@@ -97,6 +104,7 @@ fn nivel_baixo_que_entra_depois_tem_30_quadros() {
 /// Níveis ligam e desligam a chamada inteira; um ramo mal fechado derruba o programa mais tarde.
 #[test]
 fn ligar_e_desligar_muitas_vezes_fecha_limpo() {
+    let _so_eu = PLACA.lock().unwrap_or_else(|e| e.into_inner());
     gst::init().unwrap();
     let falhas = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
     let conta = falhas.clone();
@@ -120,6 +128,7 @@ fn ligar_e_desligar_muitas_vezes_fecha_limpo() {
 
 #[test]
 fn arquivo_repete_sem_parar_e_no_horario() {
+    let _so_eu = PLACA.lock().unwrap_or_else(|e| e.into_inner());
     let a = std::env::temp_dir().join(format!("prova-{}.h264", std::process::id()));
     let feito = std::process::Command::new("ffmpeg")
         .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=60:d=1", "-c:v", "libx264", "-preset", "ultrafast", "-bf", "0", "-f", "h264"])
@@ -140,4 +149,63 @@ fn arquivo_repete_sem_parar_e_no_horario() {
     assert!(v.len() > 280, "{} quadros", v.len());
     assert!(v.windows(2).all(|w| w[1].0 > w[0].0), "o horário voltou");
     no_relogio(&v, "arquivo");
+}
+
+/// O H.264 desta placa não desce de uns 2,2 Mbps em 1080p60. É por isso que o AV1 existe aqui.
+#[test]
+fn av1_obedece_a_poucos_bits_e_nao_atrasa() {
+    let _so_eu = PLACA.lock().unwrap_or_else(|e| e.into_inner());
+    gst::init().unwrap();
+    let hub = Hub::novo(1);
+    let c = Codificador::com(Codec::Av1, Fonte::Teste, &[por_nome("1080p60").unwrap()], hub.clone()).unwrap();
+    let saida = hub.assinar(0);
+    c.kbps(0, 900);
+    while c.codificados(0) == 0 {
+        c.ativar(0, true).unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    colher(&saida, Duration::from_secs(3));
+    let fila = saida.receber();
+    while fila.try_recv().is_ok() {}
+    c.pedir_chave(0);
+    let (mut bits, mut horas, mut chaves, mut atraso) = (0, vec![], 0, 0);
+    let fim = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < fim {
+        let Ok(q) = fila.recv_timeout(Duration::from_millis(200)) else { continue };
+        let t = q.dados.pts().unwrap();
+        atraso = atraso.max(agora().saturating_sub(t).mseconds());
+        bits += q.dados.size() * 8;
+        chaves += q.chave as u32;
+        horas.push(t);
+        let m = q.dados.map_readable().unwrap();
+        // Unidade temporal do AV1: começa pelo separador, que nenhum quadro H.264 tem.
+        assert_eq!(m[..2], [0x12, 0x00], "não é AV1");
+    }
+    println!("{} kbps, {} quadros, atraso até {atraso} ms", bits / 4000, horas.len());
+    assert!(bits / 4000 < 1300, "{} kbps", bits / 4000);
+    assert!(horas.len() > 220, "{} quadros", horas.len());
+    assert!(horas.is_sorted(), "quadros fora de ordem");
+    assert_eq!(chaves, 1, "uma imagem inteira, a que foi pedida");
+    assert!(atraso < 60, "{atraso} ms");
+}
+
+/// Nesta placa, mexer nos bits custa um quadro inteiro. Repetir o mesmo valor não pode custar nada.
+#[test]
+fn repetir_os_mesmos_bits_nao_gera_quadro_inteiro() {
+    let _so_eu = PLACA.lock().unwrap_or_else(|e| e.into_inner());
+    gst::init().unwrap();
+    for codec in [Codec::H264, Codec::Av1] {
+        let hub = Hub::novo(1);
+        let c = Codificador::com(codec, Fonte::Teste, &[por_nome("1080p60").unwrap()], hub.clone()).unwrap();
+        let saida = hub.assinar(0);
+        while c.codificados(0) == 0 {
+            c.ativar(0, true).unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        colher(&saida, Duration::from_secs(3));
+        c.kbps(0, 4000);
+        colher(&saida, Duration::from_secs(1));
+        c.kbps(0, 4000);
+        assert_eq!(colher(&saida, Duration::from_secs(1)).iter().filter(|q| q.2).count(), 0, "{codec:?}");
+    }
 }

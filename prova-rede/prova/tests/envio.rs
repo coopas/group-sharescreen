@@ -1,7 +1,7 @@
 mod comum;
 
-use comum::{NAV, Navegador, UM_POR_VEZ, medir, relatorio, s, servidor::Servidor, transmitir};
-use prova::sessao::Tempos;
+use comum::{NAV, Navegador, UM_POR_VEZ, medir, relatorio, s, servidor::Servidor, transmitir, transmitir_com};
+use prova::{niveis::Codec, sessao::Tempos};
 use serde_json::Value;
 use std::time::Duration;
 use tokio::time::{Instant, sleep};
@@ -109,4 +109,23 @@ async fn quem_nao_responde_e_refeito() {
     assert!(passou >= conectar + s(2) - Duration::from_millis(100), "refez cedo demais: {passou:?}");
     serv.modo(|m| m.engolir_resposta = false);
     relatorio(&serv, NAV, s(20), |r| r["quadros"].as_u64() > Some(30)).await;
+}
+
+/// 1082 linhas é o que a RX 7600 consegue em AV1; em 720p e 1440p o tamanho é exato.
+#[tokio::test(flavor = "multi_thread")]
+async fn chrome_recebe_av1_e_quem_chega_depois_tambem() {
+    let _um = UM_POR_VEZ.lock().await;
+    let serv = Servidor::abrir("127.0.0.1", 0).await.unwrap();
+    let _t = transmitir_com(&serv, Tempos::default(), |o| o.codec = Codec::Av1).await;
+    let _n = Navegador::abrir(&serv, NAV, "");
+    relatorio(&serv, NAV, s(20), |r| r["largura"] == 1920).await;
+    sleep(s(4)).await;
+    let _m = Navegador::abrir(&serv, "Outra", "");
+    relatorio(&serv, "Outra", s(10), |r| r["quadros"].as_u64() > Some(30)).await;
+    let (fps, congelado, r) = medir(&serv, NAV, s(8)).await;
+    println!("{fps:.1} quadros/s; {r}");
+    assert_eq!(r["formato"], "video/AV1");
+    assert!(matches!(r["altura"].as_u64(), Some(1080 | 1082)), "{r}");
+    assert!(fps >= 55.0, "{fps:.1} quadros/s; {r}");
+    assert_eq!(congelado, 0, "{r}");
 }

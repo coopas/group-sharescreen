@@ -65,24 +65,47 @@ function produzir() {
   }
   return new MediaStream(faixas);
 }
+// Mostra uma cena de vídeo com o controle de qualidade do próprio site (ver site.mjs).
+let controle = null;
+async function encenar() {
+  globalThis.process ??= { env: {} };
+  const novo = P.get("modo") === "novo", site = (n) => import(`/arquivo/site/${n}.js`);
+  (await site("classicSend")).setClassicSend(!novo);
+  const { PeerQualityRegistry } = await site("peerQualityController");
+  const { applyVideoCodecPreferences, choosesCodecPerConnection } = await site("videoCodecPreferences");
+  const c = Object.assign(document.createElement("video"), { src: `/arquivo/${P.get("cena")}.mp4`, muted: true });
+  await c.play();
+  const registro = new PeerQualityRegistry("screen");
+  registro.setDegradation("balanced");
+  registro.setBitrateCeiling(novo ? 6000 : 4000);
+  controle = { registro, escolhe: choosesCodecPerConnection(), preferir: applyVideoCodecPreferences };
+  return c.captureStream();
+}
+function controlar(id, p) {
+  const t = p.getTransceivers().find((t) => t.sender.track?.kind === "video");
+  controle.preferir(t, "balanced");
+  controle.registro.add(id, p, t.sender, "1080p60", 1920, 1080, controle.escolhe);
+}
 const estereo = (sdp) => { const pt = /a=rtpmap:(\d+) opus/i.exec(sdp)[1]; return sdp.replace(new RegExp(`(a=fmtp:${pt} [^\\r\\n]*)`), "$1;stereo=1;sprop-stereo=1"); };
 const mandar = (to, kind, extra) => manda({ type: "signal", to, data: { channel: envia, role: "broadcaster", kind, ...extra } });
 async function oferecer(id, iceRestart) {
-  midia ??= produzir();
+  midia ??= await (P.get("cena") ? encenar() : produzir());
   if (!iceRestart) {
     envios[id]?.close();
     const p = envios[id] = new RTCPeerConnection(CAMINHO);
     p.onicecandidate = (e) => e.candidate && envios[id] === p && mandar(id, "ice", { candidate: e.candidate.toJSON() });
     p.guardados = [];
     for (const f of midia.getTracks()) p.addTrack(f, midia);
+    if (controle) controlar(id, p);
   }
   const p = envios[id], o = await p.createOffer({ iceRestart });
-  const sdp = { type: "offer", sdp: envia === "mic" ? o.sdp : estereo(o.sdp) };
+  const sdp = { type: "offer", sdp: envia === "mic" || P.get("cena") ? o.sdp : estereo(o.sdp) };
   await p.setLocalDescription(sdp);
   mandar(id, "offer", iceRestart ? { sdp, iceRestart: true } : { sdp });
 }
 async function deQuemAssiste(id, d) {
   const p = envios[id];
+  if (d.kind === "quality") controle?.registro.get(id)?.setRequest(d.tier, !!d.idle);
   if (d.kind === "resume") return oferecer(id, false);
   if (d.kind === "answer") {
     await p.setRemoteDescription(d.sdp);
@@ -116,7 +139,47 @@ ws.onmessage = ({ data }) => {
 function ordem(m) {
   if (m.recarregar) location.reload();
   if (m.oferecer) for (const id in envios) oferecer(id, !!m.iceRestart);
+  if (m.captura) colher(m.captura);
   if (m.sinal) sinal(m.sinal, m.extra || {});
+}
+
+// Guarda uns quadros espalhados e o número de todos os que apareceram, pintado no topo da imagem.
+let colhido = null;
+function colher({ ms, quadros }) {
+  const vistos = new Set(), fotos = [], larguras = {}, ate = performance.now() + ms, passo = ms / quadros;
+  const faixa = new OffscreenCanvas(96, 4).getContext("2d", { willReadFrequently: true });
+  const ler = () => {
+    const f = v.videoHeight / 1080;
+    faixa.drawImage(v, 0, 0, 1536 * f, 64 * f, 0, 0, 96, 4);
+    const d = faixa.getImageData(0, 2, 96, 1).data, bit = (i) => d[(i * 4 + 2) * 4] > 128;
+    let n = 0;
+    for (let i = 0; i < 12; i++) { if (bit(i) === bit(i + 12)) return null; n |= bit(i) << i; }
+    return n;
+  };
+  let proxima = performance.now();
+  const olhar = async () => {
+    const t = performance.now();
+    if (t > ate) return entregar();
+    const n = ler();
+    if (n !== null) {
+      vistos.add(n);
+      larguras[v.videoWidth] = (larguras[v.videoWidth] || 0) + 1;
+      if (t >= proxima) { proxima += passo; fotos.push(createImageBitmap(v).then((b) => [n, b])); }
+    }
+    v.requestVideoFrameCallback(olhar);
+  };
+  v.requestVideoFrameCallback(olhar);
+  const entregar = async () => {
+    const tela = new OffscreenCanvas(1920, 1080), d = tela.getContext("2d");
+    d.imageSmoothingQuality = "high";
+    for (const [n, b] of await Promise.all(fotos)) {
+      // A RX 7600 só faz AV1 1080p com 1082 linhas; as duas de baixo são sobra.
+      d.drawImage(b, 0, 0, b.width, b.height === 1082 ? 1080 : b.height, 0, 0, 1920, 1080);
+      b.close();
+      await fetch(`/arquivo/quadros/${n}.png`, { method: "POST", body: await tela.convertToBlob() });
+    }
+    colhido = { vistos: vistos.size, larguras, fotos: fotos.length };
+  };
 }
 
 // Clarão e bipe no mesmo instante, uma vez por segundo.
@@ -154,10 +217,11 @@ setInterval(async () => {
     faixas: v.srcObject?.getTracks().length ?? 0,
     streams: [...new Set([...(pc?.remoteDescription?.sdp ?? "").matchAll(/msid:(\S+)/g)].map((m) => m[1]))].length,
     estereo: /stereo=1/.test(pc?.localDescription?.sdp ?? ""), energia_audio: energia,
-    quadros: 0, largura: 0, altura: 0, congelado_ms: 0, perdidos: 0, pli: 0, nack: 0, relay: false, atraso_av_ms: null, bipes: atrasos.length, imagem_ms: imagem };
-  for (const s of (await pc?.getStats())?.values() ?? []) {
+    quadros: 0, largura: 0, altura: 0, congelado_ms: 0, perdidos: 0, pli: 0, nack: 0, relay: false, atraso_av_ms: null, bipes: atrasos.length, imagem_ms: imagem, colhido };
+  const est = await pc?.getStats();
+  for (const s of est?.values() ?? []) {
     if (s.type === "inbound-rtp" && s.kind === "video") Object.assign(r, { quadros: s.framesDecoded, largura: s.frameWidth ?? 0, altura: s.frameHeight ?? 0,
-      congelado_ms: Math.round((s.totalFreezesDuration ?? 0) * 1000), perdidos: s.packetsLost, pli: s.pliCount, nack: s.nackCount, decodificador: s.decoderImplementation, pacotes: s.packetsReceived, quadros_recebidos: s.framesReceived, chaves: s.keyFramesDecoded });
+      congelado_ms: Math.round((s.totalFreezesDuration ?? 0) * 1000), perdidos: s.packetsLost, pli: s.pliCount, nack: s.nackCount, decodificador: s.decoderImplementation, pacotes: s.packetsReceived, quadros_recebidos: s.framesReceived, chaves: s.keyFramesDecoded, bytes: s.bytesReceived, formato: est.get(s.codecId)?.mimeType });
     if (s.type === "local-candidate" && s.candidateType === "relay") r.relay = true;
   }
   // O que o navegador acha da conexão quando é ele quem transmite.

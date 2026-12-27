@@ -2,7 +2,7 @@
 
 use crate::{
     hub::{Hub, Quadro},
-    niveis::{Nivel, encaixar},
+    niveis::{Codec, Nivel, encaixar},
     ritmo::Ritmo,
     saida::SONDA,
 };
@@ -145,6 +145,7 @@ struct Dentro {
     fps_fonte: u32,
     /// A fonte já vem codificada.
     so_repassa: bool,
+    codec: Codec,
     degraus: Mutex<Vec<Degrau>>,
     hub: Hub,
 }
@@ -153,6 +154,10 @@ pub struct Codificador(Arc<Dentro>);
 
 impl Codificador {
     pub fn novo(f: Fonte, escada: &[Nivel], hub: Hub) -> Result<Self> {
+        Self::com(Codec::H264, f, escada, hub)
+    }
+
+    pub fn com(codec: Codec, f: Fonte, escada: &[Nivel], hub: Hub) -> Result<Self> {
         gst::init()?;
         let maior = escada[0];
         if let Fonte::Pronta(a) = f {
@@ -197,7 +202,7 @@ impl Codificador {
         if let Some(p) = pipeline.by_name("parada").and_then(|e| e.downcast::<gst_app::AppSrc>().ok()) {
             repetir_imagem(p, maior);
         }
-        let dentro = Self::dentro(pipeline, escada, &hub)?;
+        let dentro = Self::dentro(codec, pipeline, escada, &hub)?;
         let fraco = Arc::downgrade(&dentro);
         hub.ao_pedir_chave(Box::new(move |n| {
             if let Some(d) = fraco.upgrade() {
@@ -228,7 +233,7 @@ impl Codificador {
             }
             gst::PadProbeReturn::Ok
         });
-        let mut dentro = Self::dentro(pipeline, escada, &hub)?;
+        let mut dentro = Self::dentro(Codec::H264, pipeline, escada, &hub)?;
         Arc::get_mut(&mut dentro).expect("acabou de nascer").so_repassa = true;
         let saida = dentro.pipeline.by_name("saida").and_then(|e| e.downcast::<gst_app::AppSink>().ok()).context("saída")?;
         saida.set_callbacks(publicar_em(hub, 0, dentro.degraus.lock().unwrap()[0].codificados.clone()));
@@ -236,11 +241,12 @@ impl Codificador {
         Ok(Self(dentro))
     }
 
-    fn dentro(pipeline: gst::Pipeline, escada: &[Nivel], hub: &Hub) -> Result<Arc<Dentro>> {
+    fn dentro(codec: Codec, pipeline: gst::Pipeline, escada: &[Nivel], hub: &Hub) -> Result<Arc<Dentro>> {
         Ok(Arc::new(Dentro {
             tee: pipeline.by_name("t").context("tee")?,
             pipeline,
             so_repassa: false,
+            codec,
             fps_fonte: escada[0].fps,
             degraus: Mutex::new(
                 escada.iter().map(|n| Degrau { vez: 0, aquecido: false, nivel: *n, kbps: n.kbps, ramo: None, codificados: Default::default() }).collect(),
@@ -274,8 +280,9 @@ impl Codificador {
 
     pub fn kbps(&self, nivel: usize, v: u32) {
         let g = &mut self.0.degraus.lock().unwrap()[nivel];
-        g.kbps = v;
-        if let Some(r) = g.ramo.as_ref().filter(|_| g.aquecido) {
+        let mudou = std::mem::replace(&mut g.kbps, v) != v;
+        // Nesta placa, até repetir o valor custa um quadro inteiro.
+        if let Some(r) = g.ramo.as_ref().filter(|_| g.aquecido && mudou) {
             r.enc.set_property("bitrate", v);
         }
     }
@@ -306,16 +313,26 @@ impl Dentro {
     fn ligar(&self, i: usize, g: &Degrau, fonte: (u32, u32)) -> Result<Ramo> {
         let n = g.nivel;
         let (largura, altura) = encaixar(fonte, n);
+        let kbps = g.kbps.min(KBPS_INICIAL);
+        let codificar = match self.codec {
+            Codec::H264 => format!(
+                "vah264enc name=enc target-usage={ESFORCO} rate-control=cbr b-frames=0 key-int-max=600 bitrate={kbps} \
+                 ! video/x-h264,profile=constrained-baseline ! h264parse config-interval=-1 ! {}",
+                self.codec.formato()
+            ),
+            // Nível 1: sem isto o codificador pode esperar quadros futuros, e a imagem atrasa.
+            Codec::Av1 => format!(
+                "vaav1enc name=enc hierarchical-level=1 rate-control=cbr key-int-max=600 bitrate={kbps} ! av1parse ! {}",
+                self.codec.formato()
+            ),
+        };
         let bin = gst::parse::bin_from_description(
             &format!(
                 "queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream \
                  ! capssetter caps=video/x-raw,framerate={}/1 ! vapostproc \
                  ! video/x-raw(memory:VAMemory),format=NV12,width={largura},height={altura} \
-                 ! vah264enc name=enc target-usage={ESFORCO} rate-control=cbr b-frames=0 key-int-max=600 bitrate={} \
-                 ! video/x-h264,profile=constrained-baseline ! h264parse config-interval=-1 \
-                 ! video/x-h264,stream-format=byte-stream,alignment=au ! appsink name=saida sync=false max-buffers=4",
+                 ! {codificar} ! appsink name=saida sync=false max-buffers=4",
                 n.fps,
-                g.kbps.min(KBPS_INICIAL),
             ),
             true,
         )?;
@@ -374,7 +391,9 @@ fn aquecer(d: Weak<Dentro>, nivel: usize, vez: u64) {
         let Some(d) = d.upgrade() else { return };
         let g = &mut d.degraus.lock().unwrap()[nivel];
         if let Some(r) = g.ramo.as_ref().filter(|_| g.vez == vez) {
-            r.enc.set_property("bitrate", g.kbps);
+            if g.kbps > KBPS_INICIAL {
+                r.enc.set_property("bitrate", g.kbps);
+            }
             g.aquecido = true;
         }
     });

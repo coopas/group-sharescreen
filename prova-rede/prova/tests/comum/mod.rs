@@ -80,6 +80,13 @@ impl Navegador {
         Self::chrome(c, "10.9.9.1", s, nome, "")
     }
 
+    /// Fora dos espaços de rede, mas dentro de `rede-ruim.sh`.
+    pub fn abrir_no_meio(s: &Servidor, nome: &str, extra: &str) -> Self {
+        let mut c = Command::new("google-chrome-stable");
+        c.arg("--no-sandbox");
+        Self::chrome(c, "127.0.0.1", s, nome, extra)
+    }
+
     fn chrome(mut comando: Command, host: &str, s: &Servidor, nome: &str, extra: &str) -> Self {
         static N: AtomicU32 = AtomicU32::new(0);
         let perfil = std::env::temp_dir().join(format!("prova-chrome-{}-{}", std::process::id(), N.fetch_add(1, SeqCst)));
@@ -167,6 +174,7 @@ pub async fn transmitir_com(serv: &Servidor, tempos: Tempos, muda: impl FnOnce(&
         som: Some(FonteAudio::Teste),
         escolhido: por_nome("1080p60").unwrap(),
         texto: false,
+        codec: Default::default(),
         ice: Ice::default(),
         tempos,
     };

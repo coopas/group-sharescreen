@@ -3,6 +3,7 @@ pub mod captura;
 pub mod conexao;
 pub mod emissor;
 pub mod encoder;
+mod espaco;
 pub mod hub;
 pub mod medidor;
 pub mod niveis;

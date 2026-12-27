@@ -48,6 +48,7 @@ async fn main() -> Result<()> {
                 som,
                 escolhido: por_nome(nivel).expect("nível da tabela"),
                 texto: false,
+                codec: Default::default(),
                 ice: Ice::default(),
                 tempos: Tempos::default(),
             };

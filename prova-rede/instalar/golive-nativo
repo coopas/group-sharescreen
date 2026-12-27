@@ -1,0 +1,60 @@
+#!/bin/bash
+# Janelas simples em volta do programa de prova, até existir a interface de verdade.
+set -uo pipefail
+aqui=${GOLIVE_NATIVO:-$HOME/.local/lib/golive-nativo}
+conf=${XDG_CONFIG_HOME:-$HOME/.config}/golive-nativo
+log=${XDG_STATE_HOME:-$HOME/.local/state}/golive-nativo/ultima.log
+umask 077; mkdir -p "$conf" "${log%/*}"
+titulo="Go Live nativo (teste)"
+# Marca exigida pela licença do Go Live: aparece em todas as janelas e não pode sair daqui.
+marca='<br><br><hr>Você está usando uma modificação do Go Live. <a href="https://golive.nemtudo.me/?utm_source=golive_fork&utm_medium=fork&utm_campaign=golive_fork">Ir para o Go Live original</a>'
+d() { kdialog --title "$titulo" --icon golive-nativo "$@"; }
+
+{ read -r sala; read -r nome; } 2>/dev/null < "$conf/ultima" || true
+sala=$(d --inputbox "Cole o link ou o código da sala. Os amigos entram pelo site.$marca" "${sala:-}") || exit 0
+sala=${sala##*/watch/}; sala=${sala%%[?#]*}; sala=${sala//[[:space:]]/}; sala=${sala%/}
+[ -n "$sala" ] || { d --sorry "Faltou a sala.$marca"; exit 1; }
+nome=$(d --inputbox "Seu nome na sala$marca" "${nome:-$USER}") || exit 0
+printf '%s\n%s\n' "$sala" "$nome" > "$conf/ultima"
+
+while :; do
+  o=$(d --separate-output --checklist "O que você quer fazer?$marca" \
+    tela "Mostrar minha tela" on \
+    som "Mandar também o som do computador" off \
+    voz "Abrir o microfone e ouvir a sala (use fone de ouvido)" off \
+    texto "Vou mostrar texto ou código" off \
+    av1 "Minha internet é fraca: usar AV1 (aparelho antigo pode não ver)" off) || exit 0
+  tem() { grep -qx "$1" <<< "$o"; }
+  if tem som && tem voz; then
+    d --sorry "Escolha o som do computador <b>ou</b> a voz. Juntos, seus amigos ouviriam a si mesmos de volta.$marca"
+  elif ! tem tela && ! tem voz; then
+    d --sorry "Marque a tela, a voz ou as duas.$marca"
+  else break; fi
+done
+a=(--sala "$sala" --nome "$nome" --fonte nenhuma)
+tem tela && a=(--sala "$sala" --nome "$nome" --fonte tela)
+tem tela && tem som && a+=(--som sistema)
+tem voz && a+=(--voz sim)
+tem texto && a+=(--texto sim)
+tem av1 && a+=(--codec av1)
+
+: > "$log"
+"$aqui/prova" chamada "${a[@]}" >> "$log" 2>&1 &
+p=$!
+janela=
+trap 'kill -INT $p 2>/dev/null; [ -n "$janela" ] && kill $janela 2>/dev/null' EXIT
+tail -n +1 -f --pid=$p "$log" | grep --line-buffered -E '^(entrei|chegou|saiu|a conexão|não conectou|a tela parou|a voz parou)' \
+  | while read -r l; do d --passivepopup "$l" 5; done &
+# Sem passar por `d`: o número guardado tem de ser o da própria janela, para poder fechá-la.
+kdialog --title "$titulo" --icon golive-nativo --ok-label "Sair da sala" --msgbox "No ar enquanto esta janela estiver aberta.<br><br>Esta versão ainda <b>não mostra</b> a tela, a câmera nem o chat dos amigos.$marca" &
+janela=$!
+wait -n $p $janela
+if kill -0 $p 2>/dev/null; then
+  kill -INT $p; wait $p; exit 0
+fi
+wait $p; r=$?
+[ $r = 0 ] && exit 0
+kill $janela 2>/dev/null
+motivo=$(sed -n 's/^Error: //p' "$log" | tail -n 1 | sed 's/&/\&amp;/g; s/</\&lt;/g')
+d --error "A chamada parou: ${motivo:-o programa fechou de repente}.<br><br>Detalhes em $log$marca"
+exit 1

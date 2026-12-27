@@ -41,11 +41,12 @@ fn troca_de_nivel_espera_a_chave_do_nivel_novo() {
     h.publicar(0, q(0, 2, false));
     h.publicar(1, q(1, 2, false));
     assert_eq!(a.atual(), 0);
+    assert_eq!(chegou(&a), [(0, 1), (0, 2)]);
     h.publicar(1, q(1, 3, true));
     assert_eq!(a.atual(), 1);
     h.publicar(0, q(0, 3, true));
     h.publicar(1, q(1, 4, false));
-    assert_eq!(chegou(&a), [(0, 1), (0, 2), (1, 3), (1, 4)]);
+    assert_eq!(chegou(&a), [(1, 3), (1, 4)]);
 }
 
 #[test]
@@ -79,17 +80,36 @@ fn assinante_lento_perde_ate_a_proxima_chave() {
     let (lento, rapido) = (h.assinar(0), h.assinar(0));
     h.publicar(0, q(0, 0, true));
     let mut do_rapido = chegou(&rapido).len();
-    for n in 1..40 {
+    for n in 1..130 {
         h.publicar(0, q(0, n, false));
         do_rapido += chegou(&rapido).len();
     }
-    assert_eq!(do_rapido, 40, "o lento não pode atrasar os outros");
+    assert_eq!(do_rapido, 130, "o lento não pode atrasar os outros");
     let v = chegou(&lento);
-    assert_eq!((v.len(), v[29]), (30, (0, 29)));
-    h.publicar(0, q(0, 40, false));
-    h.publicar(0, q(0, 41, true));
-    h.publicar(0, q(0, 42, false));
-    assert_eq!(chegou(&lento), [(0, 41), (0, 42)]);
+    assert_eq!((v.len(), v[119]), (120, (0, 119)));
+    h.publicar(0, q(0, 140, false));
+    h.publicar(0, q(0, 141, true));
+    h.publicar(0, q(0, 142, false));
+    assert_eq!(chegou(&lento), [(0, 141), (0, 142)]);
+}
+
+#[test]
+fn chave_nova_dispensa_o_que_ainda_esperava() {
+    let h = Hub::novo(1);
+    let a = h.assinar(0);
+    for (n, chave) in [(0, true), (1, false), (2, false), (3, true), (4, false)] {
+        h.publicar(0, q(0, n, chave));
+    }
+    assert_eq!(chegou(&a), [(0, 3), (0, 4)], "recomeça já do mais novo");
+}
+
+#[test]
+fn som_nunca_e_dispensado() {
+    // Todo pacote de som é uma "chave".
+    let h = Hub::novo(1);
+    let a = h.assinar(0);
+    (0..5).for_each(|n| h.publicar(0, q(0, n, true)));
+    assert_eq!(chegou(&a).len(), 5);
 }
 
 #[test]

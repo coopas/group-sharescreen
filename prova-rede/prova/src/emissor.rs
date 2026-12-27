@@ -2,7 +2,9 @@
 
 use crate::{
     conexao::{Conexao, Estado, Ice},
+    espaco::Espaco,
     hub::Assinatura,
+    niveis::Codec,
     proto::{Midia, Papel, Sdp, Tipo},
     sessao::Sessao,
 };
@@ -15,12 +17,13 @@ use gstreamer_video as gst_video;
 use gstreamer_webrtc as gst_webrtc;
 use std::{
     net::IpAddr,
+    time::{Duration, Instant},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed},
     },
 };
-use tokio::{sync::watch, task::JoinHandle};
+use tokio::{sync::watch, task::JoinHandle, time::sleep};
 
 pub(crate) const TWCC: &str = "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01";
 
@@ -28,6 +31,7 @@ pub(crate) const TWCC: &str = "http://www.ietf.org/id/draft-holmer-rmcat-transpo
 /// chegar pioraria a imagem de todos.
 const BANDA_INICIAL: u32 = 8_000;
 const REENVIO_MS: u32 = 500;
+const ESPIAR: Duration = Duration::from_millis(4);
 const BANDA_MAX: u32 = 20_000;
 
 pub struct Emissor {
@@ -44,7 +48,7 @@ impl Emissor {
         para: &str,
         s: Sessao,
         ice: Ice,
-        video: Option<Assinatura>,
+        video: Option<(Codec, Assinatura)>,
         audio: Option<Assinatura>,
     ) -> Result<Self> {
         let c = Conexao::nova(canal, para, Papel::Broadcaster, &s, &ice)?;
@@ -57,22 +61,28 @@ impl Emissor {
         let mut tarefas = vec![];
         let pedidos = Arc::new(AtomicU64::new(0));
         let conjunto = format!("golive-{canal}");
-        let video = video.map(Arc::new);
-        if let Some(a) = &video {
+        let (codec, video) = video.map(|(c, a)| (c, Arc::new(a))).unzip();
+        if let Some((codec, a)) = codec.zip(video.as_ref()) {
             let ssrc: u32 = rand::random();
             // Lista completa e fixa: se os parâmetros do codificador vazassem para cá, cada troca
             // de nível abriria uma negociação nova.
+            let (nome, empacota) = match codec {
+                Codec::H264 => (
+                    "H264,packetization-mode=(string)1,profile-level-id=(string)42e01f,level-asymmetry-allowed=(string)1",
+                    "rtph264pay aggregate-mode=zero-latency",
+                ),
+                Codec::Av1 => ("AV1", "rtpav1pay"),
+            };
             let caps = format!(
-                "application/x-rtp,media=(string)video,encoding-name=(string)H264,clock-rate=(int)90000,payload=(int)96,\
-                 packetization-mode=(string)1,profile-level-id=(string)42e01f,level-asymmetry-allowed=(string)1,\
+                "application/x-rtp,media=(string)video,encoding-name=(string){nome},clock-rate=(int)90000,payload=(int)96,\
                  rtcp-fb-nack-pli=(boolean)true,rtcp-fb-ccm-fir=(boolean)true,rtcp-fb-transport-cc=(boolean)true,\
                  extmap-1=(string){TWCC},ssrc=(uint){ssrc}"
             );
             let entrada = trilha(
                 pipeline,
                 webrtc,
-                "video/x-h264,stream-format=byte-stream,alignment=au",
-                &format!("rtph264pay name=pay pt=96 ssrc={ssrc} aggregate-mode=zero-latency"),
+                codec.formato(),
+                &format!("{empacota} name=pay pt=96 ssrc={ssrc}"),
                 &caps,
                 &conjunto,
             )?;
@@ -86,6 +96,7 @@ impl Emissor {
                 }
                 gst::PadProbeReturn::Ok
             });
+            espacar(&entrada, banda.clone())?;
             tarefas.push(tokio::spawn(alimentar(a.clone(), entrada)));
         }
         if let Some(a) = audio {
@@ -194,9 +205,33 @@ fn trilha(
     let t = entrada.property::<gst_webrtc::WebRTCRTPTransceiver>("transceiver");
     t.set_direction(gst_webrtc::WebRTCRTPTransceiverDirection::Sendonly);
     // Sem retransmissão, cada pacote perdido custaria uma imagem inteira.
-    t.set_property("do-nack", caps.contains("H264"));
+    t.set_property("do-nack", caps.contains("media=(string)video"));
     bin.static_pad("src").context("trilha")?.link(&entrada)?;
     bin.by_name("entrada").and_then(|e| e.downcast().ok()).context("appsrc")
+}
+
+/// Segura cada pacote até a conexão ter lugar para ele. Roda na linha própria deste envio.
+fn espacar(entrada: &gst_app::AppSrc, banda: Arc<AtomicU32>) -> Result<()> {
+    let bin = entrada.parent().and_downcast::<gst::Bin>().context("trilha")?;
+    let saida = bin.by_name("campos").and_then(|c| c.static_pad("src")).context("campos")?;
+    let espaco = Mutex::new(Espaco::default());
+    saida.add_probe(gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST, move |pad, i| {
+        if let Some(gst::PadProbeData::BufferList(l)) = &i.data {
+            // Um por um, cada qual passando por aqui de novo.
+            let r = l.iter_owned().try_for_each(|b| pad.push(b).map(drop));
+            i.flow_res = r.map(|_| gst::FlowSuccess::Ok);
+            i.data = None;
+            return gst::PadProbeReturn::Handled;
+        }
+        if let Some(b) = i.buffer() {
+            let falta = espaco.lock().unwrap().espera(Instant::now(), b.size(), banda.load(Relaxed));
+            if !falta.is_zero() {
+                std::thread::sleep(falta);
+            }
+        }
+        gst::PadProbeReturn::Ok
+    });
+    Ok(())
 }
 
 /// Um primeiro quadro diz ao `webrtcbin` o que será enviado; o resto só vai com a conexão de pé,
@@ -207,7 +242,13 @@ async fn alimentar(a: Arc<Assinatura>, entrada: gst_app::AppSrc) {
     let _ = entrada.push_buffer(q.dados);
     a.pausar(true);
     while fila.try_recv().is_ok() {}
-    while let Ok(q) = fila.recv_async().await {
+    while let Ok(q) = {
+        // Quem espera fica na nossa fila, onde um quadro inteiro novo dispensa os velhos.
+        while entrada.property::<u64>("current-level-buffers") > 0 {
+            sleep(ESPIAR).await;
+        }
+        fila.recv_async().await
+    } {
         if entrada.push_buffer(q.dados).is_err() {
             return;
         }
