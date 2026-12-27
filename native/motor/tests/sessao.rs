@@ -359,18 +359,18 @@ async fn limites_param_o_video() {
     let c = Cena::nova().await;
     let (_s, mut ev) = c.abrir().await;
     entrou(&mut ev).await;
-    for (msg, motivo) in [
+    for (msg, evento) in [
         (
             json!({"type":"guest-broadcast-limit","limitSeconds":7200,"ended":true}),
-            "limite-de-convidado",
+            Evento::PararVideo("limite-de-convidado".into()),
         ),
         (
             json!({"type":"room-permission-denied","permission":"screen"}),
-            "permissao:screen",
+            Evento::Negado("screen".into()),
         ),
     ] {
         c.s.mandar(EU, msg);
-        assert_eq!(proximo(&mut ev).await, Evento::PararVideo(motivo.into()));
+        assert_eq!(proximo(&mut ev).await, evento);
     }
 }
 
