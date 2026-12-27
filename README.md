@@ -28,7 +28,8 @@ Cliente nativo e **não oficial** do [Go Live](https://golive.nemtudo.me), feito
 - **Mostra o que está indo.** Você vê a sua própria tela na chamada, e pode esconder.
 - **Usa a sua conta.** O login é na página do próprio Go Live: usuário e senha ou Discord. O app só guarda a sessão.
 - **Troca sem parar.** Mude de janela, de qualidade ou de som com a transmissão no ar.
-- **Organiza a chamada.** Destaque uma tela, use a grade ou deixe **só as telas**, várias de uma vez, com as pessoas em uma faixa pequena.
+- **Organiza a chamada.** Destaque uma tela, use a grade ou deixe **só as telas**, várias de uma vez, com as pessoas em uma faixa pequena. Feche a transmissão de uma pessoa sem sair da chamada e reabra quando quiser. A barra da esquerda encolhe (Ctrl+B) e sobra mais espaço para as telas.
+- **Cuida do que sai daqui.** Você entra com o microfone desligado, a janela da transmissão diz o que a sala ouve agora, e "Sem som" corta na hora. As salas em que você entrou ficam só no seu computador e dá para apagar.
 - **Cala só o que você quiser.** Cada tela, voz ou arquivo tem o seu botão de som e o seu volume, até 300%, lembrado na próxima chamada.
 - **Edita o seu perfil.** Foto, nome, usuário e frase, os mesmos do site.
 - **Continua no ícone perto do relógio.** Fechar a janela não derruba a chamada; o botão direito no ícone fecha de vez. Também pode abrir com o computador.

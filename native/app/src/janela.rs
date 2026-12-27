@@ -94,6 +94,8 @@ pub struct Chamada {
     /// O som de quem não tem identidade fixa: vale só nesta chamada.
     sons: HashMap<(String, &'static str), guardado::Som>,
     pub extras: BTreeSet<(String, &'static str)>,
+    /// O que a pessoa escolheu não ver: nem imagem nem som chegam até ela abrir de novo.
+    pub fechadas: BTreeSet<(String, &'static str)>,
     pub pausa: Option<Pausa>,
     entrada: Option<SystemTime>,
 }
@@ -244,7 +246,7 @@ impl Focusable for Janela {
 impl Janela {
     /// Mostra o que ficou anotado da queda. Quem decide mandar para alguém é a pessoa.
     fn contar_queda(&mut self, q: Queda, cx: &mut Context<Self>) {
-        let sala = self.g.recentes.first().filter(|_| q.na_sala).map(|r| r.sala.clone());
+        let sala = self.g.ultima.take().filter(|_| q.na_sala);
         self.dialogo = Some(Dialogo::Queda { relato: q.relato, sala });
         #[cfg(windows)]
         {
@@ -355,6 +357,10 @@ impl Janela {
         motor::placa::preferir(j.g.codificador.clone());
         if let Some(q) = l.queda.filter(Queda::importa) {
             j.contar_queda(q, cx);
+        }
+        // Só serve para voltar de uma queda: em outro fim, ninguém precisa saber onde a pessoa estava.
+        if j.g.ultima.take().is_some() {
+            j.gravar();
         }
         if let Some(sala) = l.sala {
             cx.spawn(async move |j: WeakEntity<Self>, cx: &mut AsyncApp| {
@@ -636,6 +642,8 @@ impl Janela {
             c => ch.extras.iter().any(|(de, e)| de == id && *e == c),
         };
         self.videos.retain(|(id, canal), _| id == PAUSA || id == EU || mostra(id, canal));
+        // Parou e começou outra: é uma transmissão nova, e aparece.
+        ch.fechadas.retain(|(id, canal)| mostra(id, canal));
         if ch.foco.as_ref().is_some_and(|(id, canal)| id != EU && *canal != "mic" && !mostra(id, canal)) {
             ch.foco = None;
         }
@@ -645,6 +653,9 @@ impl Janela {
         for (chave, i) in novos {
             // Um quadro atrasado de quem já saiu não volta a ocupar memória.
             let conhecida = self.ch.as_ref().is_some_and(|c| {
+                if c.fechadas.iter().any(|(id, canal)| *id == chave.0 && *canal == chave.1) {
+                    return false;
+                }
                 chave.0 == PAUSA && c.pausa.is_some()
                     || chave.0 == EU && c.tela && self.g.previa
                     || matches!(chave.1.as_str(), "screen" | "camera") && c.pessoas.iter().any(|p| p.id == chave.0)
@@ -696,20 +707,28 @@ impl Janela {
         }
     }
 
-    pub fn guardar_conta(&mut self, c: Option<Conta>, cx: &mut Context<Self>) {
+    /// Falso quando a conta que saiu continua no disco.
+    pub fn guardar_conta(&mut self, c: Option<Conta>, cx: &mut Context<Self>) -> bool {
+        let mut ficou = false;
         match &c {
             Some(c) => {
                 if let Err(e) = guardado::gravar(&self.pasta, "conta.json", c) {
                     motor::anota!("não consegui guardar a conta: {e}");
                 }
             }
-            None => guardado::apagar(&self.pasta, "conta.json"),
+            None => {
+                if let Err(e) = guardado::apagar(&self.pasta, "conta.json") {
+                    motor::anota!("não consegui apagar a conta: {e}");
+                    ficou = true;
+                }
+            }
         }
         if c.is_none() {
             self.perfil = None;
         }
         self.conta = c;
         cx.notify();
+        !ficou
     }
 
     pub fn recado(&mut self, r: impl Into<SharedString>, cx: &mut Context<Self>) {
@@ -889,6 +908,7 @@ impl Janela {
             grade: false,
             sons: HashMap::new(),
             extras: BTreeSet::new(),
+            fechadas: BTreeSet::new(),
             pausa: None,
             entrada: None,
         });
@@ -908,6 +928,8 @@ impl Janela {
 
     fn fim_da_chamada(&mut self, cx: &mut Context<Self>) {
         motor::diario::sala(false);
+        self.g.ultima = None;
+        self.gravar();
         self.ch = None;
         self.parceiro = None;
         self.mostrar_ao_entrar = false;
@@ -1056,8 +1078,8 @@ impl Janela {
     pub fn em_dia(&self) -> bool {
         let agora = &self.g.envio.no_plano(|r| self.tem(r));
         self.ch.as_ref().and_then(|c| c.no_ar.as_ref()).is_some_and(|n| {
-            let com_som = |e: &Envio| e.som != SomDaTela::Nenhum;
-            com_som(n) == com_som(agora)
+            // Calar vale na hora; só pôr som em uma tela que começou sem ele precisa da troca.
+            (n.som != SomDaTela::Nenhum || agora.som == SomDaTela::Nenhum)
                 && Envio { som: n.som, apps: n.apps.clone(), ..agora.clone() } == *n
         })
     }
@@ -1114,11 +1136,56 @@ impl Janela {
     pub fn envio(&mut self, f: impl FnOnce(&mut Envio), cx: &mut Context<Self>) {
         f(&mut self.g.envio);
         self.gravar();
-        if self.ch.as_ref().is_some_and(|c| c.no_ar.as_ref().is_some_and(|n| n.som != SomDaTela::Nenhum))
-            && let Some(e) = self.g.envio.escolha()
-        {
-            self.pedir(Pedido::SomDaTela(e));
+        if self.tela_tem_som() {
+            self.pedir(Pedido::SomDaTela(self.g.envio.escolha()));
         }
+        cx.notify();
+    }
+
+    /// A tela no ar, ou a que está entrando, começou com som: trocar e calar valem na hora.
+    fn tela_tem_som(&self) -> bool {
+        let com = |e: &Option<Envio>| e.as_ref().is_some_and(|e| e.som != SomDaTela::Nenhum);
+        self.ch.as_ref().is_some_and(|c| com(&c.no_ar) || com(&c.pedido))
+    }
+
+    /// O que a sala ouve do computador agora. Vazio sem tela no ar.
+    pub fn som_no_ar(&self) -> Option<String> {
+        let no_ar = self.ch.as_ref()?.no_ar.as_ref()?;
+        let e = &self.g.envio;
+        Some(match e.som {
+            _ if no_ar.som == SomDaTela::Nenhum => "nenhum".into(),
+            SomDaTela::Nenhum => "nenhum".into(),
+            SomDaTela::Tudo => "todo o computador".into(),
+            SomDaTela::Apps if e.apps.is_empty() => "nenhum".into(),
+            SomDaTela::Apps => e.apps.iter().cloned().collect::<Vec<_>>().join(", "),
+        })
+    }
+
+    /// Tira uma sala da lista, ou todas.
+    pub fn esquecer(&mut self, sala: Option<&str>, cx: &mut Context<Self>) {
+        self.g.recentes.retain(|r| sala.is_some_and(|s| s != r.sala));
+        self.gravar();
+        cx.notify();
+    }
+
+    pub fn trocar_lembrar(&mut self, cx: &mut Context<Self>) {
+        self.g.lembrar_salas = !self.g.lembrar_salas;
+        if !self.g.lembrar_salas {
+            self.g.recentes.clear();
+        }
+        self.gravar();
+        cx.notify();
+    }
+
+    pub fn trocar_mic_ao_entrar(&mut self, cx: &mut Context<Self>) {
+        self.g.mic_ao_entrar = !self.g.mic_ao_entrar;
+        self.gravar();
+        cx.notify();
+    }
+
+    pub fn trocar_lateral(&mut self, cx: &mut Context<Self>) {
+        self.g.lateral_curta = !self.g.lateral_curta;
+        self.gravar();
         cx.notify();
     }
 
@@ -1213,7 +1280,31 @@ impl Janela {
             None => drop(ch.sons.insert((id.into(), canal), s)),
         }
         for id in ids {
-            self.pedir(Pedido::Volume { id, canal, v: s.vale() });
+            if !self.fechada(&id, canal) {
+                self.pedir(Pedido::Volume { id, canal, v: s.vale() });
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn fechada(&self, id: &str, canal: &'static str) -> bool {
+        self.ch.as_ref().is_some_and(|c| c.fechadas.contains(&(id.to_owned(), canal)))
+    }
+
+    /// Fecha ou volta a ver uma transmissão. Fechada, a imagem para de vir pela rede e o som fica mudo.
+    pub fn trocar_transmissao(&mut self, id: &str, canal: &'static str, cx: &mut Context<Self>) {
+        let Some(ch) = &mut self.ch else { return };
+        let qual = (id.to_owned(), canal);
+        let fecha = !ch.fechadas.remove(&qual);
+        if fecha {
+            ch.foco.take_if(|f| *f == qual);
+            self.videos.remove(&(qual.0.clone(), canal.to_owned()));
+            ch.fechadas.insert(qual);
+        }
+        // O som da câmera é a voz, que continua.
+        if !canal.starts_with("camera") {
+            let v = if fecha { 0. } else { self.som_de(id, canal).vale() };
+            self.pedir(Pedido::Volume { id: id.into(), canal, v });
         }
         cx.notify();
     }
@@ -1294,8 +1385,22 @@ impl Janela {
     }
 
     pub fn sair_da_conta(&mut self, cx: &mut Context<Self>) {
-        self.guardar_conta(None, cx);
-        self.recado("Você saiu da conta neste computador.", cx);
+        if let Some(c) = self.conta.clone() {
+            let api = self.api.clone();
+            // Sem internet a saída vale aqui do mesmo jeito.
+            cx.background_spawn(async move {
+                if let Err(e) = api.encerrar(&c.token) {
+                    motor::anota!("a sessão não foi encerrada no Go Live: {e:#}");
+                }
+            })
+            .detach();
+        }
+        if self.guardar_conta(None, cx) {
+            self.recado("Você saiu da conta neste computador.", cx);
+        } else {
+            let onde = self.pasta.join("conta.json");
+            self.recado(format!("Você saiu, mas o arquivo da conta não pôde ser apagado e ela pode voltar. Apague {}", onde.display()), cx);
+        }
     }
 
     pub fn fechar(&mut self, window: &mut Window, cx: &mut Context<Self>) {

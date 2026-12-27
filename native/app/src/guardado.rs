@@ -44,6 +44,12 @@ pub struct Guardado {
     pub codificador: Option<String>,
     pub favoritas: Vec<String>,
     pub recentes: Vec<Recente>,
+    /// Guardar as salas em que entrou.
+    pub lembrar_salas: bool,
+    /// A sala de agora, para voltar a ela depois de uma queda. Vazia fora de chamada.
+    pub ultima: Option<String>,
+    /// A barra da esquerda só com os ícones.
+    pub lateral_curta: bool,
 }
 
 /// Como a tela vai para a sala.
@@ -215,7 +221,7 @@ impl Default for Guardado {
             escura: 0,
             versao: String::new(),
             sons: true,
-            mic_ao_entrar: true,
+            mic_ao_entrar: false,
             publica: false,
             previa: true,
             so_transmissoes: false,
@@ -227,12 +233,19 @@ impl Default for Guardado {
             codificador: None,
             favoritas: vec![],
             recentes: vec![],
+            lembrar_salas: true,
+            ultima: None,
+            lateral_curta: false,
         }
     }
 }
 
 impl Guardado {
     pub fn visitou(&mut self, sala: &str, quando: u64) {
+        self.ultima = Some(sala.into());
+        if !self.lembrar_salas {
+            return;
+        }
         self.recentes.retain(|r| r.sala != sala);
         self.recentes.insert(0, Recente { sala: sala.into(), quando });
         self.recentes.truncate(RECENTES);
@@ -298,8 +311,13 @@ pub fn gravar(pasta: &Path, nome: &str, v: &impl Serialize) -> io::Result<()> {
     fs::rename(novo, pasta.join(nome))
 }
 
-pub fn apagar(pasta: &Path, nome: &str) {
-    let _ = fs::remove_file(pasta.join(nome));
+/// Sem poder tirar o arquivo, tenta ao menos esvaziar. Não existir já é o que se quer.
+pub fn apagar(pasta: &Path, nome: &str) -> io::Result<()> {
+    let f = pasta.join(nome);
+    match fs::remove_file(&f) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => fs::OpenOptions::new().write(true).truncate(true).open(f).map(drop).map_err(|_| e),
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -320,6 +338,28 @@ mod testes {
                 assert!(motor::niveis::por_nome(&e.nivel()).is_some(), "{}", e.nivel());
             }
         }
+    }
+
+    #[test]
+    fn sair_da_conta_diz_quando_o_arquivo_ficou() {
+        let p = std::env::temp_dir().join(format!("golive-conta-{}", std::process::id()));
+        assert!(apagar(&p, "conta.json").is_ok(), "o que não existe já está apagado");
+        // Uma pasta com coisa dentro, no lugar do arquivo, não sai nem esvazia.
+        fs::create_dir_all(p.join("conta.json/x")).unwrap();
+        assert!(apagar(&p, "conta.json").is_err());
+        fs::remove_dir_all(p.join("conta.json")).unwrap();
+        gravar(&p, "conta.json", &Conta { nome: "a".into(), token: "segredo".into() }).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let modo = |m| fs::set_permissions(&p, fs::Permissions::from_mode(m)).unwrap();
+            modo(0o500);
+            assert!(apagar(&p, "conta.json").is_ok());
+            modo(0o700);
+            assert_eq!(ler::<Conta>(&p, "conta.json"), None, "sem poder tirar, esvazia");
+        }
+        assert!(apagar(&p, "conta.json").is_ok());
+        let _ = fs::remove_dir_all(p);
     }
 
     #[test]
@@ -367,6 +407,12 @@ mod testes {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(fs::metadata(p.join("g.json")).unwrap().permissions().mode() & 0o777, 0o600);
         }
+        assert_eq!(g.ultima.as_deref(), Some("a"));
+        g.recentes.clear();
+        g.lembrar_salas = false;
+        g.visitou("c", 4);
+        assert!(g.recentes.is_empty(), "quem não quer histórico não tem");
+        assert_eq!(g.ultima.as_deref(), Some("c"), "voltar depois de uma queda não depende do histórico");
         fs::write(p.join("g.json"), "{estragado").unwrap();
         assert_eq!(ler::<Guardado>(&p, "g.json"), None);
         fs::write(p.join("g.json"), r#"{"nome":"Bia","coisa":1}"#).unwrap();

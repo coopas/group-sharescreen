@@ -141,10 +141,10 @@ fn vai_so_o_programa_escolhido_e_da_para_trocar_no_meio() {
     let c = CodificadorAudio::novo(FonteAudio::Sistema(so("Outro que não existe")), true, hub).unwrap();
     sleep(Duration::from_secs(2));
     let [_, fora] = tons(&recebe);
-    c.escolher(so(&nome));
+    c.escolher(Some(so(&nome)));
     sleep(Duration::from_secs(1));
     let [_, dentro] = tons(&recebe);
-    c.escolher(so("Outro que não existe"));
+    c.escolher(Some(so("Outro que não existe")));
     sleep(Duration::from_secs(1));
     let [_, tirado] = tons(&recebe);
     outro.kill().unwrap();
@@ -153,4 +153,38 @@ fn vai_so_o_programa_escolhido_e_da_para_trocar_no_meio() {
     assert!(fora == 0.0, "quem não foi escolhido não vai");
     assert!(dentro > 0.9, "escolhido no meio entra");
     assert!(tirado == 0.0, "tirado no meio sai");
+}
+
+/// As nove trocas entre tudo, um app e nada, com o som ligado o tempo todo: só passa o que foi escolhido.
+#[test]
+fn calar_e_trocar_valem_na_hora() {
+    let _vez = VEZ.lock().unwrap_or_else(|e| e.into_inner());
+    let _mudo = Mudo::novo();
+    let hub = Hub::novo(1);
+    let assinatura = hub.assinar(0);
+    let recebe = assinatura.receber();
+    let c = CodificadorAudio::novo(FonteAudio::Sistema(Escolha::Tudo), true, hub).unwrap();
+    let mut outro = Command::new("gst-launch-1.0").arg("-q").args(tom(OUTRO).split(' ')).spawn().unwrap();
+    sleep(Duration::from_secs(2));
+    let nome = computador::programas().into_iter().find(|p| p.contains("gst-launch")).unwrap();
+    let so = |n: &str| Some(Escolha::So([n.to_owned()].into()));
+    let modos = [("tudo", Some(Escolha::Tudo), true), ("outro app", so("nenhum destes"), false), ("nada", None, false), ("este app", so(&nome), true)];
+    let mut erros = vec![];
+    for (de, antes, _) in &modos {
+        for (para, depois, passa) in &modos {
+            c.escolher(antes.clone());
+            sleep(Duration::from_millis(700));
+            c.escolher(depois.clone());
+            // O que já estava na fila da mesa, e a volta da captura.
+            sleep(Duration::from_millis(if *passa { 700 } else { 200 }));
+            let [_, o] = tons(&recebe);
+            println!("{de} -> {para}: {o:.3}");
+            if (*passa && o < 0.8) || (!*passa && o > 0.) {
+                erros.push(format!("{de} -> {para}: {o:.3}"));
+            }
+        }
+    }
+    outro.kill().unwrap();
+    outro.wait().unwrap();
+    assert!(erros.is_empty(), "{erros:?}");
 }

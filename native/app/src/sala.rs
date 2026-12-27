@@ -47,8 +47,8 @@ pub enum Pedido {
     PararTela,
     /// O app vai fechar: sai da sala e responde.
     Fechar(Sender<()>),
-    /// Troca de quais programas o som da tela vai, sem parar de mostrar.
-    SomDaTela(Escolha),
+    /// Troca de quais programas o som da tela vai, sem parar de mostrar. Vazio cala na hora.
+    SomDaTela(Option<Escolha>),
     Dizer(String),
     Volume { id: String, canal: &'static str, v: f64 },
     /// Outro nome ou outra foto, sem sair da sala.
@@ -186,6 +186,8 @@ struct Chamada {
     tela: Option<Transmissao>,
     /// A tela que a de cima substituiu, no ar até todos passarem para a nova.
     saindo: Option<(Transmissao, Instant)>,
+    /// O som escolhido enquanto a tela nova não chega: vale mais que o do pedido dela.
+    som_novo: Option<Option<Escolha>>,
     /// O que está no ar, para recomeçar sem perguntar.
     alvo: Option<Lembranca>,
     surdo: bool,
@@ -317,9 +319,11 @@ impl Centro {
                 self.avisar(Aviso::Pausa(None));
             }
             Pedido::SomDaTela(e) => {
-                if let Some(t) = &c.tela {
-                    t.escolher_som(e);
+                // Vale também para a que está saindo e para a que ainda vai entrar no lugar dela.
+                for t in c.tela.iter().chain(c.saindo.as_ref().map(|(t, _)| t)) {
+                    t.escolher_som(e.clone());
                 }
+                c.som_novo = Some(e);
             }
             Pedido::PausaVista => {
                 if let Some(g) = c.gate.as_mut().filter(|g| g.pode && !g.voltando) {
@@ -390,6 +394,7 @@ impl Centro {
             mic_ligado: e.mic,
             tela: None,
             saindo: None,
+            som_novo: None,
             alvo: None,
             surdo: false,
             volumes: HashMap::new(),
@@ -437,6 +442,9 @@ impl Centro {
 
     /// Pergunta o que mostrar sem parar a chamada enquanto a pessoa escolhe.
     fn escolher(&mut self, mut t: Tela) {
+        if let Some(c) = &mut self.c {
+            c.som_novo = None;
+        }
         self.vez_da_tela += 1;
         let vez = self.vez_da_tela;
         let (manda, teste) = (self.manda.clone(), self.meios.teste);
@@ -472,10 +480,18 @@ impl Centro {
                     Err(_) => return self.avisar(Aviso::Tela(no_ar)),
                 };
                 let nivel = por_nome(&t.nivel).unwrap_or(por_nome("1080p60").expect("nível"));
-                let som = t.som.map(|e| if teste { FonteAudio::Teste } else { FonteAudio::Sistema(e) });
+                let novo = c.som_novo.take().filter(|_| t.som.is_some());
+                let som = match &novo {
+                    Some(e) => Some(e.clone().unwrap_or(Escolha::So(Default::default()))),
+                    None => t.som,
+                };
+                let som = som.map(|e| if teste { FonteAudio::Teste } else { FonteAudio::Sistema(e) });
                 // A nova começa antes de a antiga sair, para ninguém ver a tela sumir.
                 match c.transmitir("screen", Some(fonte), som, nivel, t.texto, t.kbps).await {
                     Ok(t) => {
+                        if novo == Some(None) {
+                            t.escolher_som(None);
+                        }
                         if let Some(velha) = c.tela.replace(t) {
                             velha.dar_lugar();
                             c.saindo = Some((velha, Instant::now()));

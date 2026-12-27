@@ -49,6 +49,8 @@ tracos! {
     "cheia" => r#"<path d="M3.500 7.500v-4h4M12.500 3.500h4v4M16.500 12.500v4h-4M7.500 16.500h-4v-4"/>"#,
     "enviar" => r#"<path d="M3 10 17 3.500 13.500 17l-3.800-5.200zM9.700 11.800 17 3.500"/>"#,
     "certo" => r#"<path d="m4.500 10.500 3.500 3.500 7.500-8"/>"#,
+    "lateral-fecha" => r#"<rect x="3" y="4" width="14" height="12" rx="2"/><path d="M7.500 4v12M13.500 8l-2 2 2 2"/>"#,
+    "lateral-abre" => r#"<rect x="3" y="4" width="14" height="12" rx="2"/><path d="M7.500 4v12M11.500 8l2 2-2 2"/>"#,
     "minimizar" => r#"<path d="M5 14h10"/>"#,
     "maximizar" => r#"<rect x="5" y="5" width="10" height="10" rx="1"/>"#,
     "cadeado" => r#"<rect x="4" y="9" width="12" height="8" rx="2"/><path d="M6.500 9V6.500a3.500 3.500 0 0 1 7 0V9M10 12.300v1.500"/>"#,

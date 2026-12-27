@@ -864,10 +864,18 @@ impl CodificadorAudio {
         }
     }
 
-    /// Troca de quais programas o som vai. Só faz algo em `FonteAudio::Sistema`.
-    pub fn escolher(&self, e: Escolha) {
+    /// Troca de quais programas o som do computador vai. Vazio é silêncio, que vale já no próximo pedaço de som,
+    /// sem esperar as capturas fecharem.
+    pub fn escolher(&self, e: Option<Escolha>) {
+        if e.is_none() {
+            self.calar(true);
+        }
+        let quieto = e.is_none();
         if let Some(o) = &self.ouvinte {
-            o.escolher(e);
+            o.escolher(e.unwrap_or(Escolha::So(Default::default())));
+        }
+        if !quieto {
+            self.calar(false);
         }
     }
 

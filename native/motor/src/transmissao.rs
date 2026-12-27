@@ -171,8 +171,8 @@ impl Transmissao {
         self.parados.trancar().clone()
     }
 
-    /// Troca de quais programas o som do computador vai.
-    pub fn escolher_som(&self, e: Escolha) {
+    /// Troca de quais programas o som do computador vai. Vazio é silêncio.
+    pub fn escolher_som(&self, e: Option<Escolha>) {
         if let Some(som) = &self.som {
             som.escolher(e);
         }

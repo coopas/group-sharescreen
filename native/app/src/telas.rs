@@ -21,6 +21,8 @@ use motor::{links, proto::Pessoa};
 use std::{cell::Cell, collections::HashSet, rc::Rc, sync::Arc, time::Duration};
 
 const LATERAL: f32 = 248.;
+/// Só com os ícones.
+const LATERAL_CURTA: f32 = 68.;
 const COLUNA: f32 = 236.;
 
 type Cx<'a> = Context<'a, Janela>;
@@ -31,6 +33,30 @@ fn suave(t: f32) -> f32 {
 
 fn icone(nome: &'static str, cor: Hsla) -> gpui::Svg {
     svg().path(nome).size(px(19.)).flex_none().text_color(cor)
+}
+
+/// O nome de um botão que só mostra o ícone.
+struct Dica(SharedString, Cores);
+
+impl Render for Dica {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .ml(px(10.))
+            .mt(px(14.))
+            .px(px(10.))
+            .py(px(6.))
+            .rounded(px(9.))
+            .bg(self.1.tinta)
+            .text_color(self.1.folha[0])
+            .font_family("Outfit")
+            .text_size(px(13.))
+            .child(self.0.clone())
+    }
+}
+
+fn dica(t: impl Into<SharedString>, c: &Cores) -> impl Fn(&mut Window, &mut gpui::App) -> gpui::AnyView + 'static {
+    let (t, c) = (t.into(), *c);
+    move |_, cx| gpui::AppContext::new(cx, |_| Dica(t.clone(), c)).into()
 }
 
 fn sombra(c: &Cores) -> Vec<BoxShadow> {
@@ -330,6 +356,7 @@ impl Janela {
         match k.key.as_str() {
             "escape" => self.fechar(window, cx),
             "f11" if self.ch.is_some() => self.tela_cheia(window, cx),
+            "b" if k.modifiers.secondary(cx) && !k.modifiers.shift && !k.modifiers.alt => self.trocar_lateral(cx),
             "m" if !escrevendo && self.dialogo.is_none() && !k.modifiers.modified() => self.trocar_mic(cx),
             _ => {}
         }
@@ -361,19 +388,24 @@ impl Janela {
 
     // --- lateral ---
 
+    fn largura_da_lateral(&self) -> f32 {
+        if self.g.lateral_curta { LATERAL_CURTA } else { LATERAL }
+    }
+
     fn lateral(&self, cx: &mut Cx) -> impl IntoElement {
         let c = self.cores;
+        let curta = self.g.lateral_curta;
         let item = |id: &'static str, icon: &'static str, nome: &'static str, aqui: bool| {
             let passa = c.ficha;
             linha()
                 .id(id)
                 .h(px(40.))
-                .px(px(10.))
                 .gap(px(12.))
                 .flex_none()
                 .rounded(px(12.))
                 .text_size(px(15.))
                 .cursor_pointer()
+                .map(|d| if curta { d.justify_center().tooltip(dica(nome, &c)) } else { d.px(px(10.)) })
                 .map(|d| {
                     if aqui {
                         d.bg(c.destaque_leve).text_color(c.destaque_texto).font_weight(FontWeight::SEMIBOLD)
@@ -382,14 +414,37 @@ impl Janela {
                     }
                 })
                 .child(icone(icon, c.destaque_texto))
-                .child(nome)
+                .when(!curta, |d| d.child(nome))
+        };
+        // Curta, um traço fica no lugar do nome da seção.
+        let cabeca = |nome: &'static str| {
+            if curta {
+                div().h(px(1.)).mx(px(8.)).my(px(9.)).flex_none().bg(c.linha)
+            } else {
+                secao(nome, &c).px(px(10.)).pb(px(4.))
+            }
         };
         let aqui = self.pagina;
         let livres: Vec<_> = self.g.favoritas.clone();
-        let recentes: Vec<Recente> =
-            self.g.recentes.iter().filter(|r| !livres.contains(&r.sala)).take(8).cloned().collect();
+        // No início elas já estão na coluna da direita.
+        let recentes: Vec<Recente> = if aqui == Pagina::Inicio {
+            vec![]
+        } else {
+            self.g.recentes.iter().filter(|r| !livres.contains(&r.sala)).take(8).cloned().collect()
+        };
+        let (abre, atalho) = if curta { ("lateral-abre", "Abrir a barra · Ctrl+B") } else { ("lateral-fecha", "Encolher a barra · Ctrl+B") };
+        let encolhe = botao_icone("encolher", abre, c.suave, &c)
+            .tooltip(dica(atalho, &c))
+            .on_click(cx.listener(|j, _, _, cx| j.trocar_lateral(cx)));
+        let logo = linha()
+            .size(px(34.))
+            .flex_none()
+            .justify_center()
+            .rounded(px(11.))
+            .bg(c.destaque)
+            .child(icone("tela", c.no_destaque));
         coluna()
-            .w(px(LATERAL))
+            .w(px(self.largura_da_lateral()))
             .flex_none()
             .h_full()
             .p(px(12.))
@@ -397,7 +452,9 @@ impl Janela {
             .rounded(px(22.))
             .bg(degrade(155., c.painel))
             .shadow(sombra(&c))
-            .child(
+            .child(if curta {
+                coluna().items_center().gap(px(6.)).pt(px(7.)).mb(px(6.)).flex_none().child(logo).child(encolhe)
+            } else {
                 linha()
                     .h(px(48.))
                     .pl(px(5.))
@@ -406,16 +463,10 @@ impl Janela {
                     .flex_none()
                     .text_size(px(18.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(
-                        linha()
-                            .size(px(34.))
-                            .justify_center()
-                            .rounded(px(11.))
-                            .bg(c.destaque)
-                            .child(icone("tela", c.no_destaque)),
-                    )
-                    .child("Go Live Rust"),
-            )
+                    .child(logo)
+                    .child(div().flex_1().min_w_0().truncate().child("Go Live Rust"))
+                    .child(encolhe)
+            })
             .child(
                 item("nav-inicio", "inicio", "Início", aqui == Pagina::Inicio)
                     .on_click(cx.listener(|j, _, _, cx| j.ir(Pagina::Inicio, cx))),
@@ -429,26 +480,30 @@ impl Janela {
                     .on_click(cx.listener(|_, _, _, cx| crate::pacote::abrir(&format!("{SITE}/pro"), cx))),
             )
             .children(self.ch.as_ref().map(|ch| {
-                coluna().mt(px(12.)).gap(px(2.)).child(secao("Em chamada", &c).px(px(10.)).pb(px(4.))).child(
+                let sala = links::nome_da_sala(&ch.sala).to_owned();
+                let quantos = (ch.pessoas.len() + 1).to_string();
+                coluna().mt(px(if curta { 0. } else { 12. })).gap(px(2.)).flex_none().child(cabeca("Em chamada")).child(
                     linha()
                         .id("voltar")
                         .h(px(44.))
-                        .px(px(10.))
-                        .gap(px(10.))
+                        .gap(px(if curta { 6. } else { 10. }))
                         .rounded(px(12.))
                         .bg(c.destaque_leve)
                         .cursor_pointer()
+                        .map(|d| if curta { d.justify_center().tooltip(dica(sala.clone(), &c)) } else { d.px(px(10.)) })
                         .child(div().size(px(8.)).flex_none().rounded_full().bg(c.ok))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(c.destaque_texto)
-                                .child(links::nome_da_sala(&ch.sala).to_owned()),
-                        )
-                        .child(div().text_color(c.destaque_texto).child((ch.pessoas.len() + 1).to_string()))
+                        .when(!curta, |d| {
+                            d.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c.destaque_texto)
+                                    .child(sala),
+                            )
+                        })
+                        .child(div().text_color(c.destaque_texto).child(quantos))
                         .on_click(cx.listener(|j, _, _, cx| j.ir(Pagina::Chamada, cx))),
                 )
             }))
@@ -457,10 +512,10 @@ impl Janela {
                     .id("listas")
                     .flex_1()
                     .min_h_0()
-                    .mt(px(12.))
+                    .mt(px(if curta { 0. } else { 12. }))
                     .overflow_y_scroll()
-                    .child(secao("Favoritas", &c).px(px(10.)).pb(px(4.)))
-                    .when(livres.is_empty(), |d| {
+                    .when(!curta || !livres.is_empty(), |d| d.child(cabeca("Favoritas")))
+                    .when(livres.is_empty() && !curta, |d| {
                         d.child(
                             div()
                                 .px(px(10.))
@@ -471,15 +526,18 @@ impl Janela {
                         )
                     })
                     .children(livres.into_iter().enumerate().map(|(i, s)| self.atalho(("fav", i), s, true, cx)))
-                    .when(!recentes.is_empty(), |d| {
-                        d.child(secao("Recentes", &c).px(px(10.)).pt(px(14.)).pb(px(4.)))
-                    })
+                    .when(!recentes.is_empty(), |d| d.child(cabeca("Recentes").when(!curta, |d| d.pt(px(14.)))))
                     .children(
                         recentes.into_iter().enumerate().map(|(i, r)| self.atalho(("rec", i), r.sala, false, cx)),
                     ),
             )
             .children(self.cartao_da_versao(cx))
             .child(self.cartao_da_pessoa(cx))
+            .with_animation(
+                ("lateral", curta as usize),
+                Animation::new(Duration::from_millis(200)).with_easing(suave),
+                |d, t| d.opacity(0.35 + 0.65 * t),
+            )
     }
 
     /// Só aparece com uma versão nova pronta.
@@ -491,6 +549,8 @@ impl Janela {
             _ => return None,
         };
         let a_mao = matches!(self.versao, Versao::AMao(_));
+        let curta = self.g.lateral_curta;
+        let nome = format!("Versão {v}");
         Some(
             linha()
                 .id("versao-nova")
@@ -501,14 +561,17 @@ impl Janela {
                 .rounded(px(16.))
                 .bg(c.destaque_leve)
                 .cursor_pointer()
+                .when(curta, |d| d.justify_center().tooltip(dica(format!("{nome}: {}", acao.to_lowercase()), &c)))
                 .child(icone("baixar", c.destaque_texto))
-                .child(
-                    coluna()
-                        .flex_1()
-                        .min_w_0()
-                        .child(div().truncate().font_weight(FontWeight::SEMIBOLD).child(format!("Versão {v}")))
-                        .child(div().text_size(px(12.)).text_color(c.destaque_texto).child(acao)),
-                )
+                .when(!curta, |d| {
+                    d.child(
+                        coluna()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().truncate().font_weight(FontWeight::SEMIBOLD).child(nome))
+                            .child(div().text_size(px(12.)).text_color(c.destaque_texto).child(acao)),
+                    )
+                })
                 .on_click(cx.listener(move |j, _, _, cx| {
                     if a_mao { crate::pacote::abrir(motor::atualiza::PAGINA, cx) } else { j.reiniciar(cx) }
                 })),
@@ -519,28 +582,32 @@ impl Janela {
         let c = self.cores;
         let passa = c.ficha;
         let (s1, s2) = (sala.clone(), sala.clone());
+        let curta = self.g.lateral_curta;
+        let nome = links::nome_da_sala(&sala).to_owned();
         linha()
             .id(id)
             .h(px(42.))
-            .px(px(10.))
+            .map(|d| if curta { d.justify_center().tooltip(dica(nome.clone(), &c)) } else { d.px(px(10.)) })
             .gap(px(10.))
             .flex_none()
             .rounded(px(12.))
             .cursor_pointer()
             .hover(move |s| s.bg(passa))
             .child(retrato(&sala, 28., &c))
-            .child(
-                div().flex_1().min_w_0().truncate().text_color(c.suave).child(links::nome_da_sala(&sala).to_owned()),
-            )
-            .child(
-                div()
-                    .id((id.0, id.1 + 1000))
-                    .child(icone(if fav { "estrela-cheia" } else { "estrela" }, if fav { c.destaque_texto } else { c.fraca }))
-                    .on_click(cx.listener(move |j, _, _, cx| {
-                        cx.stop_propagation();
-                        j.favoritar(&s1, cx)
-                    })),
-            )
+            .when(!curta, |d| {
+                d.child(div().flex_1().min_w_0().truncate().text_color(c.suave).child(nome)).child(
+                    div()
+                        .id((id.0, id.1 + 1000))
+                        .child(icone(
+                            if fav { "estrela-cheia" } else { "estrela" },
+                            if fav { c.destaque_texto } else { c.fraca },
+                        ))
+                        .on_click(cx.listener(move |j, _, _, cx| {
+                            cx.stop_propagation();
+                            j.favoritar(&s1, cx)
+                        })),
+                )
+            })
             .on_click(cx.listener(move |j, _, _, cx| j.entrar_ou_voltar(s2.clone(), cx)))
     }
 
@@ -556,6 +623,19 @@ impl Janela {
         let c = self.cores;
         let nome = self.nome();
         let (escuro, tem) = (self.escuro, !nome.is_empty());
+        let tema = botao_icone("tema", if escuro { "sol" } else { "lua" }, c.suave, &c)
+            .on_click(cx.listener(move |j, _, _, cx| j.trocar_tema(!escuro, cx)));
+        if self.g.lateral_curta {
+            let rotulo = if tem { nome.clone() } else { "Escolha um nome".into() };
+            return coluna().items_center().gap(px(6.)).mt(px(8.)).flex_none().child(tema).child(
+                div()
+                    .id("eu")
+                    .cursor_pointer()
+                    .tooltip(dica(rotulo, &c))
+                    .child(rosto(self.minha_foto(), &nome, 40., &c))
+                    .on_click(cx.listener(|j, _, _, cx| j.ir(Pagina::Ajustes, cx))),
+            );
+        }
         linha()
             .h(px(54.))
             .px(px(8.))
@@ -585,10 +665,7 @@ impl Janela {
                     )
                     .on_click(cx.listener(|j, _, _, cx| j.ir(Pagina::Ajustes, cx))),
             )
-            .child(
-                botao_icone("tema", if escuro { "sol" } else { "lua" }, c.suave, &c)
-                    .on_click(cx.listener(move |j, _, _, cx| j.trocar_tema(!escuro, cx))),
-            )
+            .child(tema)
     }
 
     // --- início ---
@@ -649,7 +726,25 @@ impl Janela {
             .border_1()
             .border_color(c.borda)
             .shadow(sombra(&c))
-            .child(titulo("Entrar em uma sala"))
+            .child({
+                let mic = self.g.mic_ao_entrar;
+                linha().justify_between().gap(px(10.)).child(titulo("Entrar em uma sala")).child(
+                    linha()
+                        .id("mic-entrar")
+                        .h(px(38.))
+                        .px(px(12.))
+                        .gap(px(7.))
+                        .flex_none()
+                        .rounded(px(12.))
+                        .cursor_pointer()
+                        .font_weight(FontWeight::MEDIUM)
+                        .bg(if mic { c.destaque_leve } else { c.ficha })
+                        .text_color(if mic { c.destaque_texto } else { c.suave })
+                        .child(icone(if mic { "mic" } else { "mic-mudo" }, if mic { c.destaque_texto } else { c.suave }))
+                        .child(if mic { "Entrar com o microfone ligado" } else { "Entrar com o microfone desligado" })
+                        .on_click(cx.listener(|j, _, _, cx| j.trocar_mic_ao_entrar(cx))),
+                )
+            })
             .child(
                 linha()
                     .gap(px(10.))
@@ -832,19 +927,38 @@ impl Janela {
                     .child("Sala rápida")
                     .on_click(cx.listener(|j, _, _, cx| j.nova_sala(false, cx))),
             )
-            .child(div().pt(px(16.)).text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child("Últimas chamadas"))
+            .child(
+                linha()
+                    .pt(px(16.))
+                    .justify_between()
+                    .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child("Últimas chamadas"))
+                    .when(!ultimas.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .id("limpar")
+                                .px(px(6.))
+                                .cursor_pointer()
+                                .text_size(px(13.))
+                                .text_color(c.destaque_texto)
+                                .child("Limpar")
+                                .on_click(cx.listener(|j, _, _, cx| j.esquecer(None, cx))),
+                        )
+                    }),
+            )
             .when(ultimas.is_empty(), |d| {
-                d.child(
-                    div()
-                        .text_color(c.fraca)
-                        .child("As salas em que você entrar aparecem aqui, para voltar com um toque."),
-                )
+                d.child(div().text_color(c.fraca).child(if self.g.lembrar_salas {
+                    "As salas em que você entrar aparecem aqui, para voltar com um toque."
+                } else {
+                    "Você pediu para não guardar as salas. Dá para mudar em Ajustes."
+                }))
             })
             .children(ultimas.into_iter().enumerate().map(|(i, r)| {
                 let passa = c.ficha;
-                let sala = r.sala.clone();
+                let (sala, esquece) = (r.sala.clone(), r.sala.clone());
+                let grupo = SharedString::from(format!("ultima-{i}"));
                 linha()
                     .id(("ultima", i))
+                    .group(grupo.clone())
                     .h(px(50.))
                     .px(px(6.))
                     .gap(px(10.))
@@ -863,6 +977,16 @@ impl Janela {
                                     .child(links::nome_da_sala(&r.sala).to_owned()),
                             )
                             .child(div().text_size(px(12.)).text_color(c.fraca).child(ha_quanto(r.quando))),
+                    )
+                    .child(
+                        botao_icone(("esquece", i), "fechar", c.fraca, &c)
+                            .invisible()
+                            .group_hover(grupo, |s| s.visible())
+                            .tooltip(dica("Esquecer esta sala", &c))
+                            .on_click(cx.listener(move |j, _, _, cx| {
+                                cx.stop_propagation();
+                                j.esquecer(Some(&esquece), cx)
+                            })),
                     )
                     .on_click(cx.listener(move |j, _, _, cx| j.entrar_ou_voltar(sala.clone(), cx)))
             }))
@@ -963,12 +1087,15 @@ impl Janela {
                     .child(opcao(
                         "Entrar com o microfone ligado",
                         "Desligado, você entra só ouvindo.",
-                        chave("ch-mic", self.g.mic_ao_entrar, &c).on_click(cx.listener(|j, _, _, cx| {
-                            j.g.mic_ao_entrar = !j.g.mic_ao_entrar;
-                            j.gravar();
-                            cx.notify();
-                        })),
+                        chave("ch-mic", self.g.mic_ao_entrar, &c).on_click(cx.listener(|j, _, _, cx| j.trocar_mic_ao_entrar(cx))),
                     )),
+            )
+            .child(
+                bloco("Privacidade").child(opcao(
+                    "Lembrar das salas em que entrei",
+                    "Ficam só neste computador. Desligar apaga a lista de agora. As favoritas continuam.",
+                    chave("ch-lembrar", self.g.lembrar_salas, &c).on_click(cx.listener(|j, _, _, cx| j.trocar_lembrar(cx))),
+                )),
             )
             .child(
                 bloco("Abrir e fechar")
@@ -1186,10 +1313,12 @@ fn lugares(ch: &Chamada, eu: &str, previa: bool) -> Vec<Lugar> {
         (true, false) => (Some(meu), None),
         _ => (None, Some(meu)),
     };
+    let aberta = |id: &String, canal| !ch.fechadas.contains(&(id.clone(), canal));
     l.extend(antes);
     l.extend(ch.pessoas.iter().filter(|p| p.screen).map(|p| de(p, "screen")));
     l.extend(ch.extras.iter().filter_map(|(id, canal)| Some(de(ch.pessoas.iter().find(|p| p.id == *id)?, canal))));
-    l.extend(ch.pessoas.iter().map(|p| de(p, if p.camera { "camera" } else { "mic" })));
+    l.retain(|l| l.eu || aberta(&l.id, l.canal));
+    l.extend(ch.pessoas.iter().map(|p| de(p, if p.camera && aberta(&p.id, "camera") { "camera" } else { "mic" })));
     l.extend(depois);
     l
 }
@@ -1245,8 +1374,41 @@ impl Janela {
                     .when(conversa, |d| d.child(self.conversa(cx))),
             )
             .when(!ouvintes.is_empty(), |d| d.child(self.faixa(ouvintes, cx)))
+            .children(self.fechadas(cx))
             .child(self.controles(&c, ha_imagem, cx))
             .into_any_element()
+    }
+
+    /// O caminho de volta para o que foi fechado.
+    fn fechadas(&self, cx: &mut Cx) -> Option<impl IntoElement + use<>> {
+        let c = self.cores;
+        let ch = self.ch.as_ref()?;
+        let l: Vec<_> = ch
+            .fechadas
+            .iter()
+            .filter_map(|(id, canal)| {
+                let p = ch.pessoas.iter().find(|p| p.id == *id)?;
+                let nome = format!("{} de {}", nome_do_canal(canal)?, p.name);
+                Some((id.clone(), *canal, SharedString::from(nome)))
+            })
+            .collect();
+        (!l.is_empty()).then(|| {
+            linha()
+                .id("fechadas")
+                .flex_none()
+                .gap(px(8.))
+                .overflow_x_scroll()
+                .child(div().flex_none().text_size(px(13.)).text_color(c.fraca).child("Você fechou"))
+                .children(l.into_iter().map(|(id, canal, nome)| {
+                    botao_vazio(SharedString::from(format!("volta-{id}-{canal}")), false, &c)
+                        .h(px(32.))
+                        .flex_none()
+                        .child(icone("tela", c.destaque_texto).size(px(15.)))
+                        .child(div().max_w(px(180.)).truncate().child(nome))
+                        .child(div().text_color(c.destaque_texto).child("Ver"))
+                        .on_click(cx.listener(move |j, _, _, cx| j.trocar_transmissao(&id, canal, cx)))
+                }))
+        })
     }
 
     /// Quem não está mostrando nada, em uma linha, quando a grade é só das transmissões.
@@ -1385,7 +1547,7 @@ impl Janela {
         // O que sobra da janela depois da lateral, da conversa, do topo e dos controles.
         let janela = window.viewport_size();
         let conversa = self.ch.as_ref().is_some_and(|c| c.conversa_aberta);
-        let largura = f32::from(janela.width) - if self.cheia { 0. } else { LATERAL + 80. + if conversa { 276. } else { 0. } };
+        let largura = f32::from(janela.width) - if self.cheia { 0. } else { self.largura_da_lateral() + 80. + if conversa { 276. } else { 0. } };
         let altura = f32::from(janela.height) - if self.cheia { 0. } else { 280. };
         let colunas = colunas_para(n, largura.max(1.), altura.max(1.));
         let linhas: Vec<Vec<Lugar>> = todos.chunks(colunas).map(<[_]>::to_vec).collect();
@@ -1446,9 +1608,11 @@ impl Janela {
         let (id3, id4) = (l.id.clone(), l.id.clone());
         let (id, canal, id2) = (l.id.clone(), l.canal, l.id.clone());
         let chave = SharedString::from(format!("q-{}-{}", l.id, l.canal));
+        let (id5, grupo) = (l.id.clone(), chave.clone());
         let pede = self.canal();
         div()
             .id(chave.clone())
+            .group(chave.clone())
             .size_full()
             .relative()
             .overflow_hidden()
@@ -1560,6 +1724,32 @@ impl Janela {
                         }))
                     }),
             )
+            .when(l.imagem() && !l.eu && !self.cheia, |d| {
+                d.child(
+                    linha()
+                        .id(SharedString::from(format!("{chave}-fecha")))
+                        .absolute()
+                        .right(px(8.))
+                        .top(px(8.))
+                        .h(px(26.))
+                        .px(px(7.))
+                        .gap(px(6.))
+                        .rounded(px(8.))
+                        .bg(hsla(0., 0., 0.16, 0.9))
+                        .text_color(gpui::white())
+                        .text_size(px(13.))
+                        .cursor_pointer()
+                        .invisible()
+                        .group_hover(grupo, |s| s.visible())
+                        .hover(|s| s.bg(hsla(0.02, 0.75, 0.42, 0.95)))
+                        .child(icone("fechar", gpui::white()).size(px(14.)))
+                        .when(grande, |d| d.child("Fechar"))
+                        .on_click(cx.listener(move |j, _, _, cx| {
+                            cx.stop_propagation();
+                            j.trocar_transmissao(&id5, canal, cx)
+                        })),
+                )
+            })
             // O som deste quadro: um toque cala só ele, o outro botão do mouse abre o volume.
             .children(som.map(|(canal, s)| {
                 let mudo = s.vale() == 0.;
@@ -2485,11 +2675,24 @@ impl Janela {
         });
         coluna()
             .gap(px(8.))
-            .child(secao("Som", &c))
+            .child(linha().justify_between().gap(px(10.)).child(secao("Som", &c)).children(self.som_no_ar().map(|s| {
+                let calada = s == "nenhum";
+                linha()
+                    .min_w_0()
+                    .gap(px(6.))
+                    .text_size(px(13.))
+                    .text_color(if calada { c.fraca } else { c.destaque_texto })
+                    .child(icone(if calada { "surdo" } else { "som" }, if calada { c.fraca } else { c.destaque_texto }).size(px(15.)))
+                    .child(div().min_w_0().truncate().child(if calada {
+                        "A sala não ouve o seu computador".to_owned()
+                    } else {
+                        format!("A sala ouve agora: {s}")
+                    }))
+            })))
             .child(linha().gap(px(6.)).children(modos))
             .map(|d| match e.som {
                 SomDaTela::Tudo => d.child(
-                    div().text_size(px(13.)).text_color(c.fraca).child("Vai tudo o que toca aqui, menos a voz da chamada."),
+                    div().text_size(px(13.)).text_color(c.fraca).child("Vai tudo o que toca aqui, até as notificações. Só a voz da chamada fica de fora."),
                 ),
                 SomDaTela::Apps if vazio => d.child(
                     div()

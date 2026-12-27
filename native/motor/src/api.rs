@@ -81,6 +81,14 @@ fn perfil_de(v: &Value) -> Option<Perfil> {
     (!nome.is_empty()).then(|| Perfil { usuario, nome, bio: t("bio"), foto: a["avatarUrl"].as_str().map(Into::into), recursos })
 }
 
+/// O número da sessão, que vem escrito no meio do token.
+fn sessao_do_token(token: &str) -> Option<String> {
+    let meio = token.split('.').nth(1)?.replace('-', "+").replace('_', "/");
+    let meio = format!("{meio}{}", "=".repeat(meio.len().wrapping_neg() % 4));
+    let v: Value = serde_json::from_slice(&gstreamer::glib::base64_decode(&meio)).ok()?;
+    v["sid"].as_str().map(Into::into)
+}
+
 impl Api {
     /// A partir do endereço do WebSocket, como o site.
     pub fn nova(ws: &str) -> Self {
@@ -198,6 +206,15 @@ impl Api {
         Ok(Some(v["token"].as_str().context("sessão não renovada")?.into()))
     }
 
+    /// Encerra a sessão no Go Live, como o site faz ao sair: uma cópia deste token deixa de valer.
+    pub fn encerrar(&self, conta: &str) -> Result<()> {
+        let sid = sessao_do_token(conta).context("token sem sessão")?;
+        let p = self.agente.post(format!("{}/auth/sessions/revoke", self.base));
+        let r = p.header("Authorization", format!("Bearer {conta}")).send_json(serde_json::json!({ "sid": sid }))?;
+        anyhow::ensure!(r.status().is_success(), "o Go Live respondeu {}", r.status().as_u16());
+        Ok(())
+    }
+
     /// Quem assina pode ter pedido para não ver o cartão dos parceiros.
     pub fn quer_parceiros(&self, conta: &str) -> Result<bool> {
         let v = self.ler("/auth/me", Some(conta))?;
@@ -306,6 +323,15 @@ fn fechar(s: &str) -> String {
 mod testes {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_sessao_vem_no_token() {
+        // {"sid":"a-b?>1","u":"ã"}, com os sinais que o base64 da internet troca.
+        assert_eq!(sessao_do_token("x.eyJzaWQiOiJhLWI_PjEiLCJ1Ijoiw6MifQ.y").as_deref(), Some("a-b?>1"));
+        for ruim in ["", "x", "x.@@.y", "x.e30.y"] {
+            assert_eq!(sessao_do_token(ruim), None);
+        }
+    }
 
     #[test]
     fn turn_no_formato_do_gstreamer() {

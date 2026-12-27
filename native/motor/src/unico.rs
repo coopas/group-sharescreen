@@ -20,11 +20,15 @@ pub fn chegar(sala: Option<&str>, espera: Duration, avisa: impl Fn(Option<String
 
 fn chegar_em(e: &Path, sala: Option<&str>, espera: Duration, avisa: impl Fn(Option<String>) + Send + 'static) -> bool {
     let ate = Instant::now() + espera;
-    while ligar(e).is_some() && Instant::now() < ate {
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    if ligar(e).is_some_and(|mut c| entregar(&mut c, sala)) {
-        return false;
+    while let Some(mut c) = ligar(e) {
+        if Instant::now() < ate {
+            drop(c);
+            std::thread::sleep(Duration::from_millis(100));
+        } else if entregar(&mut c, sala) {
+            return false;
+        } else {
+            break;
+        }
     }
     if let Err(x) = ouvir(e, avisa) {
         // Sem isto o app funciona, só não reconhece a segunda abertura.
@@ -109,7 +113,7 @@ mod janelas {
     };
     use windows::{
         Win32::{
-            Foundation::{ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE},
+            Foundation::{ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE},
             Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX},
             System::Pipes::{
                 ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
@@ -131,7 +135,16 @@ mod janelas {
         // O Windows só deixa vir para a frente quem a janela da vez autorizou, e a da vez é esta.
         // SAFETY: sem ponteiros.
         let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
-        OpenOptions::new().read(true).write(true).open(e).ok()
+        let ate = Instant::now() + RESPOSTA;
+        loop {
+            match OpenOptions::new().read(true).write(true).open(e) {
+                // Há um app, atendendo outra abertura.
+                Err(x) if x.raw_os_error() == Some(ERROR_PIPE_BUSY.0 as i32) && Instant::now() < ate => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                r => return r.ok(),
+            }
+        }
     }
 
     pub fn esperar_resposta(c: &mut Fio) -> bool {
@@ -199,6 +212,9 @@ mod testes {
         let prazo = Duration::from_secs(2);
         assert_eq!(ouve.recv_timeout(prazo).unwrap().as_deref(), Some("estudo-rust"));
         assert_eq!(ouve.recv_timeout(prazo).unwrap(), None);
+        // Quem clica várias vezes no ícone.
+        let juntas: Vec<_> = (0..8).map(|_| std::thread::spawn({ let e = e.clone(); move || chegar_em(&e, Some("x"), z, |_| {}) })).collect();
+        assert!(juntas.into_iter().all(|j| !j.join().unwrap()), "nenhuma vira um segundo app");
         let _ = std::fs::remove_file(e);
     }
 
