@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Go Live Rust
+Comment=Cliente leve e não oficial do Go Live
+Comment[en]=Lightweight, unofficial Go Live client
+Exec=golive-rust %u
+Icon=golive-rust
+Terminal=false
+Categories=Network;AudioVideo;Chat;
+Keywords=tela;chamada;screen;share;call;
+StartupWMClass=golive-rust

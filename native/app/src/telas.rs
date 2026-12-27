@@ -1730,6 +1730,8 @@ impl Janela {
     fn mostrar_tela(&self, window: &Window, cx: &mut Cx) -> Div {
         let c = self.cores;
         let e = &self.g.envio;
+        #[cfg(windows)]
+        let telas = self.lista_de_telas(cx);
         let prontas = PRONTAS.iter().enumerate().map(|(i, p)| {
             let aqui = e.e(p);
             coluna()
@@ -1762,7 +1764,7 @@ impl Janela {
         };
         let dentro = coluna().gap(px(14.));
         #[cfg(windows)]
-        let dentro = dentro.child(self.lista_de_telas(cx));
+        let dentro = dentro.child(telas);
         let dentro = dentro
             .child(linha().items_stretch().gap(px(8.)).children(prontas))
             .child(self.som_da_tela(cx))
