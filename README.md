@@ -40,7 +40,8 @@ Cliente nativo e **não oficial** do [Go Live](https://golive.nemtudo.me), feito
 | --- | --- |
 | ![Escolha do que mostrar e de quais apps vai o som](docs/rust/mostrar-tela.webp) | ![Ajustes com a tela no ar](docs/rust/tela-no-ar.webp) |
 | ![Só as telas, com as pessoas em uma faixa](docs/rust/so-telas.webp) | ![Edição do perfil](docs/rust/perfil.webp) |
-| ![Tela inicial clara](docs/rust/inicio-claro.webp) | ![Paletas de cores](docs/rust/paletas.webp) |
+| ![Barra encolhida e uma transmissão fechada](docs/rust/barra-curta.webp) | ![Tela inicial clara](docs/rust/inicio-claro.webp) |
+| ![Paletas de cores](docs/rust/paletas.webp) | |
 
 ## Instalar
 
@@ -102,7 +103,7 @@ Cada célula mostra quadros por segundo e fidelidade em dB (PSNR: quanto maior, 
 
 **Em resumo:** com internet boa, a imagem fica no nível do modo novo do site, com mais quadros por segundo.
 **Com 3 Mbps ou menos, o modo novo do site é claramente melhor**, porque usa um formato de vídeo mais econômico que ainda não ligamos aqui.
-São medidas de uma rodada, em uma placa só. Repita com `native/comparar.sh`.
+São medidas da versão 0.1, de uma rodada, em uma placa só. Repita com `native/comparar.sh`.
 
 ## O que ainda não está pronto
 

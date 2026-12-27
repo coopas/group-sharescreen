@@ -22,6 +22,10 @@ async fn troca_de_nivel_sem_travar() {
     let _n = Navegador::abrir(&serv, NAV, "");
     relatorio(&serv, NAV, s(20), |r| r["largura"] == 1920).await;
     sleep(s(3)).await;
+    // A conta do navegador é a soma desde o começo: sem separar, não dá para saber onde parou.
+    let congelado = async || relatorio(&serv, NAV, s(1), |_| true).await["congelado_ms"].as_f64().unwrap();
+    let mut antes = congelado().await;
+    println!("ao entrar: congelado {antes} ms");
     for (tier, largura) in [
         ("576p30", 1024),
         ("1080p60", 1920),
@@ -31,8 +35,11 @@ async fn troca_de_nivel_sem_travar() {
         let t0 = Instant::now();
         qualidade(&serv, NAV, tier, false);
         relatorio(&serv, NAV, s(5), |r| r["largura"] == largura).await;
-        println!("{tier} em {:?}", t0.elapsed());
+        let levou = t0.elapsed();
         sleep(s(3)).await;
+        let agora = congelado().await;
+        println!("{tier} em {levou:?}, congelado {} ms", agora - antes);
+        antes = agora;
     }
     let r = relatorio(&serv, NAV, s(1), |_| true).await;
     println!(
