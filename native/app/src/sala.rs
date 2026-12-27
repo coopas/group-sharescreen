@@ -16,6 +16,7 @@ use motor::{
     transmissao::{Opcoes, Transmissao},
 };
 use std::{
+    path::PathBuf,
     collections::{BTreeSet, HashMap},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -128,6 +129,8 @@ pub struct Meios {
     pub captcha: Captcha,
     pub mudo: bool,
     pub teste: bool,
+    /// O que aparece como tela no modo de teste, em vez das barras: um H.264 puro.
+    pub video: Option<PathBuf>,
 }
 
 enum Interno {
@@ -397,7 +400,7 @@ impl Centro {
             Interno::Tela(alvo, t) => {
                 let fonte = match alvo {
                     Ok(a) => Fonte::Tela(a),
-                    Err(_) if teste => Fonte::Teste,
+                    Err(_) if teste => self.meios.video.clone().map_or(Fonte::Teste, Fonte::Arquivo),
                     // Fechar a janela do sistema é desistir, não um erro.
                     Err(_) => return self.avisar(Aviso::Tela(false)),
                 };
@@ -688,6 +691,10 @@ mod testes {
     }
 
     async fn janela(serv: &Servidor, nome: &str, mic: bool) -> Janela {
+        janela_com(serv, "sala", nome, mic, None).await
+    }
+
+    async fn janela_com(serv: &Servidor, sala: &str, nome: &str, mic: bool, video: Option<PathBuf>) -> Janela {
         let (pede, pedidos) = flume::unbounded();
         let (avisos, ouve) = flume::unbounded();
         let (quadros, _) = Quadros::novo();
@@ -696,11 +703,12 @@ mod testes {
             captcha: Arc::new(|| Box::pin(async { Ok("ficha".into()) })),
             mudo: true,
             teste: true,
+            video,
         };
         tokio::spawn(Centro::novo(meios, avisos, quadros.clone()).rodar(pedidos));
         let j = Janela { pede, ouve, quadros };
         j.pede(Pedido::Entrar(Entrada {
-            sala: "sala".into(),
+            sala: sala.into(),
             nome: nome.into(),
             conta: None,
             confirmar: false,
@@ -823,11 +831,56 @@ mod testes {
             captcha: Arc::new(|| Box::pin(async { Ok("ficha".into()) })),
             mudo: true,
             teste: true,
+            video: None,
         };
         tokio::spawn(Centro::novo(meios, avisos, Quadros::novo().0).rodar(pedidos));
         let e = Entrada { sala: "s".into(), nome: "Ana".into(), conta: None, confirmar: false, mic: false };
         pede.send(Pedido::Entrar(e)).ok().unwrap();
         let espera = async { while ouve.recv_async().await.unwrap() != Aviso::Fora("full".into()) {} };
         tokio::time::timeout(Duration::from_secs(5), espera).await.unwrap();
+    }
+
+    /// Uma sala com gente de mentira para ver e fotografar a janela:
+    /// `GOLIVE_DEMO=7100 cargo test -p golive-rust demonstracao -- --ignored`, com a pasta dos vídeos em `GOLIVE_VIDEOS`.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "fica de pé até ser encerrada"]
+    async fn demonstracao() {
+        let porta = std::env::var("GOLIVE_DEMO").ok().and_then(|p| p.parse().ok()).unwrap_or(7100);
+        let videos = std::env::var_os("GOLIVE_VIDEOS").map(PathBuf::from);
+        let serv = Servidor::abrir("127.0.0.1", porta).await.unwrap();
+        serv.modo(|m| {
+            let s = |n: &str, d: &str, p, t| json!({"handle":n,"description":d,"peopleCount":p,"screenCount":t});
+            let rotas = [
+                ("/rooms", json!({"rooms":[
+                    s("noite-de-jogos", "Só partidas rápidas, pode chegar", 7, 2),
+                    s("estudo-rust", "Programando juntos, microfone aberto", 5, 1),
+                    s("cinema-da-turma", "", 4, 1),
+                    s("desenho-ao-vivo", "Aquarela e café", 3, 1),
+                    s("musica-boa", "Peça a próxima no chat", 2, 0),
+                ]})),
+                ("/rooms/estudo-rust/exists", json!({"exists":true})),
+                ("/partner/ad-gate", json!({"partner":null})),
+                ("/partner", json!({"partner":null})),
+            ];
+            m.rotas.extend(rotas.map(|(r, v)| (r.to_owned(), v)));
+        });
+        let mut todos = vec![];
+        for (nome, video) in [("Marina", Some("editor.h264")), ("Téo", None), ("Lia", Some("painel.h264")), ("Caio", None)] {
+            let j = janela_com(&serv, "estudo-rust", nome, true, video.zip(videos.as_ref()).map(|(v, p)| p.join(v))).await;
+            if video.is_some() {
+                j.pede(Pedido::Mostrar(Tela { alvo: None, nivel: "1080p30".into(), texto: true, som: false }));
+            }
+            todos.push(j);
+        }
+        for (i, t) in ["Oi, gente!", "Abri o editor aí, dá para ler?", "Lendo tudo, ficou nítido"].iter().enumerate() {
+            todos[i].pede(Pedido::Dizer((*t).into()));
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+        todos[2].pede(Pedido::Mic(false));
+        todos[3].pede(Pedido::Mic(false));
+        loop {
+            todos.iter().for_each(|j| j.ouve.drain().for_each(drop));
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
     }
 }

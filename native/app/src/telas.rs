@@ -1,0 +1,1813 @@
+//! O desenho da janela. Medidas do mockup aprovado: painéis com raio 22, botões de 40, linhas de 60.
+
+use crate::{
+    arte::{bicho, fundo},
+    campo::Campo,
+    cores::{self, Cores, degrade},
+    guardado::Recente,
+    janela::{Chamada, Dialogo, Janela, ORIGINAL, Pagina, SITE, Salas, Video, agora},
+    sala::{Conexao, PAUSA, Pausa, Pedido},
+    sons::Som,
+};
+use gpui::{
+    Animation, AnimationExt, AnyElement, App, BoxShadow, ClickEvent, Context, Decorations, Div, Entity, FontWeight,
+    Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ObjectFit, ParentElement, Render, ResizeEdge,
+    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage, Window, canvas, div, hsla,
+    img, point, prelude::FluentBuilder, px, relative, svg,
+};
+use motor::{links, proto::Pessoa};
+use std::{collections::HashSet, time::Duration};
+
+const LATERAL: f32 = 248.;
+const COLUNA: f32 = 236.;
+const NIVEIS: [(&str, &str); 5] =
+    [("720p30", "720p"), ("720p60", "720p60"), ("1080p30", "1080p"), ("1080p60", "1080p60"), ("1440p60", "1440p60")];
+
+type Cx<'a> = Context<'a, Janela>;
+
+fn suave(t: f32) -> f32 {
+    1. - (1. - t).powi(5)
+}
+
+fn icone(nome: &'static str, cor: Hsla) -> gpui::Svg {
+    svg().path(nome).size(px(19.)).flex_none().text_color(cor)
+}
+
+fn sombra(c: &Cores) -> Vec<BoxShadow> {
+    vec![BoxShadow {
+        color: c.sombra,
+        offset: point(px(0.), px(18.)),
+        blur_radius: px(44.),
+        spread_radius: px(-20.),
+        inset: false,
+    }]
+}
+
+fn linha() -> Div {
+    div().flex().items_center()
+}
+
+fn coluna() -> Div {
+    div().flex().flex_col()
+}
+
+fn titulo(t: impl Into<SharedString>) -> Div {
+    div().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).child(t.into())
+}
+
+fn secao(t: impl Into<SharedString>, c: &Cores) -> Div {
+    div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(c.fraca).child(t.into())
+}
+
+/// Botão cheio (uma ação por tela) ou claro.
+fn botao(id: impl Into<gpui::ElementId>, rotulo: impl Into<SharedString>, cheio: bool, c: &Cores) -> Stateful<Div> {
+    botao_vazio(id, cheio, c).child(rotulo.into())
+}
+
+fn botao_vazio(id: impl Into<gpui::ElementId>, cheio: bool, c: &Cores) -> Stateful<Div> {
+    let (fundo, texto, passa) = if cheio {
+        (c.destaque, c.no_destaque, c.destaque.opacity(0.88))
+    } else {
+        (c.cartao, c.tinta, c.destaque_leve)
+    };
+    linha()
+        .id(id.into())
+        .h(px(40.))
+        .px(px(18.))
+        .gap(px(8.))
+        .justify_center()
+        .flex_none()
+        .rounded(px(12.))
+        .bg(fundo)
+        .text_color(texto)
+        .font_weight(FontWeight::MEDIUM)
+        .whitespace_nowrap()
+        .cursor_pointer()
+        .when(!cheio, |d| d.border_1().border_color(c.borda))
+        .hover(move |s| s.bg(passa))
+        .active(|s| s.opacity(0.75))
+}
+
+fn botao_icone(id: impl Into<gpui::ElementId>, nome: &'static str, cor: Hsla, c: &Cores) -> Stateful<Div> {
+    let passa = c.ficha;
+    linha()
+        .id(id.into())
+        .size(px(34.))
+        .flex_none()
+        .justify_center()
+        .rounded(px(10.))
+        .cursor_pointer()
+        .hover(move |s| s.bg(passa))
+        .active(|s| s.opacity(0.6))
+        .child(icone(nome, cor))
+}
+
+fn chave(id: &'static str, ligada: bool, c: &Cores) -> Stateful<Div> {
+    div()
+        .id(id)
+        .w(px(42.))
+        .h(px(24.))
+        .p(px(3.))
+        .flex_none()
+        .rounded_full()
+        .cursor_pointer()
+        .bg(if ligada { c.destaque } else { c.borda })
+        .child(
+            div()
+                .size(px(18.))
+                .rounded_full()
+                .bg(if ligada { c.no_destaque } else { c.cartao })
+                .when(ligada, |d| d.ml(px(18.))),
+        )
+}
+
+fn retrato(nome: &str, lado: f32, c: &Cores) -> Div {
+    div()
+        .size(px(lado))
+        .flex_none()
+        .p(px(lado * 0.07))
+        .rounded(px(lado * 0.33))
+        .bg([c.destaque_leve, c.mata.opacity(0.26), c.noite.opacity(0.24)][fundo(nome)])
+        .child(img(bicho(nome)).size_full().object_fit(ObjectFit::Contain))
+}
+
+fn caixa(campo: &Entity<Campo>, c: &Cores) -> Div {
+    linha()
+        .h(px(40.))
+        .px(px(14.))
+        .gap(px(10.))
+        .rounded(px(12.))
+        .bg(c.campo)
+        .border_1()
+        .border_color(c.borda)
+        .overflow_hidden()
+        .child(div().flex_1().min_w_0().child(campo.clone()))
+}
+
+fn ha_quanto(quando: u64) -> String {
+    match agora().saturating_sub(quando) {
+        0..=119 => "Agora há pouco".into(),
+        s @ 120..=3599 => format!("Há {} min", s / 60),
+        s @ 3600..=86_399 => format!("Há {} h", s / 3600),
+        s @ 86_400..=172_799 => {
+            let _ = s;
+            "Ontem".into()
+        }
+        s => format!("Há {} dias", s / 86_400),
+    }
+}
+
+fn contar(n: usize, um: &str, muitos: &str) -> String {
+    if n == 1 { format!("1 {um}") } else { format!("{n} {muitos}") }
+}
+
+impl Render for Janela {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = self.cores;
+        let sem_moldura = matches!(window.window_decorations(), Decorations::Client { .. });
+        let em_sala = self.pagina == Pagina::Chamada && self.ch.is_some();
+        if !em_sala {
+            self.a_vista(HashSet::new(), cx);
+        }
+        let dentro: AnyElement = match self.pagina {
+            Pagina::Chamada if em_sala => self.chamada(window, cx),
+            Pagina::Ajustes => self.ajustes(cx),
+            _ => self.inicio(cx),
+        };
+        let cheia = self.cheia && em_sala;
+        let pagina = self.pagina as usize;
+        let corpo = div()
+            .size_full()
+            .flex()
+            .gap(px(12.))
+            .when(!cheia, |d| d.px(px(16.)).pb(px(68.)).pt(px(if sem_moldura { 0. } else { 16. })))
+            .when(!cheia, |d| d.child(self.lateral(cx)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .overflow_hidden()
+                    .when(!cheia, |d| d.rounded(px(22.)).bg(degrade(135., c.folha)).shadow(sombra(&c)))
+                    .child(
+                        div().size_full().relative().child(dentro).with_animation(
+                            ("pagina", pagina),
+                            Animation::new(Duration::from_millis(240)).with_easing(suave),
+                            |d, t| d.opacity(t).left(px((1. - t) * 22.)),
+                        ),
+                    ),
+            );
+        div()
+            .id("janela")
+            .size_full()
+            .flex()
+            .flex_col()
+            .relative()
+            .track_focus(&self.foco)
+            .bg(degrade(180., c.fundo))
+            .font_family("Outfit")
+            .text_size(px(14.))
+            .text_color(c.tinta)
+            .on_key_down(cx.listener(Self::tecla))
+            .when(sem_moldura && !cheia, |d| d.child(self.moldura(window, cx)))
+            .child(div().flex_1().min_h_0().child(corpo))
+            .children(self.cartao_do_parceiro(cx))
+            .children(self.recado.clone().map(|r| recado(r, &c)))
+            .children(self.dialogo(cx))
+            .children(self.pausa(window, cx))
+            // Por último: nada fica na frente dela.
+            .child(marca(cx))
+            .when(sem_moldura && !cheia && !window.is_maximized(), |d| d.children(bordas()))
+    }
+}
+
+/// A marca d'água que a licença do Go Live exige em toda modificação (components/ForkWatermark.tsx).
+/// NÃO remova, esconda, altere nem enfraqueça: isso viola a licença do projeto.
+fn marca(cx: &mut Cx) -> impl IntoElement {
+    div().absolute().left_0().right_0().bottom(px(8.)).px(px(16.)).flex().justify_center().child(
+        linha()
+            .gap(px(12.))
+            .px(px(16.))
+            .py(px(10.))
+            .rounded(px(12.))
+            .bg(hsla(0., 0., 0., 0.8))
+            .text_color(gpui::white())
+            .text_size(px(16.))
+            .child(img("marca-original.png").size(px(32.)).rounded(px(6.)))
+            .child("Você está usando uma modificação do Go Live.")
+            .child(
+                div()
+                    .id("original")
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .underline()
+                    .cursor_pointer()
+                    .child("Ir para o Go Live original")
+                    .on_click(cx.listener(|_, _, _, cx| cx.open_url(ORIGINAL))),
+            ),
+    )
+}
+
+fn recado(r: SharedString, c: &Cores) -> impl IntoElement {
+    div().absolute().left_0().right_0().top(px(28.)).flex().justify_center().child(
+        div()
+            .max_w(px(560.))
+            .px(px(18.))
+            .py(px(12.))
+            .rounded(px(14.))
+            .bg(c.tinta)
+            .text_color(c.folha[0])
+            .shadow(sombra(c))
+            .child(r.clone())
+            .with_animation(
+                SharedString::from(format!("recado-{r}")),
+                Animation::new(Duration::from_millis(220)).with_easing(suave),
+                |d, t| d.opacity(t).mt(px((t - 1.) * 16.)),
+            ),
+    )
+}
+
+/// Em sistema sem moldura própria (GNOME no Wayland), as pontas também redimensionam.
+fn bordas() -> Vec<AnyElement> {
+    let faixa = |e: ResizeEdge| {
+        div().absolute().on_mouse_down(MouseButton::Left, move |_, window, _| window.start_window_resize(e))
+    };
+    vec![
+        faixa(ResizeEdge::Left).left_0().top(px(8.)).bottom(px(8.)).w(px(5.)).cursor_ew_resize().into_any_element(),
+        faixa(ResizeEdge::Right).right_0().top(px(8.)).bottom(px(8.)).w(px(5.)).cursor_ew_resize().into_any_element(),
+        faixa(ResizeEdge::Bottom).bottom_0().left(px(8.)).right(px(8.)).h(px(5.)).cursor_ns_resize().into_any_element(),
+        faixa(ResizeEdge::BottomRight).bottom_0().right_0().size(px(10.)).cursor_nwse_resize().into_any_element(),
+        faixa(ResizeEdge::BottomLeft).bottom_0().left_0().size(px(10.)).cursor_nesw_resize().into_any_element(),
+    ]
+}
+
+impl Janela {
+    fn tecla(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Cx) {
+        let k = &e.keystroke;
+        let escrevendo = !self.foco.is_focused(window);
+        match k.key.as_str() {
+            "escape" => self.fechar(window, cx),
+            "f11" if self.ch.is_some() => self.tela_cheia(window, cx),
+            "m" if !escrevendo && self.dialogo.is_none() && !k.modifiers.modified() => self.trocar_mic(cx),
+            _ => {}
+        }
+    }
+
+    fn moldura(&self, window: &Window, cx: &mut Cx) -> impl IntoElement {
+        let c = self.cores;
+        let _ = window;
+        linha()
+            .h(px(40.))
+            .px(px(16.))
+            .flex_none()
+            .child(
+                div()
+                    .id("arrastar")
+                    .flex_1()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .text_color(c.fraca)
+                    .child("Go Live Rust")
+                    .on_mouse_down(MouseButton::Left, |e, window, _| {
+                        if e.click_count == 2 { window.zoom_window() } else { window.start_window_move() }
+                    }),
+            )
+            .child(botao_icone("min", "minimizar", c.suave, &c).on_click(|_, w, _| w.minimize_window()))
+            .child(botao_icone("max", "maximizar", c.suave, &c).on_click(|_, w, _| w.zoom_window()))
+            .child(botao_icone("fim", "fechar", c.suave, &c).on_click(cx.listener(|_, _, _, cx| cx.quit())))
+    }
+
+    // --- lateral ---
+
+    fn lateral(&self, cx: &mut Cx) -> impl IntoElement {
+        let c = self.cores;
+        let item = |id: &'static str, icon: &'static str, nome: &'static str, aqui: bool| {
+            let passa = c.ficha;
+            linha()
+                .id(id)
+                .h(px(40.))
+                .px(px(10.))
+                .gap(px(12.))
+                .flex_none()
+                .rounded(px(12.))
+                .text_size(px(15.))
+                .cursor_pointer()
+                .map(|d| {
+                    if aqui {
+                        d.bg(c.destaque_leve).text_color(c.destaque_texto).font_weight(FontWeight::SEMIBOLD)
+                    } else {
+                        d.text_color(c.suave).hover(move |s| s.bg(passa))
+                    }
+                })
+                .child(icone(icon, c.destaque_texto))
+                .child(nome)
+        };
+        let aqui = self.pagina;
+        let livres: Vec<_> = self.g.favoritas.clone();
+        let recentes: Vec<Recente> =
+            self.g.recentes.iter().filter(|r| !livres.contains(&r.sala)).take(8).cloned().collect();
+        coluna()
+            .w(px(LATERAL))
+            .flex_none()
+            .h_full()
+            .p(px(12.))
+            .gap(px(2.))
+            .rounded(px(22.))
+            .bg(degrade(155., c.painel))
+            .shadow(sombra(&c))
+            .child(
+                linha()
+                    .h(px(48.))
+                    .pl(px(5.))
+                    .mb(px(6.))
+                    .gap(px(12.))
+                    .flex_none()
+                    .text_size(px(18.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(
+                        linha()
+                            .size(px(34.))
+                            .justify_center()
+                            .rounded(px(11.))
+                            .bg(c.destaque)
+                            .child(icone("tela", c.no_destaque)),
+                    )
+                    .child("Go Live Rust"),
+            )
+            .child(
+                item("nav-inicio", "inicio", "Início", aqui == Pagina::Inicio)
+                    .on_click(cx.listener(|j, _, _, cx| j.ir(Pagina::Inicio, cx))),
+            )
+            .child(
+                item("nav-ajustes", "ajustes", "Ajustes", aqui == Pagina::Ajustes)
+                    .on_click(cx.listener(|j, _, _, cx| j.ir(Pagina::Ajustes, cx))),
+            )
+            .child(
+                item("nav-pro", "pro", "Go Live Pro", false)
+                    .on_click(cx.listener(|_, _, _, cx| cx.open_url(&format!("{SITE}/pro")))),
+            )
+            .children(self.ch.as_ref().map(|ch| {
+                coluna().mt(px(12.)).gap(px(2.)).child(secao("Em chamada", &c).px(px(10.)).pb(px(4.))).child(
+                    linha()
+                        .id("voltar")
+                        .h(px(44.))
+                        .px(px(10.))
+                        .gap(px(10.))
+                        .rounded(px(12.))
+                        .bg(c.destaque_leve)
+                        .cursor_pointer()
+                        .child(div().size(px(8.)).flex_none().rounded_full().bg(c.ok))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c.destaque_texto)
+                                .child(links::nome_da_sala(&ch.sala).to_owned()),
+                        )
+                        .child(div().text_color(c.destaque_texto).child((ch.pessoas.len() + 1).to_string()))
+                        .on_click(cx.listener(|j, _, _, cx| j.ir(Pagina::Chamada, cx))),
+                )
+            }))
+            .child(
+                coluna()
+                    .id("listas")
+                    .flex_1()
+                    .min_h_0()
+                    .mt(px(12.))
+                    .overflow_y_scroll()
+                    .child(secao("Favoritas", &c).px(px(10.)).pb(px(4.)))
+                    .when(livres.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .px(px(10.))
+                                .pb(px(8.))
+                                .text_size(px(13.))
+                                .text_color(c.fraca)
+                                .child("Toque na estrela de uma sala para ela ficar aqui."),
+                        )
+                    })
+                    .children(livres.into_iter().enumerate().map(|(i, s)| self.atalho(("fav", i), s, true, cx)))
+                    .when(!recentes.is_empty(), |d| {
+                        d.child(secao("Recentes", &c).px(px(10.)).pt(px(14.)).pb(px(4.)))
+                    })
+                    .children(
+                        recentes.into_iter().enumerate().map(|(i, r)| self.atalho(("rec", i), r.sala, false, cx)),
+                    ),
+            )
+            .child(self.cartao_da_pessoa(cx))
+    }
+
+    fn atalho(&self, id: (&'static str, usize), sala: String, fav: bool, cx: &mut Cx) -> impl IntoElement + use<> {
+        let c = self.cores;
+        let passa = c.ficha;
+        let (s1, s2) = (sala.clone(), sala.clone());
+        linha()
+            .id(id)
+            .h(px(42.))
+            .px(px(10.))
+            .gap(px(10.))
+            .flex_none()
+            .rounded(px(12.))
+            .cursor_pointer()
+            .hover(move |s| s.bg(passa))
+            .child(retrato(&sala, 28., &c))
+            .child(
+                div().flex_1().min_w_0().truncate().text_color(c.suave).child(links::nome_da_sala(&sala).to_owned()),
+            )
+            .child(
+                div()
+                    .id((id.0, id.1 + 1000))
+                    .child(icone(if fav { "estrela-cheia" } else { "estrela" }, if fav { c.destaque_texto } else { c.fraca }))
+                    .on_click(cx.listener(move |j, _, _, cx| {
+                        cx.stop_propagation();
+                        j.favoritar(&s1, cx)
+                    })),
+            )
+            .on_click(cx.listener(move |j, _, _, cx| j.entrar_ou_voltar(s2.clone(), cx)))
+    }
+
+    fn entrar_ou_voltar(&mut self, sala: String, cx: &mut Cx) {
+        if self.ch.as_ref().is_some_and(|c| c.sala == sala) {
+            return self.ir(Pagina::Chamada, cx);
+        }
+        self.som(Som::Toque);
+        self.entrar(sala, false, cx);
+    }
+
+    fn cartao_da_pessoa(&self, cx: &mut Cx) -> impl IntoElement {
+        let c = self.cores;
+        let nome = self.nome();
+        let (escuro, tem) = (self.escuro, !nome.is_empty());
+        linha()
+            .h(px(54.))
+            .px(px(8.))
+            .gap(px(10.))
+            .mt(px(8.))
+            .flex_none()
+            .rounded(px(16.))
+            .bg(c.ficha)
+            .child(retrato(&nome, 36., &c))
+            .child(
+                coluna()
+                    .id("eu")
+                    .flex_1()
+                    .min_w_0()
+                    .cursor_pointer()
+                    .child(
+                        div()
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(if tem { nome } else { "Escolha um nome".into() }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(c.fraca)
+                            .child(if self.conta.is_some() { "Conta Go Live" } else { "Convidado" }),
+                    )
+                    .on_click(cx.listener(|j, _, _, cx| j.ir(Pagina::Ajustes, cx))),
+            )
+            .child(
+                botao_icone("tema", if escuro { "sol" } else { "lua" }, c.suave, &c)
+                    .on_click(cx.listener(move |j, _, _, cx| j.trocar_tema(!escuro, cx))),
+            )
+    }
+
+    // --- início ---
+
+    fn inicio(&self, cx: &mut Cx) -> AnyElement {
+        let c = self.cores;
+        let busca = self.campos.busca.read(cx).texto();
+        let parece_sala = busca.contains(['/', '.']) || busca.starts_with("priv-");
+        linha()
+            .size_full()
+            .items_start()
+            .child(
+                coluna()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(
+                        linha()
+                            .gap(px(10.))
+                            .p(px(14.))
+                            .flex_none()
+                            .border_b_1()
+                            .border_color(c.linha)
+                            .child(
+                                caixa(&self.campos.busca, &c)
+                                    .flex_1()
+                                    .child(icone(if parece_sala { "elo" } else { "busca" }, c.fraca)),
+                            )
+                            .child(
+                                botao("entrar", "Entrar", !busca.is_empty(), &c)
+                                    .on_click(cx.listener(|j, _, _, cx| j.entrar_do_campo(cx))),
+                            ),
+                    )
+                    .child(self.lista_de_salas(&busca, parece_sala, cx)),
+            )
+            .child(self.coluna_do_inicio(cx))
+            .into_any_element()
+    }
+
+    fn lista_de_salas(&self, busca: &str, parece_sala: bool, cx: &mut Cx) -> impl IntoElement {
+        let c = self.cores;
+        let vazio = |t: &'static str, x: &'static str| {
+            coluna()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .gap(px(8.))
+                .p(px(24.))
+                .child(img("capivara.png").size(px(120.)))
+                .child(titulo(t))
+                .child(div().max_w(px(380.)).text_center().text_color(c.fraca).child(x))
+                .into_any_element()
+        };
+        let salas = match &self.salas {
+            Salas::Buscando => return vazio("Procurando salas", "Um instante."),
+            Salas::SemConexao => {
+                return vazio("Sem resposta do Go Live", "Confira sua internet. A lista tenta de novo sozinha.");
+            }
+            Salas::Prontas(s) => s,
+        };
+        let procura = busca.to_lowercase();
+        let passa: Vec<_> = salas
+            .iter()
+            .filter(|s| {
+                parece_sala
+                    || s.codigo.to_lowercase().contains(&procura)
+                    || s.descricao.to_lowercase().contains(&procura)
+            })
+            .cloned()
+            .collect();
+        if passa.is_empty() {
+            return if salas.is_empty() {
+                vazio("Nenhuma sala pública aberta", "Crie uma sala e mande o link para seus amigos.")
+            } else {
+                vazio("Nada com esse nome", "Se for o código de uma sala privada, aperte Entrar.")
+            };
+        }
+        let quantas = contar(passa.len(), "sala aberta agora", "salas abertas agora");
+        coluna()
+            .id("salas")
+            .flex_1()
+            .min_h_0()
+            .px(px(14.))
+            .overflow_y_scroll()
+            .child(secao(quantas, &c).pt(px(16.)).pb(px(8.)))
+            .children(passa.into_iter().enumerate().map(|(i, s)| {
+                let fav = self.g.favoritas.contains(&s.codigo);
+                let passa = c.ficha;
+                let (s1, s2, s3) = (s.codigo.clone(), s.codigo.clone(), s.codigo.clone());
+                let mut resumo = contar(s.pessoas as usize, "pessoa", "pessoas");
+                if s.telas > 0 {
+                    resumo += &format!(" · {}", contar(s.telas as usize, "tela", "telas"));
+                }
+                if !s.descricao.is_empty() {
+                    resumo = format!("{resumo} · {}", s.descricao);
+                }
+                linha()
+                    .id(("sala", i))
+                    .min_h(px(60.))
+                    .px(px(8.))
+                    .gap(px(12.))
+                    .border_t_1()
+                    .border_color(c.linha)
+                    .cursor_pointer()
+                    .hover(move |x| x.bg(passa))
+                    .child(retrato(&s.codigo, 42., &c))
+                    .child(
+                        coluna()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div().truncate().text_size(px(16.)).font_weight(FontWeight::MEDIUM).child(s.codigo),
+                            )
+                            .child(div().truncate().text_size(px(13.)).text_color(c.fraca).child(resumo)),
+                    )
+                    .child(
+                        botao_icone(
+                            ("sala-fav", i),
+                            if fav { "estrela-cheia" } else { "estrela" },
+                            if fav { c.destaque_texto } else { c.fraca },
+                            &c,
+                        )
+                        .on_click(cx.listener(move |j, _, _, cx| {
+                            cx.stop_propagation();
+                            j.favoritar(&s1, cx)
+                        })),
+                    )
+                    .child(
+                        botao(("sala-entra", i), "Entrar", false, &c)
+                            .h(px(34.))
+                            .bg(c.destaque_leve)
+                            .text_color(c.destaque_texto)
+                            .on_click(cx.listener(move |j, _, _, cx| {
+                                cx.stop_propagation();
+                                j.entrar_ou_voltar(s2.clone(), cx)
+                            })),
+                    )
+                    .on_click(cx.listener(move |j, _, _, cx| j.entrar_ou_voltar(s3.clone(), cx)))
+            }))
+            .into_any_element()
+    }
+
+    fn coluna_do_inicio(&self, cx: &mut Cx) -> impl IntoElement {
+        let c = self.cores;
+        let ultimas: Vec<Recente> = self.g.recentes.iter().take(7).cloned().collect();
+        coluna()
+            .w(px(COLUNA + 24.))
+            .flex_none()
+            .h_full()
+            .p(px(14.))
+            .gap(px(8.))
+            .border_l_1()
+            .border_color(c.linha)
+            .child(
+                botao_vazio("mostrar", true, &c)
+                    .h(px(44.))
+                    .child(icone("tela", c.no_destaque))
+                    .child("Mostrar minha tela")
+                    .on_click(cx.listener(|j, _, w, cx| j.nova_sala(true, w, cx))),
+            )
+            .child(
+                botao_vazio("nova", false, &c)
+                    .child(icone("mais", c.destaque_texto))
+                    .child("Nova sala")
+                    .on_click(cx.listener(|j, _, w, cx| j.nova_sala(false, w, cx))),
+            )
+            .child(div().pt(px(16.)).text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child("Últimas chamadas"))
+            .when(ultimas.is_empty(), |d| {
+                d.child(
+                    div()
+                        .text_color(c.fraca)
+                        .child("As salas em que você entrar aparecem aqui, para voltar com um toque."),
+                )
+            })
+            .children(ultimas.into_iter().enumerate().map(|(i, r)| {
+                let passa = c.ficha;
+                let sala = r.sala.clone();
+                linha()
+                    .id(("ultima", i))
+                    .h(px(50.))
+                    .px(px(6.))
+                    .gap(px(10.))
+                    .rounded(px(12.))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(passa))
+                    .child(retrato(&r.sala, 34., &c))
+                    .child(
+                        coluna()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(links::nome_da_sala(&r.sala).to_owned()),
+                            )
+                            .child(div().text_size(px(12.)).text_color(c.fraca).child(ha_quanto(r.quando))),
+                    )
+                    .on_click(cx.listener(move |j, _, _, cx| j.entrar_ou_voltar(sala.clone(), cx)))
+            }))
+    }
+
+    // --- ajustes ---
+
+    fn ajustes(&self, cx: &mut Cx) -> AnyElement {
+        let c = self.cores;
+        let bloco = |t: &'static str| {
+            coluna()
+                .gap(px(12.))
+                .p(px(18.))
+                .rounded(px(16.))
+                .bg(c.cartao)
+                .border_1()
+                .border_color(c.borda)
+                .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child(t))
+        };
+        let opcao = |nome: &'static str, detalhe: &'static str, chave: Stateful<Div>| {
+            linha()
+                .gap(px(16.))
+                .child(
+                    coluna()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().font_weight(FontWeight::MEDIUM).child(nome))
+                        .child(div().text_size(px(13.)).text_color(c.fraca).child(detalhe)),
+                )
+                .child(chave)
+        };
+        let conta = match &self.conta {
+            Some(conta) => linha()
+                .gap(px(12.))
+                .child(retrato(&conta.nome, 42., &c))
+                .child(
+                    coluna()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().truncate().font_weight(FontWeight::SEMIBOLD).child(conta.nome.clone()))
+                        .child(div().text_size(px(13.)).text_color(c.fraca).child("Seu nome nas salas vem da conta.")),
+                )
+                .child(
+                    botao("sair-conta", "Sair da conta", false, &c)
+                        .on_click(cx.listener(|j, _, _, cx| j.sair_da_conta(cx))),
+                ),
+            None => coluna()
+                .gap(px(12.))
+                .child(
+                    linha().gap(px(10.)).child(caixa(&self.campos.nome, &c).flex_1()).child(
+                        botao("salvar-nome", "Salvar nome", false, &c).on_click(cx.listener(|j, _, _, cx| {
+                            j.confirmar_nome(cx);
+                            j.recado("Nome salvo.", cx);
+                        })),
+                    ),
+                )
+                .child(
+                    linha()
+                        .gap(px(12.))
+                        .child(div().flex_1().min_w_0().text_color(c.fraca).child(
+                            "Convidado tem tempo limitado para mostrar a tela. Com a conta do Go Live, vale o seu plano.",
+                        ))
+                        .child(
+                            botao("entrar-conta", "Entrar na conta", true, &c)
+                                .on_click(cx.listener(|j, _, w, cx| j.abrir_conta(w, cx))),
+                        ),
+                ),
+        };
+        coluna()
+            .id("ajustes")
+            .size_full()
+            .overflow_y_scroll()
+            .p(px(24.))
+            .gap(px(16.))
+            .child(titulo("Ajustes"))
+            .child(bloco("Você").child(conta))
+            .child(
+                bloco("Aparência")
+                    .child(self.modos(cx))
+                    .child(self.paletas(cx)),
+            )
+            .child(
+                bloco("Som")
+                    .child(opcao(
+                        "Sons da interface",
+                        "Toques curtos ao entrar, sair, ligar o microfone e receber mensagem.",
+                        chave("ch-sons", self.g.sons, &c).on_click(cx.listener(|j, _, _, cx| {
+                            j.g.sons = !j.g.sons;
+                            j.gravar();
+                            j.som(Som::Liga);
+                            cx.notify();
+                        })),
+                    ))
+                    .child(opcao(
+                        "Entrar com o microfone ligado",
+                        "Desligado, você entra só ouvindo.",
+                        chave("ch-mic", self.g.mic_ao_entrar, &c).on_click(cx.listener(|j, _, _, cx| {
+                            j.g.mic_ao_entrar = !j.g.mic_ao_entrar;
+                            j.gravar();
+                            cx.notify();
+                        })),
+                    )),
+            )
+            .child(
+                bloco("Sobre")
+                    .child(div().text_color(c.fraca).child(
+                        "Go Live Rust é um aplicativo não oficial, feito por fãs, que usa o servidor do Go Live. \
+                         O projeto original e a marca são de quem criou o Go Live.",
+                    ))
+                    .child(
+                        linha()
+                            .gap(px(10.))
+                            .child(botao("codigo", "Ver o código", false, &c).on_click(
+                                cx.listener(|_, _, _, cx| cx.open_url("https://github.com/coopas/group-sharescreen")),
+                            ))
+                            .child(
+                                div()
+                                    .text_color(c.fraca)
+                                    .child(concat!("Versão ", env!("CARGO_PKG_VERSION"))),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn modos(&self, cx: &mut Cx) -> impl IntoElement {
+        let c = self.cores;
+        let agora = self.g.escuro;
+        linha().gap(px(8.)).children([("Como o sistema", None), ("Claro", Some(false)), ("Escuro", Some(true))].map(
+            |(nome, v)| {
+                botao(nome, nome, agora == v, &c).on_click(cx.listener(move |j, _, w, cx| match v {
+                    Some(e) => j.trocar_tema(e, cx),
+                    None => {
+                        let e = matches!(
+                            w.appearance(),
+                            gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+                        );
+                        j.trocar_tema(e, cx);
+                        j.g.escuro = None;
+                        j.gravar();
+                    }
+                }))
+            },
+        ))
+    }
+
+    fn paletas(&self, cx: &mut Cx) -> impl IntoElement {
+        let c = self.cores;
+        let escuro = self.escuro;
+        let atual = if escuro { self.g.escura } else { self.g.clara };
+        div().flex().flex_wrap().gap(px(10.)).children((0..cores::QUANTAS).map(|i| {
+            let p = cores::paleta(escuro, i);
+            coluna()
+                .id(("paleta", i))
+                .w(px(112.))
+                .gap(px(6.))
+                .cursor_pointer()
+                .child(
+                    linha()
+                        .h(px(64.))
+                        .p(px(8.))
+                        .gap(px(6.))
+                        .items_start()
+                        .rounded(px(14.))
+                        .border_2()
+                        .border_color(if i == atual { c.destaque } else { c.borda })
+                        .bg(degrade(180., p.fundo))
+                        .child(div().w(px(18.)).h_full().rounded(px(6.)).bg(p.painel[0]))
+                        .child(
+                            coluna()
+                                .flex_1()
+                                .h_full()
+                                .p(px(6.))
+                                .gap(px(5.))
+                                .rounded(px(6.))
+                                .bg(p.folha[0])
+                                .child(div().h(px(5.)).w(relative(0.7)).rounded_full().bg(p.tinta))
+                                .child(div().h(px(5.)).w(relative(0.5)).rounded_full().bg(p.fraca))
+                                .child(div().h(px(9.)).w(relative(0.45)).rounded(px(3.)).bg(p.destaque)),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_center()
+                        .text_size(px(13.))
+                        .when(i == atual, |d| d.font_weight(FontWeight::SEMIBOLD))
+                        .child(cores::nome(escuro, i)),
+                )
+                .on_click(cx.listener(move |j, _, _, cx| {
+                    j.som(Som::Toque);
+                    j.trocar_paleta(escuro, i, cx)
+                }))
+        }))
+    }
+}
+
+// --- chamada ---
+
+/// Um lugar na sala: a tela ou a câmera de alguém, ou a própria pessoa.
+#[derive(Clone)]
+struct Lugar {
+    id: String,
+    canal: &'static str,
+    nome: String,
+    mic: bool,
+    fala: bool,
+    eu: bool,
+}
+
+impl Lugar {
+    fn imagem(&self) -> bool {
+        !self.eu && self.canal != "mic"
+    }
+}
+
+fn lugares(ch: &Chamada, eu: &str) -> Vec<Lugar> {
+    let mut l = vec![];
+    let de = |p: &Pessoa, canal| Lugar {
+        id: p.id.clone(),
+        canal,
+        nome: p.name.clone(),
+        mic: p.mic,
+        fala: canal != "screen" && ch.falando.contains(&p.id),
+        eu: false,
+    };
+    l.extend(ch.pessoas.iter().filter(|p| p.screen).map(|p| de(p, "screen")));
+    l.extend(ch.pessoas.iter().map(|p| de(p, if p.camera { "camera" } else { "mic" })));
+    l.push(Lugar { id: ch.eu.clone(), canal: "mic", nome: eu.into(), mic: ch.mic, fala: false, eu: true });
+    l
+}
+
+impl Janela {
+    fn chamada(&mut self, window: &mut Window, cx: &mut Cx) -> AnyElement {
+        let c = self.cores;
+        let nome = self.nome();
+        let Some(ch) = &self.ch else { return div().into_any_element() };
+        let entrou = !ch.eu.is_empty();
+        let todos = lugares(ch, &nome);
+        let grande = ch
+            .foco
+            .as_ref()
+            .and_then(|(id, canal)| todos.iter().position(|l| l.id == *id && l.canal == *canal))
+            .or_else(|| todos.iter().position(|l| l.canal == "screen").filter(|_| !ch.grade));
+        let visiveis: HashSet<_> = todos
+            .iter()
+            .enumerate()
+            .filter(|(i, l)| l.imagem() && (!self.cheia || grande.is_none_or(|g| g == *i)))
+            .map(|(_, l)| (l.id.clone(), l.canal))
+            .collect();
+        self.a_vista(visiveis, cx);
+        let palco = if !entrou {
+            self.entrando(cx).into_any_element()
+        } else if let Some(g) = grande {
+            self.com_foco(todos, g, window, cx)
+        } else {
+            self.em_grade(todos, window, cx)
+        };
+        if self.cheia {
+            return div().size_full().bg(gpui::black()).child(palco).into_any_element();
+        }
+        let conversa = self.ch.as_ref().is_some_and(|c| c.conversa_aberta);
+        coluna()
+            .size_full()
+            .p(px(18.))
+            .gap(px(12.))
+            .child(self.topo(cx))
+            .child(
+                linha()
+                    .flex_1()
+                    .min_h_0()
+                    .gap(px(12.))
+                    .items_start()
+                    .child(div().flex_1().min_w_0().h_full().child(palco))
+                    .when(conversa, |d| d.child(self.conversa(cx))),
+            )
+            .child(self.controles(&c, cx))
+            .into_any_element()
+    }
+
+    fn topo(&self, cx: &mut Cx) -> impl IntoElement {
+        let c = self.cores;
+        let ch = self.ch.as_ref().expect("em chamada");
+        let fav = self.g.favoritas.contains(&ch.sala);
+        let (s1, s2) = (ch.sala.clone(), ch.sala.clone());
+        let voltando = ch.conexao == Some(Conexao::Voltando);
+        linha()
+            .h(px(34.))
+            .gap(px(8.))
+            .flex_none()
+            .child(titulo(links::nome_da_sala(&ch.sala).to_owned()).truncate())
+            .child(
+                botao_icone(
+                    "ch-fav",
+                    if fav { "estrela-cheia" } else { "estrela" },
+                    if fav { c.destaque_texto } else { c.fraca },
+                    &c,
+                )
+                .on_click(cx.listener(move |j, _, _, cx| j.favoritar(&s1, cx))),
+            )
+            .child(
+                linha()
+                    .gap(px(6.))
+                    .text_color(c.fraca)
+                    .child(icone("gente", c.fraca))
+                    .child(contar(ch.pessoas.len() + 1, "pessoa", "pessoas")),
+            )
+            .child(div().flex_1())
+            .when(!ch.eu.is_empty(), |d| {
+                d.child(
+                    linha()
+                        .gap(px(8.))
+                        .text_color(if voltando { c.perigo } else { c.fraca })
+                        .child(div().size(px(8.)).rounded_full().bg(if voltando { c.perigo } else { c.ok }))
+                        .child(if voltando { "Voltando à sala" } else { "Conectado" }),
+                )
+            })
+            .child(
+                botao_vazio("convidar", false, &c)
+                    .h(px(34.))
+                    .child(icone("copiar", c.destaque_texto))
+                    .child("Convidar")
+                    .on_click(cx.listener(move |j, _, _, cx| j.copiar_link(&s2, cx))),
+            )
+    }
+
+    fn entrando(&self, cx: &mut Cx) -> impl IntoElement {
+        let c = self.cores;
+        let demora = self.ch.as_ref().is_some_and(|c| c.conexao == Some(Conexao::Voltando));
+        coluna()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap(px(10.))
+            .rounded(px(14.))
+            .bg(c.ficha)
+            .child(img("onca.png").size(px(120.)))
+            .child(titulo("Entrando na sala"))
+            .child(div().max_w(px(400.)).text_center().text_color(c.fraca).child(if demora {
+                "O Go Live está demorando para responder. Continuo tentando."
+            } else {
+                "Se aparecer uma janela de verificação do Go Live, conclua nela para entrar."
+            }))
+            .child(botao("desistir", "Cancelar", false, &c).on_click(cx.listener(|j, _, _, cx| j.sair(cx))))
+    }
+
+    fn com_foco(&self, todos: Vec<Lugar>, g: usize, window: &mut Window, cx: &mut Cx) -> AnyElement {
+        let grande = todos[g].clone();
+        if self.cheia {
+            return self.quadro(grande, true, window, cx).into_any_element();
+        }
+        let outros: Vec<_> = todos.into_iter().enumerate().filter(|(i, _)| *i != g).map(|(_, l)| l).collect();
+        linha()
+            .size_full()
+            .gap(px(10.))
+            .items_start()
+            .child(div().flex_1().min_w_0().h_full().child(self.quadro(grande, true, window, cx)))
+            .child(
+                coluna()
+                    .id("fila")
+                    .w(px(200.))
+                    .flex_none()
+                    .h_full()
+                    .gap(px(10.))
+                    .overflow_y_scroll()
+                    .children(outros.into_iter().map(|l| {
+                        div().h(px(127.)).w_full().flex_none().child(self.quadro(l, false, window, cx))
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn em_grade(&self, todos: Vec<Lugar>, window: &mut Window, cx: &mut Cx) -> AnyElement {
+        let n = todos.len();
+        if n == 1 {
+            return self.sozinho(cx).into_any_element();
+        }
+        let colunas = match n {
+            0..=4 => 2,
+            5..=9 => 3,
+            _ => 4,
+        };
+        let linhas: Vec<Vec<Lugar>> = todos.chunks(colunas).map(<[_]>::to_vec).collect();
+        coluna()
+            .id("grade")
+            .size_full()
+            .gap(px(10.))
+            .overflow_y_scroll()
+            .children(linhas.into_iter().map(|l| {
+                let sobra = (colunas - l.len()) as f32 / colunas as f32 / 2.;
+                linha().flex_1().min_h(px(140.)).w_full().px(relative(sobra)).gap(px(10.)).children(
+                    l.into_iter().map(|x| div().flex_1().min_w_0().h_full().child(self.quadro(x, false, window, cx))),
+                )
+            }))
+            .into_any_element()
+    }
+
+    fn sozinho(&self, cx: &mut Cx) -> impl IntoElement + use<> {
+        let c = self.cores;
+        let ch = self.ch.as_ref().expect("em chamada");
+        let sala = ch.sala.clone();
+        coluna()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap(px(10.))
+            .rounded(px(14.))
+            .bg(c.mata.opacity(0.16))
+            .child(retrato(&self.nome(), 120., &c))
+            .child(titulo("Só você por aqui").mt(px(8.)))
+            .child(div().max_w(px(380.)).text_center().text_color(c.suave).child(if ch.tela {
+                "Sua tela está pronta: quem entrar já vê. Mande o link da sala."
+            } else {
+                "Mande o link da sala para quem você quer chamar."
+            }))
+            .child(
+                botao("chamar", "Copiar link", false, &c)
+                    .mt(px(6.))
+                    .on_click(cx.listener(move |j, _, _, cx| j.copiar_link(&sala, cx))),
+            )
+    }
+
+    fn quadro(&self, l: Lugar, grande: bool, window: &mut Window, cx: &mut Cx) -> impl IntoElement {
+        let c = self.cores;
+        let ch = self.ch.as_ref().expect("em chamada");
+        let video = self.videos.get(&(l.id.clone(), l.canal.to_owned())).cloned();
+        let tom = [c.destaque, c.mata, c.noite][fundo(&l.nome)];
+        let atras = if l.imagem() { gpui::black() } else { tom.opacity(0.22) };
+        let rotulo = match l.canal {
+            "screen" => format!("Tela de {}", l.nome),
+            _ if l.eu => "Você".into(),
+            _ => l.nome.clone(),
+        };
+        let volume = ch.volumes.get(&l.id).copied().unwrap_or(1.);
+        let (id, canal, id2) = (l.id.clone(), l.canal, l.id.clone());
+        let chave = SharedString::from(format!("q-{}-{}", l.id, l.canal));
+        let pede = self.canal();
+        div()
+            .id(chave.clone())
+            .size_full()
+            .relative()
+            .overflow_hidden()
+            .rounded(px(if self.cheia { 0. } else { 14. }))
+            .bg(atras)
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(l.imagem(), |d| {
+                let (quem, v) = (l.id.clone(), video.clone());
+                d.cursor_pointer()
+                    .children(video.clone().map(|v| img_do_video(&v, window, cx)))
+                    .when(video.is_none(), |d| {
+                        d.child(div().text_color(hsla(0., 0., 1., 0.75)).child("A imagem está chegando"))
+                    })
+                    // Quem envia recebe o tamanho deste quadro: não chega imagem maior do que se vê.
+                    .child(
+                        canvas(
+                            move |b, window, cx: &mut App| {
+                                let e = window.scale_factor();
+                                let m = ((b.size.width * e).into(), (b.size.height * e).into());
+                                let m: (f32, f32) = m;
+                                let m = (m.0 as u32, m.1 as u32);
+                                let muda = match &v {
+                                    Some(v) => v.update(cx, |v, _| std::mem::replace(&mut v.medida, m) != m),
+                                    None => true,
+                                };
+                                if muda {
+                                    let _ = pede.send(Pedido::Cabe {
+                                        id: quem.clone(),
+                                        canal,
+                                        largura: m.0,
+                                        altura: m.1,
+                                    });
+                                }
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .size_full(),
+                    )
+                    .on_click(cx.listener(move |j, e: &ClickEvent, w, cx| {
+                        if e.click_count() == 2 {
+                            if !j.cheia {
+                                j.focar(id.clone(), canal, cx);
+                            }
+                            j.tela_cheia(w, cx);
+                        } else if !j.cheia {
+                            j.focar(id.clone(), canal, cx);
+                        }
+                    }))
+            })
+            .when(!l.imagem(), |d| {
+                d.child(retrato(&l.nome, if grande { 160. } else { 84. }, &c)).when(l.eu && ch.tela, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .top(px(8.))
+                            .px(px(10.))
+                            .py(px(4.))
+                            .rounded(px(8.))
+                            .bg(c.destaque)
+                            .text_color(c.no_destaque)
+                            .text_size(px(12.))
+                            .child("Mostrando sua tela"),
+                    )
+                })
+            })
+            .child(
+                linha()
+                    .id(SharedString::from(format!("{chave}-nome")))
+                    .absolute()
+                    .left(px(8.))
+                    .bottom(px(8.))
+                    .max_w(relative(0.9))
+                    .h(px(26.))
+                    .px(px(10.))
+                    .gap(px(6.))
+                    .rounded(px(8.))
+                    .bg(hsla(0., 0., 0., 0.68))
+                    .text_color(gpui::white())
+                    .text_size(px(13.))
+                    .when(l.canal != "screen", |d| {
+                        d.child(
+                            icone(if l.mic { "mic" } else { "mic-mudo" }, if l.mic { gpui::white() } else { hsla(0.02, 1., 0.75, 1.) })
+                                .size(px(14.)),
+                        )
+                    })
+                    .child(div().truncate().child(rotulo))
+                    .when(!l.eu && (volume - 1.).abs() > 0.01, |d| {
+                        d.child(div().opacity(0.8).child(format!("{:.0}%", volume * 100.)))
+                    })
+                    .when(!l.eu, |d| {
+                        d.cursor_pointer().on_click(cx.listener(move |j, _, _, cx| {
+                            cx.stop_propagation();
+                            j.dialogo = Some(Dialogo::Volume(id2.clone()));
+                            cx.notify();
+                        }))
+                    }),
+            )
+            .when(l.fala, |d| {
+                d.child(div().absolute().inset_0().rounded(px(14.)).border_2().border_color(hsla(0.4, 0.7, 0.45, 1.)))
+            })
+    }
+
+    fn controles(&self, c: &Cores, cx: &mut Cx) -> impl IntoElement {
+        let ch = self.ch.as_ref().expect("em chamada");
+        let (ficha, cheio) = (c.ficha, c.destaque.opacity(0.88));
+        let b = |id: &'static str, icon: &'static str, nome: &'static str, cor: Hsla| {
+            coluna()
+                .id(id)
+                .w(px(86.))
+                .h(px(56.))
+                .items_center()
+                .justify_center()
+                .gap(px(4.))
+                .rounded(px(12.))
+                .cursor_pointer()
+                .text_size(px(12.))
+                .text_color(cor)
+                .hover(move |s| s.bg(if id == "b-tela" { cheio } else { ficha }))
+                .active(|s| s.opacity(0.7))
+                .child(icone(icon, cor))
+                .child(nome)
+        };
+        let nao_lidas = ch.nao_lidas;
+        linha()
+            .h(px(56.))
+            .gap(px(8.))
+            .flex_none()
+            .justify_center()
+            .child(
+                b(
+                    "b-mic",
+                    if ch.mic { "mic" } else { "mic-mudo" },
+                    if ch.mic { "Microfone" } else { "Mudo" },
+                    if ch.mic { c.suave } else { c.perigo },
+                )
+                .on_click(cx.listener(|j, _, _, cx| j.trocar_mic(cx))),
+            )
+            .child(
+                b(
+                    "b-som",
+                    if ch.surdo { "surdo" } else { "som" },
+                    if ch.surdo { "Sem ouvir" } else { "Ouvindo" },
+                    if ch.surdo { c.perigo } else { c.suave },
+                )
+                .on_click(cx.listener(|j, _, _, cx| j.trocar_surdo(cx))),
+            )
+            .child(
+                b(
+                    "b-tela",
+                    if ch.tela { "parar-tela" } else { "tela" },
+                    if ch.tela {
+                        "Parar tela"
+                    } else if ch.escolhendo {
+                        "Escolhendo"
+                    } else {
+                        "Mostrar tela"
+                    },
+                    c.no_destaque,
+                )
+                .bg(c.destaque)
+                .on_click(cx.listener(|j, _, _, cx| j.botao_tela(cx))),
+            )
+            .child(b("b-org", "grade", if ch.grade { "Destacar" } else { "Grade" }, c.suave).on_click(cx.listener(
+                |j, _, _, cx| {
+                    if let Some(ch) = &mut j.ch {
+                        ch.grade = !ch.grade;
+                        ch.foco = None;
+                    }
+                    cx.notify();
+                },
+            )))
+            .child(
+                b("b-conv", "conversa", "Conversa", if ch.conversa_aberta { c.destaque_texto } else { c.suave })
+                    .relative()
+                    .when(nao_lidas > 0, |d| {
+                        d.child(
+                            linha()
+                                .absolute()
+                                .top(px(4.))
+                                .right(px(18.))
+                                .min_w(px(18.))
+                                .h(px(18.))
+                                .px(px(5.))
+                                .justify_center()
+                                .rounded_full()
+                                .bg(c.destaque)
+                                .text_color(c.no_destaque)
+                                .text_size(px(11.))
+                                .child(if nao_lidas > 99 { "99+".into() } else { nao_lidas.to_string() }),
+                        )
+                    })
+                    .on_click(cx.listener(|j, _, w, cx| j.trocar_conversa(w, cx))),
+            )
+            .child(
+                b("b-cheia", "cheia", "Tela cheia", c.suave)
+                    .on_click(cx.listener(|j, _, w, cx| j.tela_cheia(w, cx))),
+            )
+            .child(div().w(px(16.)))
+            .child(
+                b("b-sair", "sair", "Sair", c.perigo)
+                    .bg(c.perigo.opacity(0.14))
+                    .on_click(cx.listener(|j, _, _, cx| j.sair(cx))),
+            )
+    }
+
+    fn conversa(&self, cx: &mut Cx) -> impl IntoElement {
+        let c = self.cores;
+        let ch = self.ch.as_ref().expect("em chamada");
+        let fim = ScrollHandle::new();
+        fim.scroll_to_bottom();
+        let mut antes = "";
+        let mut linhas = vec![];
+        for m in &ch.conversa {
+            let junto = antes == m.de;
+            antes = &m.de;
+            let anexos = (m.anexos > 0).then(|| contar(m.anexos, "anexo (abra no site)", "anexos (abra no site)"));
+            linhas.push(
+                coluna()
+                    .flex_none()
+                    .pt(px(if junto { 2. } else { 12. }))
+                    .when(!junto, |d| {
+                        d.child(
+                            div()
+                                .truncate()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(px(13.))
+                                .text_color(if m.de == ch.eu { c.destaque_texto } else { c.suave })
+                                .child(if m.de == ch.eu { "Você".to_owned() } else { m.nome.clone() }),
+                        )
+                    })
+                    .when(!m.texto.is_empty(), |d| d.child(div().w_full().child(m.texto.clone())))
+                    .children(anexos.map(|a| div().text_color(c.fraca).text_size(px(13.)).child(a))),
+            );
+        }
+        coluna()
+            .w(px(264.))
+            .flex_none()
+            .h_full()
+            .rounded(px(14.))
+            .bg(c.cartao)
+            .border_1()
+            .border_color(c.borda)
+            .overflow_hidden()
+            .child(
+                coluna()
+                    .id("mensagens")
+                    .flex_1()
+                    .min_h_0()
+                    .px(px(14.))
+                    .pb(px(10.))
+                    .overflow_y_scroll()
+                    .track_scroll(&fim)
+                    .when(ch.conversa.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .pt(px(20.))
+                                .text_color(c.fraca)
+                                .child("Ninguém escreveu ainda. O que você mandar aqui, a sala toda vê."),
+                        )
+                    })
+                    .children(linhas),
+            )
+            .child(
+                linha()
+                    .p(px(8.))
+                    .gap(px(6.))
+                    .border_t_1()
+                    .border_color(c.linha)
+                    .child(caixa(&self.campos.mensagem, &c).flex_1().min_w_0())
+                    .child(
+                        botao_icone("enviar", "enviar", c.destaque_texto, &c)
+                            .on_click(cx.listener(|j, _, _, cx| j.dizer(cx))),
+                    ),
+            )
+    }
+
+    // --- por cima de tudo ---
+
+    fn cartao_do_parceiro(&self, cx: &mut Cx) -> Option<impl IntoElement + use<>> {
+        let c = self.cores;
+        let (p, imagem, saindo) = self.parceiro.as_ref()?;
+        let saindo = *saindo;
+        let (id, link) = (p.id.clone(), p.link.clone());
+        let cartao = coluna()
+            .absolute()
+            .right(px(28.))
+            .bottom(px(84.))
+            .w(px(300.))
+            .rounded(px(18.))
+            .bg(c.cartao)
+            .border_1()
+            .border_color(c.borda)
+            .shadow(sombra(&c))
+            .overflow_hidden()
+            .occlude()
+            .children(imagem.clone().map(|i| img(i).w_full().h(px(140.)).object_fit(ObjectFit::Cover)))
+            .child(
+                coluna()
+                    .p(px(14.))
+                    .gap(px(6.))
+                    .child(
+                        linha()
+                            .child(secao("Parceiro do Go Live", &c).flex_1())
+                            .child(
+                                botao_icone("fecha-parceiro", "fechar", c.fraca, &c)
+                                    .size(px(24.))
+                                    .on_click(cx.listener(|j, _, _, cx| j.fechar_parceiro(cx))),
+                            ),
+                    )
+                    .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child(p.titulo.clone()))
+                    .child(div().line_clamp(3).text_color(c.fraca).child(p.descricao.clone()))
+                    .when(!p.link.is_empty(), |d| {
+                        let rotulo = if p.botao.is_empty() { "Conhecer".into() } else { p.botao.clone() };
+                        d.child(botao("parceiro", rotulo, true, &c).mt(px(6.)).on_click(cx.listener(
+                            move |j, _, _, cx| {
+                                j.pedir(Pedido::ParceiroClicado { id: id.clone(), onde: "card" });
+                                cx.open_url(&link);
+                                j.fechar_parceiro(cx);
+                            },
+                        )))
+                    }),
+            );
+        Some(cartao.with_animation(
+            SharedString::from(format!("parceiro-{}-{saindo}", p.id)),
+            Animation::new(Duration::from_millis(if saindo { 240 } else { 420 })).with_easing(suave),
+            move |d, t| {
+                let fora = if saindo { t } else { 1. - t };
+                d.right(px(28. - fora * 340.))
+            },
+        ))
+    }
+
+    fn pausa(&self, window: &mut Window, cx: &mut Cx) -> Option<impl IntoElement + use<>> {
+        let c = self.cores;
+        let p: &Pausa = self.ch.as_ref()?.pausa.as_ref()?;
+        let video = self.videos.get(&(PAUSA.to_owned(), PAUSA.to_owned())).cloned();
+        let parceiro = p.parceiro.clone();
+        let (pode, voltando) = (p.pode, p.voltando);
+        let rotulo = if voltando {
+            "Voltando".into()
+        } else if pode {
+            "Continuar mostrando".into()
+        } else {
+            format!("Continuar em {} s", p.faltam)
+        };
+        let cartao = coluna()
+            .w(px(600.))
+            .gap(px(12.))
+            .child(titulo("Pausa rapidinha"))
+            .child(div().text_color(c.fraca).child(
+                "Sua tela está pausada para quem assiste. O som da chamada continua. É assim que o Go Live se paga.",
+            ))
+            .when(parceiro.is_some(), |d| {
+                d.child(
+                    div()
+                        .h(px(315.))
+                        .w_full()
+                        .rounded(px(14.))
+                        .overflow_hidden()
+                        .bg(gpui::black())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .children(video.map(|v| img_do_video(&v, window, cx))),
+                )
+            })
+            .child(
+                linha()
+                    .gap(px(8.))
+                    .child(botao("sem-anuncio", "Sem anúncios com o Pro", false, &c).on_click(cx.listener(
+                        |_, _, _, cx| cx.open_url(&format!("{SITE}/pro")),
+                    )))
+                    .children(parceiro.filter(|p| !p.link.is_empty()).map(|p| {
+                        let rotulo = if p.botao.is_empty() { p.titulo } else { p.botao };
+                        botao("pausa-link", rotulo, false, &c).on_click(cx.listener(move |j, _, _, cx| {
+                            j.pedir(Pedido::ParceiroClicado { id: p.id.clone(), onde: "gate" });
+                            cx.open_url(&p.link);
+                        }))
+                    }))
+                    .child(div().flex_1())
+                    .child(
+                        botao("pausa-fim", rotulo, true, &c)
+                            .when(!pode || voltando, |d| d.opacity(0.55).cursor_default())
+                            .on_click(cx.listener(|j, _, _, _| j.pedir(Pedido::PausaVista))),
+                    ),
+            )
+            .child(
+                div()
+                    .id("parar-na-pausa")
+                    .text_color(c.fraca)
+                    .text_size(px(13.))
+                    .cursor_pointer()
+                    .underline()
+                    .child("Parar de mostrar a tela")
+                    .on_click(cx.listener(|j, _, _, _| j.pedir(Pedido::PararTela))),
+            );
+        Some(self.sobre("pausa", cartao))
+    }
+
+    fn sobre(&self, id: &'static str, dentro: Div) -> impl IntoElement + use<> {
+        let c = self.cores;
+        div()
+            .absolute()
+            .inset_0()
+            .pb(px(56.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(hsla(0.05, 0.3, 0.06, 0.42))
+            .occlude()
+            .child(
+                div()
+                    .p(px(24.))
+                    .rounded(px(22.))
+                    .bg(degrade(135., c.folha))
+                    .border_1()
+                    .border_color(c.borda)
+                    .shadow(sombra(&c))
+                    .child(dentro)
+                    .with_animation(
+                        id,
+                        Animation::new(Duration::from_millis(220)).with_easing(suave),
+                        |d, t| d.opacity(t).mt(px((1. - t) * 14.)),
+                    ),
+            )
+    }
+
+    fn dialogo(&self, cx: &mut Cx) -> Option<impl IntoElement + use<>> {
+        let c = self.cores;
+        let texto = |t: &str| div().text_color(c.fraca).child(t.to_owned());
+        let cancela = |cx: &mut Cx| {
+            botao("cancelar", "Cancelar", false, &c).on_click(cx.listener(|j, _, w, cx| j.fechar(w, cx)))
+        };
+        let pe = || linha().gap(px(8.)).pt(px(6.)).justify_end();
+        let base = |t: &str| coluna().w(px(440.)).gap(px(12.)).child(titulo(t.to_owned()));
+        let (id, dentro) = match self.dialogo.as_ref()? {
+            Dialogo::Nome { .. } => (
+                "d-nome",
+                base("Como você quer aparecer?")
+                    .child(texto("É o nome que a sala vê. Dá para trocar depois em Ajustes."))
+                    .child(caixa(&self.campos.nome, &c))
+                    .child(pe().child(cancela(cx)).child(
+                        botao("ok-nome", "Continuar", true, &c)
+                            .on_click(cx.listener(|j, _, _, cx| j.confirmar_nome(cx))),
+                    )),
+            ),
+            Dialogo::SalaNova => (
+                "d-nova",
+                base("Nova sala")
+                    .child(texto("Só entra quem tiver o link. O código no fim dele é sorteado."))
+                    .child(caixa(&self.campos.sala, &c))
+                    .child(pe().child(cancela(cx)).child(
+                        botao("ok-nova", "Criar e entrar", true, &c)
+                            .on_click(cx.listener(|j, _, _, cx| j.criar_sala(cx))),
+                    )),
+            ),
+            Dialogo::NaoExiste(sala) => {
+                let s = sala.clone();
+                (
+                    "d-nao-existe",
+                    base("Essa sala não está aberta")
+                        .child(texto(&format!(
+                            "Ninguém está em “{}” agora. Confira se o código está certo, ou abra a sala você mesmo.",
+                            links::nome_da_sala(sala)
+                        )))
+                        .child(pe().child(cancela(cx)).child(
+                            botao("ok-abrir", "Abrir a sala", true, &c)
+                                .on_click(cx.listener(move |j, _, _, cx| j.entrar(s.clone(), false, cx))),
+                        )),
+                )
+            }
+            Dialogo::OutroAparelho(sala) => {
+                let s = sala.clone();
+                (
+                    "d-outro",
+                    base("Você já está nesta sala em outro aparelho")
+                        .child(texto("Entrar aqui não derruba o outro: os dois ficam na sala, numerados na lista."))
+                        .child(pe().child(cancela(cx)).child(
+                            botao("ok-outro", "Entrar mesmo assim", true, &c)
+                                .on_click(cx.listener(move |j, _, _, cx| j.entrar(s.clone(), true, cx))),
+                        )),
+                )
+            }
+            Dialogo::Aviso { titulo, texto: t } => (
+                "d-aviso",
+                base(titulo).child(texto(t)).child(
+                    pe().child(
+                        botao("ok-aviso", "Entendi", true, &c).on_click(cx.listener(|j, _, w, cx| j.fechar(w, cx))),
+                    ),
+                ),
+            ),
+            Dialogo::Conta { esperando, erro } => (
+                "d-conta",
+                base("Entrar na conta do Go Live")
+                    .child(texto(
+                        "A verificação abre em uma janela do próprio Go Live. Sua senha vai direto para ele e não fica guardada aqui.",
+                    ))
+                    .child(caixa(&self.campos.usuario, &c))
+                    .child(caixa(&self.campos.senha, &c))
+                    .children(erro.clone().map(|e| div().text_color(c.perigo).child(e)))
+                    .child(
+                        pe().child(
+                            div()
+                                .id("criar-conta")
+                                .flex_1()
+                                .text_color(c.destaque_texto)
+                                .cursor_pointer()
+                                .underline()
+                                .child("Criar conta no site")
+                                .on_click(cx.listener(|_, _, _, cx| cx.open_url(SITE))),
+                        )
+                        .child(cancela(cx))
+                        .child(
+                            botao("ok-conta", if *esperando { "Entrando" } else { "Entrar" }, true, &c)
+                                .when(*esperando, |d| d.opacity(0.55))
+                                .on_click(cx.listener(|j, _, _, cx| j.entrar_na_conta(cx))),
+                        ),
+                    ),
+            ),
+            Dialogo::Volume(id) => {
+                let ch = self.ch.as_ref()?;
+                let p = ch.pessoas.iter().find(|p| p.id == *id)?;
+                let v = ch.volumes.get(id).copied().unwrap_or(1.);
+                let passo = |nome: &'static str, icon, novo: f64, cx: &mut Cx| {
+                    let id = id.clone();
+                    botao_icone(nome, icon, c.tinta, &c)
+                        .bg(c.ficha)
+                        .on_click(cx.listener(move |j, _, _, cx| j.volume(&id, novo, cx)))
+                };
+                let id2 = id.clone();
+                (
+                    "d-volume",
+                    base(&p.name)
+                        .child(texto("O volume muda só para você."))
+                        .child(
+                            linha()
+                                .gap(px(14.))
+                                .child(passo("v-menos", "menos", v - 0.1, cx))
+                                .child(
+                                    div().flex_1().h(px(8.)).rounded_full().bg(c.borda).child(
+                                        div()
+                                            .h_full()
+                                            .w(relative((v / 2.) as f32))
+                                            .rounded_full()
+                                            .bg(c.destaque),
+                                    ),
+                                )
+                                .child(passo("v-mais", "mais", v + 0.1, cx))
+                                .child(div().w(px(48.)).text_right().child(format!("{:.0}%", v * 100.))),
+                        )
+                        .child(
+                            pe().child(botao("v-mudo", if v > 0. { "Silenciar" } else { "Voltar a ouvir" }, false, &c).on_click(
+                                cx.listener(move |j, _, _, cx| j.volume(&id2, if v > 0. { 0. } else { 1. }, cx)),
+                            ))
+                            .child(
+                                botao("v-ok", "Pronto", true, &c)
+                                    .on_click(cx.listener(|j, _, w, cx| j.fechar(w, cx))),
+                            ),
+                        ),
+                )
+            }
+            Dialogo::Mostrar => ("d-mostrar", self.mostrar_tela(cx)),
+        };
+        Some(self.sobre(id, dentro))
+    }
+
+    fn mostrar_tela(&self, cx: &mut Cx) -> Div {
+        let c = self.cores;
+        let nivel = self.g.nivel.clone();
+        let opcao = |nome: &'static str, detalhe: &'static str, chave: Stateful<Div>| {
+            linha()
+                .gap(px(16.))
+                .child(
+                    coluna()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().font_weight(FontWeight::MEDIUM).child(nome))
+                        .child(div().text_size(px(13.)).text_color(c.fraca).child(detalhe)),
+                )
+                .child(chave)
+        };
+        let d = coluna().w(px(520.)).gap(px(14.)).child(titulo("Mostrar tela"));
+        #[cfg(windows)]
+        let d = d.child(self.lista_de_telas(cx));
+        d.child(secao("Qualidade", &c))
+            .child(linha().gap(px(6.)).children(NIVEIS.map(|(id, nome)| {
+                botao(id, nome, nivel == id, &c).h(px(36.)).px(px(12.)).flex_1().on_click(cx.listener(
+                    move |j, _, _, cx| {
+                        j.g.nivel = id.into();
+                        cx.notify();
+                    },
+                ))
+            })))
+            .child(opcao(
+                "Texto nítido",
+                "Para código, planilhas e documentos: prefere nitidez a movimento.",
+                chave("m-texto", self.g.texto, &c).on_click(cx.listener(|j, _, _, cx| {
+                    j.g.texto = !j.g.texto;
+                    cx.notify();
+                })),
+            ))
+            .child(opcao(
+                "Som do computador",
+                "Vai o som dos outros programas, sem devolver a voz da chamada.",
+                chave("m-som", self.g.som_da_tela, &c).on_click(cx.listener(|j, _, _, cx| {
+                    j.g.som_da_tela = !j.g.som_da_tela;
+                    cx.notify();
+                })),
+            ))
+            .child(
+                linha()
+                    .gap(px(8.))
+                    .pt(px(6.))
+                    .justify_end()
+                    .child(
+                        botao("cancelar", "Cancelar", false, &c).on_click(cx.listener(|j, _, w, cx| j.fechar(w, cx))),
+                    )
+                    .child(
+                        botao("ok-mostrar", if cfg!(windows) { "Mostrar" } else { "Escolher tela" }, true, &c)
+                            .on_click(cx.listener(|j, _, _, cx| j.mostrar(cx))),
+                    ),
+            )
+    }
+
+    #[cfg(windows)]
+    fn lista_de_telas(&self, cx: &mut Cx) -> impl IntoElement + use<> {
+        let c = self.cores;
+        coluna()
+            .id("alvos")
+            .max_h(px(220.))
+            .gap(px(4.))
+            .overflow_y_scroll()
+            .children(self.alvos.iter().enumerate().map(|(i, (nome, _))| {
+                let aqui = i == self.alvo;
+                linha()
+                    .id(("alvo", i))
+                    .h(px(38.))
+                    .px(px(12.))
+                    .gap(px(10.))
+                    .flex_none()
+                    .rounded(px(10.))
+                    .cursor_pointer()
+                    .bg(if aqui { c.destaque_leve } else { c.ficha })
+                    .child(icone("tela", if aqui { c.destaque_texto } else { c.fraca }))
+                    .child(div().flex_1().min_w_0().truncate().child(nome.clone()))
+                    .on_click(cx.listener(move |j, _, _, cx| {
+                        j.alvo = i;
+                        cx.notify();
+                    }))
+            }))
+    }
+}
+
+/// O quadro de agora, inteiro e sem esticar.
+fn img_do_video(v: &Entity<Video>, window: &mut Window, cx: &mut App) -> AnyElement {
+    match v.update(cx, |v, _| v.atual(window)) {
+        Some(q) => img(q).size_full().object_fit(ObjectFit::Contain).into_any_element(),
+        None => div().into_any_element(),
+    }
+}

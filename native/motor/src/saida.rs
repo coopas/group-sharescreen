@@ -177,3 +177,25 @@ impl Drop for Saida {
         let _ = self.pipeline.set_state(gst::State::Null);
     }
 }
+
+/// Toca um som curto (S16LE, um canal, 48 kHz) e espera ele acabar.
+pub fn tocar_uma_vez(som: Vec<u8>, dura: std::time::Duration) -> Result<()> {
+    gst::init()?;
+    let fim = if cfg!(windows) { "wasapi2sink" } else { "pulsesink" };
+    let p = gst::parse::launch(&format!(
+        "appsrc name=a format=time caps=audio/x-raw,format=S16LE,rate=48000,channels=1,layout=interleaved \
+         ! audioconvert ! audioresample ! {fim}"
+    ))?
+    .downcast::<gst::Pipeline>()
+    .map_err(|_| anyhow::anyhow!("não é um pipeline"))?;
+    let a = p.by_name("a").and_then(|a| a.downcast::<gst_app::AppSrc>().ok()).context("entrada")?;
+    a.push_buffer(gst::Buffer::from_slice(som))?;
+    a.end_of_stream()?;
+    p.set_state(gst::State::Playing)?;
+    if let Some(bus) = p.bus() {
+        let tempo = gst::ClockTime::from_mseconds(dura.as_millis() as u64 + 1000);
+        bus.timed_pop_filtered(tempo, &[gst::MessageType::Eos, gst::MessageType::Error]);
+    }
+    p.set_state(gst::State::Null)?;
+    Ok(())
+}
