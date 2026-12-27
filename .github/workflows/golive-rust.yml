@@ -53,6 +53,12 @@ jobs:
         run: cargo test --release --locked -p motor --lib -p golive-rust -p golive-captcha
         env:
           GOLIVE_MUDO: 1
+      - name: Achar o teste
+        run: |
+          $t = cargo test --release --locked -p golive-rust --no-run --message-format=json 2>$null | ForEach-Object { $_ | ConvertFrom-Json } |
+            Where-Object { $_.profile.test -and $_.target.name -eq 'golive-rust' -and $_.executable } | Select-Object -Last 1
+          "PROVA=$($t.executable)" >> $env:GITHUB_ENV
+          $t.executable
       - name: Juntar
         run: |
           pip install --quiet pefile
@@ -65,10 +71,7 @@ jobs:
           $env:GST_PLUGIN_SYSTEM_PATH_1_0 = "$p\lib\gstreamer-1.0"
           $env:GST_PLUGIN_SCANNER_1_0 = "$p\libexec\gstreamer-1.0\gst-plugin-scanner.exe"
           $env:GST_REGISTRY_1_0 = "$env:RUNNER_TEMP\pacote.bin"
-          $t = Get-ChildItem target\release\deps\golive_rust-*.exe, target\release\build\golive-rust\*\out\golive_rust-*.exe -ErrorAction Ignore |
-            Where-Object { & $_.FullName --list 2>$null | Select-String 'dois_apps' } | Select-Object -First 1
-          if (!$t) { throw "teste não encontrado" }
-          & $t.FullName sala:: --test-threads 1 --nocapture
+          & $env:PROVA sala:: --test-threads 1 --nocapture
           if ($LASTEXITCODE) { throw "a chamada falhou com o pacote" }
       - name: Abrir o app
         run: |
