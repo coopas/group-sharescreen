@@ -281,6 +281,30 @@ async fn anuncio_e_limites_param_o_video() {
 }
 
 #[tokio::test]
+async fn servidor_lotado_e_dito_e_respeitado() {
+    let c = Cena::nova().await;
+    c.s.modo(|m| m.recusar_conexao = Some((429, 1)));
+    let (_s, mut ev) = c.abrir().await;
+    let Evento::Esperando { motivo, espera } = proximo(&mut ev).await else { panic!("não disse por que não conectou") };
+    assert_eq!(motivo, "HTTP 429");
+    assert!(espera >= Duration::from_secs(1), "ignorou o retry-after: {espera:?}");
+    sleep(ms(800)).await;
+    assert_eq!(c.s.recusadas(), 1, "insistiu antes da hora");
+    c.s.modo(|m| m.recusar_conexao = None);
+    entrou(&mut ev).await;
+}
+
+#[tokio::test]
+async fn conexao_proibida_nao_insiste() {
+    let c = Cena::nova().await;
+    c.s.modo(|m| m.recusar_conexao = Some((403, 0)));
+    let (_s, mut ev) = c.abrir().await;
+    assert_eq!(proximo(&mut ev).await, Evento::Recusado("HTTP 403".into()));
+    c.ninguem_volta().await;
+    assert_eq!(c.s.recusadas(), 1);
+}
+
+#[tokio::test]
 async fn sair_avisa_antes_de_fechar() {
     let c = Cena::nova().await;
     let (s, mut ev) = c.abrir().await;

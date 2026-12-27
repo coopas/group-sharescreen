@@ -12,7 +12,7 @@ use tokio::{
 };
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async,
-    tungstenite::{Message, client::IntoClientRequest},
+    tungstenite::{Error, Message, client::IntoClientRequest},
 };
 
 /// Outra conexão com a mesma identidade tomou o lugar desta.
@@ -68,6 +68,8 @@ pub enum Evento {
     PararVideo(String),
     /// A conexão caiu; a sessão já está tentando de novo.
     Caiu,
+    /// Não conseguiu conectar; tenta de novo depois da espera.
+    Esperando { motivo: String, espera: Duration },
     /// Fim: não adianta tentar de novo sozinho.
     Recusado(String),
 }
@@ -130,6 +132,8 @@ type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 enum Fim {
     Reconectar,
+    /// Nem chegou a conectar. A espera é a que o servidor pediu.
+    SemConexao { motivo: String, espera: Duration },
     Recusado(String),
     Saiu,
 }
@@ -162,8 +166,10 @@ struct Ator {
 impl Ator {
     async fn rodar(mut self) {
         loop {
+            let mut falha = None;
             match self.conectar().await {
                 Fim::Reconectar => {}
+                Fim::SemConexao { motivo, espera } => falha = Some((motivo, espera)),
                 Fim::Recusado(motivo) => {
                     let _ = self.avisa.send(Evento::Recusado(motivo)).await;
                     return;
@@ -172,7 +178,14 @@ impl Ator {
             }
             let teto = self.c.tempos.espera_min.saturating_mul(1 << self.tentativas.min(16)).min(self.c.tempos.espera_max);
             self.tentativas += 1;
-            let espera = sleep(teto.mul_f64(rand::rng().random_range(0.5..=1.0)));
+            let mut espera = teto.mul_f64(rand::rng().random_range(0.5..=1.0));
+            if let Some((motivo, pedida)) = falha {
+                espera += pedida;
+                if self.avisa.send(Evento::Esperando { motivo, espera }).await.is_err() {
+                    return;
+                }
+            }
+            let espera = sleep(espera);
             tokio::pin!(espera);
             loop {
                 tokio::select! {
@@ -194,8 +207,19 @@ impl Ator {
     }
 
     async fn conectar(&mut self) -> Fim {
-        let Ok(Ok((mut ws, _))) = timeout(self.c.tempos.conectar, connect_async(self.c.url.as_str())).await else {
-            return Fim::Reconectar;
+        let sem = |motivo: &str, espera| Fim::SemConexao { motivo: motivo.into(), espera };
+        let mut ws = match timeout(self.c.tempos.conectar, connect_async(self.c.url.as_str())).await {
+            Ok(Ok((ws, _))) => ws,
+            Ok(Err(Error::Http(r))) => {
+                let motivo = format!("HTTP {}", r.status().as_u16());
+                if matches!(r.status().as_u16(), 401 | 403) {
+                    return Fim::Recusado(motivo);
+                }
+                let pedida = r.headers().get("retry-after").and_then(|v| v.to_str().ok()?.parse().ok()).unwrap_or(0);
+                return Fim::SemConexao { motivo, espera: Duration::from_secs(pedida) };
+            }
+            Ok(Err(_)) => return sem("sem rede", Duration::ZERO),
+            Err(_) => return sem("demorou demais", Duration::ZERO),
         };
         let mut dentro = false;
         let fim = self.conversar(&mut ws, &mut dentro).await;

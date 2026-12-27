@@ -29,6 +29,8 @@ pub struct Modo {
     pub pedir_captcha: u32,
     /// Manda `captchaPass` no `room-state`.
     pub dar_passe: bool,
+    /// Recusa abrir o WebSocket: código HTTP e segundos de `retry-after`.
+    pub recusar_conexao: Option<(u16, u32)>,
 }
 
 struct Cliente {
@@ -44,6 +46,7 @@ struct Dentro {
     clientes: BTreeMap<String, Cliente>,
     recebidas: Vec<(String, Value)>,
     conexoes: usize,
+    recusadas: usize,
 }
 
 #[derive(Clone)]
@@ -83,6 +86,10 @@ impl Servidor {
         self.tranca().conexoes
     }
 
+    pub fn recusadas(&self) -> usize {
+        self.tranca().recusadas
+    }
+
     /// Mensagens recebidas deste tipo, na ordem.
     pub fn recebidas(&self, tipo: &str) -> Vec<Value> {
         self.tranca().recebidas.iter().filter(|(_, v)| v["type"] == tipo).map(|(_, v)| v.clone()).collect()
@@ -117,6 +124,14 @@ impl Servidor {
         let caminho = linha.split(' ').nth(1).unwrap_or("/").to_owned();
         if !caminho.starts_with("/ws") {
             let _ = self.http(&mut tcp, &caminho).await;
+            return;
+        }
+        let recusa = self.tranca().modo.recusar_conexao;
+        if let Some((codigo, segundos)) = recusa {
+            self.tranca().recusadas += 1;
+            let _ = tcp.read(&mut [0u8; 4096]).await;
+            let r = format!("HTTP/1.1 {codigo} Nao\r\nretry-after: {segundos}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+            let _ = tcp.write_all(r.as_bytes()).await;
             return;
         }
         let Ok(ws) = accept_async(tcp).await else { return };

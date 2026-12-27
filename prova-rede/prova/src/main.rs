@@ -98,6 +98,9 @@ async fn entrar(o: Opcoes) -> Result<()> {
                 }
             }
             Evento::Caiu => println!("a conexão caiu; tentando voltar"),
+            Evento::Esperando { motivo, espera } => {
+                println!("não conectou ({motivo}); tento de novo em {} s", espera.as_secs())
+            }
             Evento::PararVideo(m) => println!("o servidor mandou parar o vídeo: {m}"),
             Evento::Recusado(m) => bail!("o servidor recusou: {m}"),
             Evento::Chegou(_) | Evento::Midia { .. } => {}
