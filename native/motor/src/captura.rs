@@ -1,0 +1,190 @@
+//! O que mostrar: uma tela ou uma janela. Quem escolhe é sempre a pessoa.
+
+#[cfg(target_os = "linux")]
+pub use linux::{Alvo, escolher};
+#[cfg(windows)]
+pub use windows::{Alvo, escolher, opcoes};
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use anyhow::{Context, Result};
+    use ashpd::desktop::{
+        PersistMode, Session,
+        screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType},
+    };
+    use std::{
+        os::fd::{AsRawFd, OwnedFd},
+        time::Duration,
+    };
+
+    /// O que a pessoa escolheu na janela do sistema.
+    pub struct Alvo {
+        fd: OwnedFd,
+        no: u32,
+        /// A captura termina quando a sessão fecha.
+        sessao: Option<Session<Screencast>>,
+    }
+
+    impl Alvo {
+        pub(crate) fn fonte(&self, repetir: Duration, _fps: u32) -> String {
+            format!(
+                "pipewiresrc fd={} path={} do-timestamp=true keepalive-time={}",
+                self.fd.as_raw_fd(),
+                self.no,
+                repetir.as_millis()
+            )
+        }
+    }
+
+    impl Drop for Alvo {
+        /// Tira o aviso de "tela sendo compartilhada" do sistema.
+        fn drop(&mut self) {
+            if let (Some(s), Ok(r)) = (self.sessao.take(), tokio::runtime::Handle::try_current()) {
+                r.spawn(async move { drop(s.close().await) });
+            }
+        }
+    }
+
+    pub async fn escolher() -> Result<Alvo> {
+        let portal = Screencast::new()
+            .await
+            .context("o sistema não oferece captura de tela")?;
+        let sessao = portal.create_session(Default::default()).await?;
+        let pedido = SelectSourcesOptions::default()
+            .set_cursor_mode(CursorMode::EMBEDDED)
+            .set_sources(SourceType::MONITOR | SourceType::WINDOW)
+            .set_multiple(false)
+            .set_persist_mode(PersistMode::DoNot);
+        portal.select_sources(&sessao, pedido).await?;
+        let escolha = portal
+            .start(&sessao, None, Default::default())
+            .await?
+            .response()
+            .context("nenhuma tela escolhida")?;
+        let no = escolha
+            .streams()
+            .first()
+            .context("nenhuma tela escolhida")?
+            .pipe_wire_node_id();
+        let fd = portal
+            .open_pipe_wire_remote(&sessao, Default::default())
+            .await?;
+        Ok(Alvo {
+            fd,
+            no,
+            sessao: Some(sessao),
+        })
+    }
+}
+
+#[cfg(windows)]
+mod windows {
+    use anyhow::{Context, Result};
+    use std::time::Duration;
+    use windows::{
+        Win32::{
+            Foundation::{HWND, LPARAM, TRUE},
+            Graphics::{
+                Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
+                Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO},
+            },
+            System::Threading::GetCurrentProcessId,
+            UI::WindowsAndMessaging::{
+                EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+            },
+        },
+        core::BOOL,
+    };
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Alvo {
+        Monitor(u64),
+        Janela(u64),
+    }
+
+    impl Alvo {
+        pub(crate) fn fonte(&self, _repetir: Duration, fps: u32) -> String {
+            // A captura do Windows repete a tela parada sozinha, no ritmo pedido.
+            let que = match self {
+                Alvo::Monitor(h) => format!("monitor-handle={h}"),
+                Alvo::Janela(h) => format!("window-handle={h} capture-api=wgc"),
+            };
+            format!(
+                "d3d11screencapturesrc {que} show-cursor=true do-timestamp=true ! video/x-raw(memory:D3D11Memory),framerate={fps}/1"
+            )
+        }
+    }
+
+    /// Telas primeiro, depois as janelas abertas, com o nome que a pessoa reconhece.
+    pub fn opcoes() -> Vec<(String, Alvo)> {
+        let mut telas: Vec<u64> = vec![];
+        let mut janelas: Vec<(String, Alvo)> = vec![];
+        // SAFETY: as duas chamadas usam o ponteiro só até voltarem, e os vetores vivem mais que elas.
+        unsafe {
+            let _ = EnumDisplayMonitors(None, None, Some(tela), LPARAM(&raw mut telas as isize));
+            let _ = EnumWindows(Some(janela), LPARAM(&raw mut janelas as isize));
+        }
+        let telas = telas
+            .into_iter()
+            .enumerate()
+            .map(|(i, h)| (format!("Tela {}{}", i + 1, tamanho(h)), Alvo::Monitor(h)));
+        telas.chain(janelas).collect()
+    }
+
+    fn tamanho(h: u64) -> String {
+        let mut i = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `i` tem o tamanho declarado em `cbSize`.
+        if !unsafe { GetMonitorInfoW(HMONITOR(h as *mut _), &mut i) }.as_bool() {
+            return String::new();
+        }
+        let r = i.rcMonitor;
+        format!(" ({}×{})", r.right - r.left, r.bottom - r.top)
+    }
+
+    unsafe extern "system" fn tela(
+        h: HMONITOR,
+        _: HDC,
+        _: *mut windows::Win32::Foundation::RECT,
+        p: LPARAM,
+    ) -> BOOL {
+        // SAFETY: `p` é o vetor de `opcoes`.
+        unsafe { &mut *(p.0 as *mut Vec<u64>) }.push(h.0 as u64);
+        TRUE
+    }
+
+    unsafe extern "system" fn janela(h: HWND, p: LPARAM) -> BOOL {
+        let (mut titulo, mut dono, mut escondida) = ([0u16; 200], 0u32, 0u32);
+        // SAFETY: todos os destinos são desta função e têm o tamanho informado.
+        let n = unsafe {
+            GetWindowThreadProcessId(h, Some(&mut dono));
+            let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, (&raw mut escondida).cast(), 4);
+            if !IsWindowVisible(h).as_bool()
+                || IsIconic(h).as_bool()
+                || escondida != 0
+                || dono == GetCurrentProcessId()
+            {
+                return TRUE;
+            }
+            GetWindowTextW(h, &mut titulo)
+        };
+        if n > 0 {
+            let nome = String::from_utf16_lossy(&titulo[..n as usize]);
+            // SAFETY: `p` é o vetor de `opcoes`.
+            unsafe { &mut *(p.0 as *mut Vec<(String, Alvo)>) }
+                .push((nome, Alvo::Janela(h.0 as u64)));
+        }
+        TRUE
+    }
+
+    /// Sem janela para perguntar: a primeira tela.
+    pub async fn escolher() -> Result<Alvo> {
+        opcoes()
+            .into_iter()
+            .next()
+            .map(|(_, a)| a)
+            .context("nenhuma tela encontrada")
+    }
+}

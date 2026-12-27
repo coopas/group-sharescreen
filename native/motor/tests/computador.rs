@@ -1,0 +1,114 @@
+//! O som do computador, em uma saída que não vai para caixa nenhuma.
+#![cfg(target_os = "linux")]
+
+use gst::prelude::*;
+use gstreamer as gst;
+use motor::{
+    encoder::{CodificadorAudio, FonteAudio},
+    hub::Hub,
+};
+use std::{process::Command, thread::sleep, time::Duration};
+
+struct Mudo(String);
+
+impl Mudo {
+    fn novo() -> Self {
+        let r = Command::new("pactl")
+            .args(["load-module", "module-null-sink", "sink_name=golive_teste"])
+            .output()
+            .unwrap();
+        assert!(r.status.success());
+        Self(String::from_utf8(r.stdout).unwrap().trim().into())
+    }
+}
+
+impl Drop for Mudo {
+    fn drop(&mut self) {
+        let _ = Command::new("pactl")
+            .args(["unload-module", &self.0])
+            .status();
+    }
+}
+
+/// Em que parte dos próximos 2 s cada tom está inteiro, em janelas de 50 ms (0 a 1). Tons assim agudos e firmes não existem
+/// em música, então o que mais estiver tocando neste computador não atrapalha.
+fn tons(r: &flume::Receiver<motor::hub::Quadro>) -> [f64; 2] {
+    r.drain().for_each(drop);
+    sleep(Duration::from_secs(2));
+    let p = gst::parse::launch("appsrc name=e format=time caps=audio/x-opus,channels=2,rate=48000,channel-mapping-family=0 ! opusdec ! audioconvert ! audio/x-raw,format=F32LE,channels=1 ! appsink name=s sync=false")
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+    let e = p
+        .by_name("e")
+        .unwrap()
+        .downcast::<gstreamer_app::AppSrc>()
+        .unwrap();
+    let s = p
+        .by_name("s")
+        .unwrap()
+        .downcast::<gstreamer_app::AppSink>()
+        .unwrap();
+    p.set_state(gst::State::Playing).unwrap();
+    for q in r.drain() {
+        e.push_buffer(q.dados).unwrap();
+    }
+    e.end_of_stream().unwrap();
+    let mut som: Vec<f32> = vec![];
+    while let Ok(a) = s.pull_sample() {
+        let m = a.buffer().unwrap().map_readable().unwrap();
+        som.extend(m.as_chunks().0.iter().map(|x| f32::from_le_bytes(*x)));
+    }
+    p.set_state(gst::State::Null).unwrap();
+    [NOSSO, OUTRO].map(|f| {
+        let w = std::f64::consts::TAU * f as f64 / 48000.0;
+        let forca = |janela: &[f32]| {
+            let (a, b) = janela
+                .iter()
+                .enumerate()
+                .fold((0.0, 0.0), |(a, b), (i, x)| {
+                    let (sen, cos) = (w * i as f64).sin_cos();
+                    (a + *x as f64 * cos, b + *x as f64 * sen)
+                });
+            2.0 * (a * a + b * b).sqrt() / janela.len() as f64
+        };
+        let janelas: Vec<_> = som.as_chunks::<2400>().0.iter().map(|j| forca(j)).collect();
+        janelas.iter().filter(|f| **f > 0.27).count() as f64 / janelas.len().max(1) as f64
+    })
+}
+
+const NOSSO: u32 = 7013;
+const OUTRO: u32 = 9011;
+
+fn tom(f: u32) -> String {
+    format!(
+        "audiotestsrc is-live=true freq={f} volume=0.3 ! audio/x-raw,rate=48000,channels=2 ! pulsesink device=golive_teste"
+    )
+}
+
+#[test]
+fn leva_os_outros_programas_e_nao_o_nosso() {
+    let _mudo = Mudo::novo();
+    let hub = Hub::novo(1);
+    let assinatura = hub.assinar(0);
+    let recebe = assinatura.receber();
+    let _c = CodificadorAudio::novo(FonteAudio::Sistema, true, hub).unwrap();
+    let nosso = gst::parse::launch(&tom(NOSSO)).unwrap();
+    nosso.set_state(gst::State::Playing).unwrap();
+    let mut outro = Command::new("gst-launch-1.0")
+        .arg("-q")
+        .args(tom(OUTRO).split(' '))
+        .spawn()
+        .unwrap();
+    sleep(Duration::from_secs(2));
+    let [n, o] = tons(&recebe);
+    outro.kill().unwrap();
+    outro.wait().unwrap();
+    sleep(Duration::from_secs(1));
+    let [_, depois] = tons(&recebe);
+    nosso.set_state(gst::State::Null).unwrap();
+    println!("nosso {n:.4}, outro {o:.4}, outro depois de fechar {depois:.4}");
+    assert!(o > 0.9, "o som dos outros programas vai");
+    assert!(n == 0.0, "o som da própria chamada não volta");
+    assert!(depois == 0.0, "quem fechou sai da mesa");
+}
