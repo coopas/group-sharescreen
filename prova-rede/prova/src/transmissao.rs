@@ -7,7 +7,7 @@ use crate::{
     encoder::{Codificador, CodificadorAudio, Fonte, FonteAudio},
     hub::Hub,
     niveis::{Nivel, escada, por_nome},
-    proto::{Ligado, Midia, Papel, Tipo},
+    proto::{Midia, Papel, Tipo},
     rede::Rede,
     sessao::{Evento, Sessao, Tempos},
 };
@@ -34,7 +34,8 @@ const REFAZER_MAX: Duration = Duration::from_secs(30);
 
 pub struct Opcoes {
     pub canal: String,
-    pub fonte: Fonte,
+    /// Vazio no microfone, que é só som.
+    pub fonte: Option<Fonte>,
     pub som: Option<FonteAudio>,
     pub escolhido: Nivel,
     pub texto: bool,
@@ -43,22 +44,24 @@ pub struct Opcoes {
 }
 
 pub struct Transmissao {
-    codificador: Arc<Codificador>,
+    codificador: Option<Arc<Codificador>>,
+    som: Option<Arc<CodificadorAudio>>,
     vivos: Arc<AtomicUsize>,
+    ligados: Arc<AtomicUsize>,
     fim: watch::Receiver<Option<String>>,
     tarefa: JoinHandle<()>,
 }
 
 impl Transmissao {
     pub fn abrir(s: Sessao, eventos: mpsc::Receiver<Evento>, o: Opcoes) -> Result<Self> {
-        let escada = escada(o.escolhido, o.texto);
+        let escada = if o.fonte.is_some() { escada(o.escolhido, o.texto) } else { vec![] };
         let hub = Hub::novo(escada.len());
-        let codificador = Arc::new(Codificador::novo(o.fonte, &escada, hub.clone())?);
+        let codificador = o.fonte.map(|f| Codificador::novo(f, &escada, hub.clone()).map(Arc::new)).transpose()?;
         let hub_som = Hub::novo(1);
-        let som = o.som.map(|f| CodificadorAudio::novo(f, o.canal != "mic", hub_som.clone())).transpose()?;
-        let vivos = Arc::new(AtomicUsize::new(0));
+        let som = o.som.map(|f| CodificadorAudio::novo(f, o.canal != "mic", hub_som.clone()).map(Arc::new)).transpose()?;
+        let (vivos, ligados) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         let (acaba, fim) = watch::channel(None);
-        s.ligado(Ligado { screen: o.canal == "screen", camera: o.canal == "camera" });
+        s.mostrar(&o.canal, true);
         let sala = Sala {
             s,
             canal: o.canal,
@@ -67,7 +70,7 @@ impl Transmissao {
             escada,
             hub,
             hub_som: som.is_some().then_some(hub_som),
-            _som: som,
+            _som: som.clone(),
             texto: o.texto,
             kbps: vec![],
             codificador: codificador.clone(),
@@ -75,25 +78,35 @@ impl Transmissao {
             ultima_oferta: None,
             rede: Rede::nova(),
             vivos: vivos.clone(),
+            ligados: ligados.clone(),
         };
         let tarefa = tokio::spawn(async move {
             let motivo = sala.rodar(eventos).await;
             let _ = acaba.send(Some(motivo));
         });
-        Ok(Self { codificador, vivos, fim, tarefa })
+        Ok(Self { codificador, som, vivos, ligados, fim, tarefa })
     }
 
     pub fn codificados(&self, nivel: usize) -> u64 {
-        self.codificador.codificados(nivel)
+        self.codificador.as_ref().map_or(0, |c| c.codificados(nivel))
+    }
+
+    pub fn som_codificado(&self) -> u64 {
+        self.som.as_ref().map_or(0, |s| s.codificados())
     }
 
     pub fn kbps(&self, nivel: usize) -> u32 {
-        self.codificador.kbps_atual(nivel)
+        self.codificador.as_ref().map_or(0, |c| c.kbps_atual(nivel))
     }
 
     /// Conexões abertas agora.
     pub fn vivos(&self) -> usize {
         self.vivos.load(Relaxed)
+    }
+
+    /// Dessas, as que já estão de pé.
+    pub fn ligados(&self) -> usize {
+        self.ligados.load(Relaxed)
     }
 
     /// Espera a transmissão acabar sozinha e diz por quê.
@@ -146,15 +159,26 @@ struct Sala {
     escada: Vec<Nivel>,
     hub: Hub,
     hub_som: Option<Hub>,
-    _som: Option<CodificadorAudio>,
+    _som: Option<Arc<CodificadorAudio>>,
     texto: bool,
     /// Bits que cada nível está usando.
     kbps: Vec<u32>,
-    codificador: Arc<Codificador>,
+    codificador: Option<Arc<Codificador>>,
     pessoas: BTreeMap<String, Quem>,
     ultima_oferta: Option<Instant>,
     rede: Rede,
     vivos: Arc<AtomicUsize>,
+    ligados: Arc<AtomicUsize>,
+}
+
+impl Drop for Sala {
+    /// Parou de mostrar: apaga o indicador na sala e a imagem congelada em quem assistia.
+    fn drop(&mut self) {
+        self.s.mostrar(&self.canal, false);
+        for id in self.pessoas.keys() {
+            self.s.enviar(id, Midia::nova(&self.canal, Papel::Broadcaster, Tipo::Stop));
+        }
+    }
 }
 
 impl Sala {
@@ -176,17 +200,13 @@ impl Sala {
                     }
                     Some(Evento::Saiu(id)) => drop(self.pessoas.remove(&id)),
                     Some(Evento::Midia { de, dado }) => self.midia(&de, dado),
-                    Some(Evento::PararVideo(m)) => {
-                        self.s.ligado(Ligado::default());
-                        return m;
-                    }
+                    Some(Evento::PararVideo(m)) if self.codificador.is_some() => return m,
                     Some(Evento::Recusado(m)) => return m,
-                    Some(Evento::Caiu | Evento::Esperando { .. }) => {}
+                    Some(Evento::PararVideo(_) | Evento::Caiu | Evento::Esperando { .. }) => {}
                     None => return "sessão encerrada".into(),
                 },
             }
             if let Err(e) = self.acertar() {
-                self.s.ligado(Ligado::default());
                 return format!("{e:#}");
             }
         }
@@ -197,7 +217,7 @@ impl Sala {
         self.pessoas.entry(id).or_insert_with(|| Quem {
             vez: Vez::Fila(Instant::now()),
             adaptacao: Adaptacao::nova(escada.clone(), texto, Instant::now().into_std()),
-            pedido: escada[0],
+            pedido: escada.first().copied().unwrap_or(por_nome("1080p60").expect("nível da tabela")),
             falhas: 0,
         });
     }
@@ -213,7 +233,7 @@ impl Sala {
                     a.e.sinal(m);
                 }
             }
-            Tipo::Quality => {
+            Tipo::Quality if self.codificador.is_some() => {
                 q.pedido = m.tier.as_deref().and_then(por_nome).unwrap_or(q.pedido);
                 q.adaptacao.pedido(q.pedido, m.idle);
             }
@@ -253,7 +273,9 @@ impl Sala {
                 Vez::Aberta(a) => match a.e.estado() {
                     Estado::Ligado => {
                         q.falhas = 0;
-                        a.cuidar(&mut q.adaptacao, agora);
+                        if self.codificador.is_some() {
+                            a.cuidar(&mut q.adaptacao, agora);
+                        }
                     }
                     Estado::Conectando if agora < a.desde + self.tempos.conectar => {}
                     _ => q.refazer(),
@@ -261,7 +283,8 @@ impl Sala {
                 Vez::Fila(quando) if agora >= *quando && self.ultima_oferta.is_none_or(|u| agora >= u + ENTRE_OFERTAS) => {
                     self.ultima_oferta = Some(agora);
                     let som = self.hub_som.as_ref().map(|h| h.assinar(0));
-                    let e = Emissor::novo(&self.canal, id, self.s.clone(), self.ice.clone(), Some(self.hub.assinar(q.adaptacao.decisao().nivel)), som)?;
+                    let imagem = self.codificador.is_some().then(|| self.hub.assinar(q.adaptacao.decisao().nivel));
+                    let e = Emissor::novo(&self.canal, id, self.s.clone(), self.ice.clone(), imagem, som)?;
                     q.vez = Vez::Aberta(Aberta {
                         e,
                         desde: agora,
@@ -276,16 +299,18 @@ impl Sala {
             }
         }
         self.kbps.resize(self.escada.len(), 0);
-        for (n, nivel) in self.escada.iter().enumerate() {
-            self.codificador.ativar(n, self.hub.pessoas(n) > 0)?;
+        for ((n, nivel), codificador) in self.escada.iter().enumerate().zip(self.codificador.iter().cycle()) {
+            codificador.ativar(n, self.hub.pessoas(n) > 0)?;
             let bandas: Vec<_> = self.pessoas.values().filter_map(|q| q.banda_em(n)).collect();
             let alvo = alvo_kbps(*nivel, &bandas);
             if alvo.abs_diff(self.kbps[n]) > self.kbps[n] / 10 {
                 self.kbps[n] = alvo;
-                self.codificador.kbps(n, alvo);
+                codificador.kbps(n, alvo);
             }
         }
-        self.vivos.store(self.pessoas.values().filter(|q| matches!(q.vez, Vez::Aberta(_))).count(), Relaxed);
+        let abertas = || self.pessoas.values().filter_map(|q| if let Vez::Aberta(a) = &q.vez { Some(a) } else { None });
+        self.vivos.store(abertas().count(), Relaxed);
+        self.ligados.store(abertas().filter(|a| a.e.estado() == Estado::Ligado).count(), Relaxed);
         Ok(())
     }
 }

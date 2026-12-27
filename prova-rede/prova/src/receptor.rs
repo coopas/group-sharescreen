@@ -220,6 +220,14 @@ impl Plateia {
     }
 }
 
+impl Plateia {
+    /// Conexões que já estão de pé.
+    pub fn ligados(&self) -> usize {
+        let d = tranca(&self.dentro);
+        d.canais.values().filter(|v| v.r.as_ref().is_some_and(|r| r.c.estado() == Estado::Ligado)).count()
+    }
+}
+
 impl Drop for Plateia {
     fn drop(&mut self) {
         self.tarefa.abort();

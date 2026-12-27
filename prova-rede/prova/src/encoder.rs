@@ -401,7 +401,10 @@ fn marcar_video(marca: &gst::Element, n: Nivel) -> Result<()> {
     Ok(())
 }
 
-pub struct CodificadorAudio(gst::Pipeline);
+pub struct CodificadorAudio {
+    pipeline: gst::Pipeline,
+    codificados: Arc<AtomicU64>,
+}
 
 impl CodificadorAudio {
     /// Opus de 20 ms em um `Hub` de um nível só. Todo pacote serve para começar.
@@ -412,6 +415,7 @@ impl CodificadorAudio {
                  ! audio/x-raw,format=S16LE,rate=48000 ! identity name=marca",
             FonteAudio::Sistema => "pulsesrc device=@DEFAULT_MONITOR@ do-timestamp=true buffer-time=40000 latency-time=10000",
         };
+        let codificados = Arc::new(AtomicU64::new(0));
         let (canais, bits) = if estereo { (2, 128_000) } else { (1, 32_000) };
         let pipeline = gst::parse::launch(&format!(
             "{fonte} ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels={canais} \
@@ -434,14 +438,18 @@ impl CodificadorAudio {
             .by_name("saida")
             .and_then(|e| e.downcast::<gst_app::AppSink>().ok())
             .context("saída")?
-            .set_callbacks(publicar_em(hub, 0, Default::default()));
+            .set_callbacks(publicar_em(hub, 0, codificados.clone()));
         pipeline.set_state(gst::State::Playing)?;
-        Ok(Self(pipeline))
+        Ok(Self { pipeline, codificados })
+    }
+
+    pub fn codificados(&self) -> u64 {
+        self.codificados.load(Relaxed)
     }
 }
 
 impl Drop for CodificadorAudio {
     fn drop(&mut self) {
-        let _ = self.0.set_state(gst::State::Null);
+        let _ = self.pipeline.set_state(gst::State::Null);
     }
 }

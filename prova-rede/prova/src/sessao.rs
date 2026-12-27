@@ -58,6 +58,24 @@ impl Default for Tempos {
     }
 }
 
+/// Entrega os mesmos eventos a mais de um interessado, como quem envia e quem recebe.
+pub fn repartir(mut de: mpsc::Receiver<Evento>, partes: usize) -> Vec<mpsc::Receiver<Evento>> {
+    let (mut para, saidas): (Vec<_>, Vec<_>) = (0..partes).map(|_| mpsc::channel(256)).unzip();
+    tokio::spawn(async move {
+        while let Some(e) = de.recv().await {
+            for i in (0..para.len()).rev() {
+                if para[i].send(e.clone()).await.is_err() {
+                    para.remove(i);
+                }
+            }
+            if para.is_empty() {
+                return;
+            }
+        }
+    });
+    saidas
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Evento {
     Entrou { eu: String, pessoas: Vec<Pessoa> },
@@ -76,8 +94,7 @@ pub enum Evento {
 
 enum Comando {
     Enviar { para: String, dado: Midia },
-    Ligado(Ligado),
-    Mic(bool),
+    Mostrar { canal: String, sim: bool },
     Sair(oneshot::Sender<()>),
 }
 
@@ -111,12 +128,9 @@ impl Sessao {
         let _ = self.0.send(Comando::Enviar { para: para.into(), dado });
     }
 
-    pub fn ligado(&self, l: Ligado) {
-        let _ = self.0.send(Comando::Ligado(l));
-    }
-
-    pub fn mic(&self, on: bool) {
-        let _ = self.0.send(Comando::Mic(on));
+    /// Diz à sala que este canal começou ou parou. É refeito sozinho depois de uma queda.
+    pub fn mostrar(&self, canal: &str, sim: bool) {
+        let _ = self.0.send(Comando::Mostrar { canal: canal.into(), sim });
     }
 
     /// Avisa a sala antes de fechar, para ninguém ficar como fantasma.
@@ -191,8 +205,7 @@ impl Ator {
                 tokio::select! {
                     _ = &mut espera => break,
                     c = self.comandos.recv() => match c {
-                        Some(Comando::Ligado(l)) => self.ligado = Some(l),
-                        Some(Comando::Mic(m)) => self.mic = Some(m),
+                        Some(Comando::Mostrar { canal, sim }) => drop(self.mostrar(&canal, sim)),
                         // Sinal de mídia antigo não serve depois de reconectar.
                         Some(Comando::Enviar { .. }) => {}
                         Some(Comando::Sair(pronto)) => {
@@ -294,16 +307,10 @@ impl Ator {
                             manda!(ParaServidor::Signal { to: para, data: dado });
                         }
                     }
-                    Some(Comando::Ligado(l)) => {
-                        self.ligado = Some(l);
+                    Some(Comando::Mostrar { canal, sim }) => {
+                        let aviso = self.mostrar(&canal, sim);
                         if *dentro {
-                            manda!(ParaServidor::Sharing(l));
-                        }
-                    }
-                    Some(Comando::Mic(mic)) => {
-                        self.mic = Some(mic);
-                        if *dentro {
-                            manda!(ParaServidor::Mic { mic });
+                            manda!(aviso);
                         }
                     }
                     Some(Comando::Sair(pronto)) => {
@@ -380,6 +387,16 @@ impl Ator {
                 }
             }
         }
+    }
+
+    fn mostrar(&mut self, canal: &str, sim: bool) -> ParaServidor {
+        if canal == "mic" {
+            self.mic = Some(sim);
+            return ParaServidor::Mic { mic: sim };
+        }
+        let l = self.ligado.get_or_insert_default();
+        *(if canal == "camera" { &mut l.camera } else { &mut l.screen }) = sim;
+        ParaServidor::Sharing(*l)
     }
 
     fn registro(&self) -> ParaServidor {

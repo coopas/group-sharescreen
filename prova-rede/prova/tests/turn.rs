@@ -54,6 +54,11 @@ impl Drop for Turn {
     fn drop(&mut self) {
         let _ = self.processo.kill();
         let _ = self.processo.wait();
+        // Ele abre um registro ali antes de ler que não deve.
+        if let Ok(d) = std::fs::read_dir("/var/tmp") {
+            let nosso = format!("turn_{}_", self.processo.id());
+            d.flatten().filter(|f| f.file_name().to_string_lossy().starts_with(&nosso)).for_each(|f| drop(std::fs::remove_file(f.path())));
+        }
     }
 }
 

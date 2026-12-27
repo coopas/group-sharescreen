@@ -147,8 +147,8 @@ async fn queda_reconecta_e_reanuncia() {
     c.s.modo(|m| m.dar_passe = true);
     let (s, mut ev) = c.abrir().await;
     let (eu, _) = entrou(&mut ev).await;
-    s.ligado(Ligado { screen: true, camera: false });
-    s.mic(true);
+    s.mostrar("screen", true);
+    s.mostrar("mic", true);
     ate("anúncios", || c.s.recebidas("sharing").len() == 1 && c.s.recebidas("mic").len() == 1).await;
 
     c.s.derrubar(EU);
@@ -158,6 +158,31 @@ async fn queda_reconecta_e_reanuncia() {
     ate("anúncios de novo", || c.s.recebidas("sharing").len() == 2 && c.s.recebidas("mic").len() == 2).await;
     assert_eq!(c.s.recebidas("sharing")[1]["screen"], true);
     assert_eq!(c.s.recebidas("mic")[1]["mic"], true);
+}
+
+#[tokio::test]
+async fn cada_canal_liga_e_desliga_sozinho() {
+    let c = Cena::nova().await;
+    let (s, mut ev) = c.abrir().await;
+    entrou(&mut ev).await;
+    for (canal, sim) in [("screen", true), ("camera", true), ("screen", false)] {
+        s.mostrar(canal, sim);
+    }
+    ate("anúncios", || c.s.recebidas("sharing").len() == 3).await;
+    let estados: Vec<_> = c.s.recebidas("sharing").iter().map(|v| (v["screen"] == true, v["camera"] == true)).collect();
+    assert_eq!(estados, [(true, false), (true, true), (false, true)]);
+}
+
+#[tokio::test]
+async fn eventos_repartidos_chegam_a_todos() {
+    let c = Cena::nova().await;
+    let (_s, ev) = c.abrir().await;
+    let mut partes = repartir(ev, 3);
+    // Quem sai no meio não pode calar os outros.
+    drop(partes.remove(1));
+    for p in &mut partes {
+        entrou(p).await;
+    }
 }
 
 #[tokio::test]

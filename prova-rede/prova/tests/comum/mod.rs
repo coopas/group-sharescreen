@@ -149,7 +149,7 @@ pub async fn transmitir(serv: &Servidor, tempos: Tempos) -> Transmissao {
 }
 
 pub async fn transmitir_de(serv: &Servidor, tempos: Tempos, fonte: Fonte) -> Transmissao {
-    transmitir_com(serv, tempos, |o| o.fonte = fonte).await
+    transmitir_com(serv, tempos, |o| o.fonte = Some(fonte)).await
 }
 
 pub async fn transmitir_com(serv: &Servidor, tempos: Tempos, muda: impl FnOnce(&mut Opcoes)) -> Transmissao {
@@ -163,7 +163,7 @@ pub async fn transmitir_com(serv: &Servidor, tempos: Tempos, muda: impl FnOnce(&
     let (sessao, eventos) = Sessao::abrir(c).await.unwrap();
     let mut o = Opcoes {
         canal: "screen".into(),
-        fonte: Fonte::Teste,
+        fonte: Some(Fonte::Teste),
         som: Some(FonteAudio::Teste),
         escolhido: por_nome("1080p60").unwrap(),
         texto: false,

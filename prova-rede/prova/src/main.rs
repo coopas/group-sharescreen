@@ -112,7 +112,7 @@ async fn transmitir(o: Opcoes) -> Result<()> {
         eventos,
         transmissao::Opcoes {
             canal: "screen".into(),
-            fonte,
+            fonte: Some(fonte),
             som,
             escolhido: por_nome(&o.nivel).context("nível desconhecido")?,
             texto: o.texto,

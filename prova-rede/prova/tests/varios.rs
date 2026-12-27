@@ -133,3 +133,16 @@ async fn chrome_e_firefox_juntos() {
     assert!(a.0 >= 55.0 && b.0 >= 55.0, "{:.1} e {:.1} quadros/s", a.0, b.0);
     assert_eq!((t.codificados(1), t.codificados(2)), (0, 0));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn parar_de_mostrar_avisa_a_sala() {
+    let _um = UM_POR_VEZ.lock().await;
+    let serv = Servidor::abrir("127.0.0.1", 0).await.unwrap();
+    let t = transmitir(&serv, Tempos::default()).await;
+    let _a = Navegador::abrir(&serv, NAV, "");
+    relatorio(&serv, NAV, s(20), |r| r["quadros"].as_u64() > Some(30)).await;
+    drop(t);
+    relatorio(&serv, NAV, s(3), |r| r["estado"] == "sem").await;
+    let ultimo = serv.recebidas("sharing").pop().unwrap();
+    assert_eq!((&ultimo["sharing"], &ultimo["screen"]), (&json!(false), &json!(false)));
+}
