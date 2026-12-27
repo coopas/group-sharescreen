@@ -38,7 +38,37 @@ pub struct Navegador {
     perfil: PathBuf,
 }
 
+const FIREFOX: &str = r#"
+user_pref("media.volume_scale", "0.0");
+user_pref("media.autoplay.default", 0);
+user_pref("media.autoplay.blocking_policy", 0);
+user_pref("media.peerconnection.ice.obfuscate_host_addresses", false);
+user_pref("media.peerconnection.ice.loopback", true);
+user_pref("browser.shell.checkDefaultBrowser", false);
+user_pref("browser.aboutwelcome.enabled", false);
+user_pref("datareporting.policy.dataSubmissionEnabled", false);
+user_pref("toolkit.telemetry.reportingpolicy.firstRun", false);
+user_pref("app.normandy.enabled", false);
+"#;
+
 impl Navegador {
+    /// Firefox sem janela e sem som. Perfil novo pode levar um tempo baixando o decodificador H.264.
+    pub fn abrir_firefox(s: &Servidor, nome: &str) -> Self {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let perfil = std::env::temp_dir().join(format!("prova-firefox-{}-{}", std::process::id(), N.fetch_add(1, SeqCst)));
+        std::fs::create_dir_all(&perfil).unwrap();
+        std::fs::write(perfil.join("user.js"), FIREFOX).unwrap();
+        let processo = Command::new("firefox")
+            .args(["--headless", "--no-remote", "--profile"])
+            .arg(&perfil)
+            .arg(format!("http://127.0.0.1:{}/pagina.html?sala={SALA}&nome={nome}", s.porta))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("firefox não abriu");
+        Self { processo, perfil }
+    }
+
     pub fn abrir(s: &Servidor, nome: &str, extra: &str) -> Self {
         static N: AtomicU32 = AtomicU32::new(0);
         let perfil = std::env::temp_dir().join(format!("prova-chrome-{}-{}", std::process::id(), N.fetch_add(1, SeqCst)));

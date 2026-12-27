@@ -118,3 +118,18 @@ async fn miniatura_de_um_nao_piora_a_tela_do_outro() {
     assert_eq!((&ra["largura"], &rb["largura"]), (&json!(1920), &json!(1024)));
     assert!(a.0 >= 55.0 && (27.0..=33.0).contains(&b.0), "{:.1} e {:.1} quadros/s", a.0, b.0);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn chrome_e_firefox_juntos() {
+    let _um = UM_POR_VEZ.lock().await;
+    let serv = Servidor::abrir("127.0.0.1", 0).await.unwrap();
+    let t = transmitir(&serv, Tempos::default()).await;
+    let (_a, _b) = (Navegador::abrir(&serv, NAV, ""), Navegador::abrir_firefox(&serv, OUTRO));
+    relatorio(&serv, NAV, s(20), |r| r["largura"] == 1920).await;
+    relatorio(&serv, OUTRO, s(120), |r| r["largura"] == 1920).await;
+    sleep(s(3)).await;
+    let (a, b) = tokio::join!(medir(&serv, NAV, s(8)), medir(&serv, OUTRO, s(8)));
+    println!("Chrome {:.1}, Firefox {:.1} quadros/s; {}", a.0, b.0, relatorio(&serv, OUTRO, s(1), |_| true).await);
+    assert!(a.0 >= 55.0 && b.0 >= 55.0, "{:.1} e {:.1} quadros/s", a.0, b.0);
+    assert_eq!((t.codificados(1), t.codificados(2)), (0, 0));
+}
