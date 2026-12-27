@@ -1,0 +1,130 @@
+//! Abre a página oficial de captcha do Go Live e imprime o token que ela entrega.
+//! Não resolve, não repete e não guarda nada.
+
+mod mensagem;
+mod prazo;
+
+use mensagem::{Msg, ler, pode_navegar, so_o_site};
+use prazo::Prazo;
+use std::time::Instant;
+use tao::{
+    dpi::LogicalSize,
+    event::{Event, StartCause, WindowEvent},
+    event_loop::{ControlFlow, EventLoopBuilder},
+    platform::unix::WindowExtUnix,
+    window::WindowBuilder,
+};
+use wry::{WebViewBuilder, WebViewBuilderExtUnix};
+
+const PAGINA: &str = "https://golive.nemtudo.me/desktop/captcha";
+const PONTE: &str = "window.chrome = window.chrome || {};
+window.chrome.webview = { postMessage: (m) => window.ipc.postMessage(m) };";
+
+const SAIDA_ERRO: i32 = 2;
+const SAIDA_EXPIROU: i32 = 3;
+const SAIDA_SEM_CHAVE: i32 = 4;
+const SAIDA_FECHOU: i32 = 5;
+
+fn uso() -> ! {
+    eprintln!("uso: golive-captcha --action <join_room|login> [--lang pt|en|es] [--theme light|dark] [--sem-filtro]");
+    std::process::exit(64);
+}
+
+/// Aceita só os valores conhecidos: eles entram no endereço da página.
+fn escolher<'a>(valor: Option<String>, aceitos: &[&'a str]) -> &'a str {
+    let Some(valor) = valor else { uso() };
+    aceitos.iter().find(|a| **a == valor).copied().unwrap_or_else(|| uso())
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let (mut acao, mut lingua, mut tema, mut filtro) = (None, "pt", "light", true);
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--action" => acao = Some(escolher(args.next(), &["join_room", "login"])),
+            "--lang" => lingua = escolher(args.next(), &["pt", "en", "es"]),
+            "--theme" => tema = escolher(args.next(), &["light", "dark"]),
+            "--sem-filtro" => filtro = false,
+            _ => uso(),
+        }
+    }
+    let Some(acao) = acao else { uso() };
+
+    let laco = EventLoopBuilder::<Msg>::with_user_event().build();
+    let janela = WindowBuilder::new()
+        .with_title("Go Live: verificação")
+        .with_inner_size(LogicalSize::new(420.0, 220.0))
+        .build(&laco)?;
+    let aviso = laco.create_proxy();
+    let caixa = janela.default_vbox().ok_or("janela sem área para a página")?;
+    let pagina = WebViewBuilder::new()
+        .with_incognito(true)
+        .with_initialization_script(PONTE)
+        .with_ipc_handler(move |req| {
+            if let Some(m) = ler(req.body()) {
+                let _ = aviso.send_event(m);
+            }
+        })
+        .with_navigation_handler(move |url| {
+            let pode = !filtro || pode_navegar(&url);
+            if !pode {
+                eprintln!("navegação barrada: {}", so_o_site(&url));
+            }
+            pode
+        })
+        .with_url(format!("{PAGINA}?action={acao}&lang={lingua}&theme={tema}"))
+        .build_gtk(caixa)?;
+
+    let mut prazo = Prazo::novo(Instant::now());
+    laco.run(move |evento, _, fluxo| {
+        let _ = (&janela, &pagina);
+        let saida = match evento {
+            Event::NewEvents(StartCause::ResumeTimeReached { .. }) if Instant::now() >= prazo.fim() => match prazo.motivo() {
+                Some(c) => {
+                    eprintln!("a página não se recuperou do erro {c}");
+                    SAIDA_ERRO
+                }
+                None => {
+                    eprintln!("tempo esgotado");
+                    SAIDA_EXPIROU
+                }
+            },
+            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
+                eprintln!("janela fechada");
+                SAIDA_FECHOU
+            }
+            Event::UserEvent(m) => match m {
+                Msg::Token(t) => {
+                    println!("{}", serde_json::json!({ "token": t }));
+                    0
+                }
+                Msg::Interativo => {
+                    eprintln!("a página pediu um clique");
+                    prazo.interativo();
+                    *fluxo = ControlFlow::WaitUntil(prazo.fim());
+                    return;
+                }
+                Msg::InterativoFim => return eprintln!("clique feito"),
+                Msg::Expirou => {
+                    eprintln!("a verificação expirou");
+                    SAIDA_EXPIROU
+                }
+                Msg::Erro(c) => {
+                    eprintln!("erro da página: {c}; esperando ela tentar de novo");
+                    prazo.erro(c, Instant::now());
+                    *fluxo = ControlFlow::WaitUntil(prazo.fim());
+                    return;
+                }
+                Msg::SemChave => {
+                    eprintln!("o site está sem captcha configurado");
+                    SAIDA_SEM_CHAVE
+                }
+            },
+            _ => {
+                *fluxo = ControlFlow::WaitUntil(prazo.fim());
+                return;
+            }
+        };
+        *fluxo = ControlFlow::ExitWithCode(saida);
+    });
+}

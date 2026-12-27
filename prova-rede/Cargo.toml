@@ -1,0 +1,6 @@
+[workspace]
+members = ["captcha"]
+resolver = "3"
+
+[profile.release]
+debug = 1
