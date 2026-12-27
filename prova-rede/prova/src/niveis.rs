@@ -1,0 +1,105 @@
+//! Níveis de qualidade, com os valores de lib/videoQuality.ts.
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct Nivel {
+    pub largura: u32,
+    pub altura: u32,
+    pub fps: u32,
+    pub kbps: u32,
+}
+
+const fn nivel(largura: u32, altura: u32, fps: u32, kbps: u32) -> Nivel {
+    Nivel { largura, altura, fps, kbps }
+}
+
+/// Nível pelo nome que viaja na mensagem `quality`.
+pub fn por_nome(tier: &str) -> Option<Nivel> {
+    Some(match tier {
+        "2160p120" => nivel(3840, 2160, 120, 32000),
+        "2160p60" => nivel(3840, 2160, 60, 18000),
+        "1440p120" => nivel(2560, 1440, 120, 16000),
+        "2160p30" => nivel(3840, 2160, 30, 10000),
+        "1080p120" => nivel(1920, 1080, 120, 9500),
+        "1440p60" => nivel(2560, 1440, 60, 9000),
+        "1080p60" => nivel(1920, 1080, 60, 5000),
+        "1440p30" => nivel(2560, 1440, 30, 4500),
+        "1080p30" => nivel(1920, 1080, 30, 3000),
+        "720p60" => nivel(1280, 720, 60, 2500),
+        "720p30" => nivel(1280, 720, 30, 1500),
+        "576p30" => nivel(1024, 576, 30, 1000),
+        "576p15" => nivel(1024, 576, 15, 600),
+        _ => return None,
+    })
+}
+
+/// Os níveis que valem a pena codificar para esta transmissão, do maior para o menor.
+/// Texto ganha um degrau a mais acima de 1080p, para não cair direto de 1080p para 576p.
+pub fn escada(escolhido: Nivel, texto: bool) -> Vec<Nivel> {
+    let meio = |altura: u32| {
+        let fps = if escolhido.fps >= 60 { 60 } else { 30 };
+        por_nome(&format!("{altura}p{fps}")).expect("degrau do meio existe na tabela")
+    };
+    let mut e = vec![escolhido];
+    if escolhido.altura > 1080 {
+        e.push(meio(1080));
+    }
+    if escolhido.altura == 1080 || (escolhido.altura > 1080 && texto) {
+        e.push(meio(720));
+    }
+    if escolhido.altura > 576 {
+        e.push(por_nome("576p30").expect("degrau de baixo existe na tabela"));
+    }
+    e
+}
+
+/// O menor nível da escada que atende o pedido. Pedido maior que tudo recebe o maior.
+pub fn cobre(escada: &[Nivel], pedido: Nivel) -> usize {
+    let fps = pedido.fps.min(escada[0].fps);
+    escada.iter().rposition(|n| n.altura >= pedido.altura && n.fps >= fps).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn n(t: &str) -> Nivel {
+        por_nome(t).unwrap()
+    }
+
+    #[test]
+    fn tabela_igual_a_do_site() {
+        // Lida do próprio site: se ele mudar um valor, isto falha.
+        let ts = include_str!("../../../lib/videoQuality.ts");
+        let mut lidos = 0;
+        for l in ts.lines().filter(|l| l.trim_start().starts_with("{ tier: \"")) {
+            let campo = |c: &str| -> u32 {
+                let r = l.split(&format!("{c}: ")).nth(1).unwrap();
+                r[..r.find(|c: char| !c.is_ascii_digit()).unwrap()].parse().unwrap()
+            };
+            let nome = l.split('"').nth(1).unwrap();
+            let esperado = Nivel { largura: campo("width"), altura: campo("height"), fps: campo("frameRate"), kbps: campo("baseKbps") };
+            assert_eq!(por_nome(nome), Some(esperado), "{nome}");
+            lidos += 1;
+        }
+        assert_eq!(lidos, 13);
+        assert_eq!(por_nome("480p30"), None);
+    }
+
+    #[test]
+    fn escada_de_niveis() {
+        assert_eq!(escada(n("1080p60"), false), [n("1080p60"), n("720p60"), n("576p30")]);
+        assert_eq!(escada(n("1440p60"), false), [n("1440p60"), n("1080p60"), n("576p30")]);
+        assert_eq!(escada(n("1080p60"), true), [n("1080p60"), n("720p60"), n("576p30")]);
+        assert_eq!(escada(n("1440p60"), true), [n("1440p60"), n("1080p60"), n("720p60"), n("576p30")]);
+        assert_eq!(escada(n("720p30"), false), [n("720p30"), n("576p30")]);
+    }
+
+    #[test]
+    fn miniatura_recebe_30_quadros() {
+        let e = escada(n("1080p60"), false);
+        assert_eq!(e[cobre(&e, n("576p30"))].fps, 30);
+        assert_eq!(cobre(&e, n("720p60")), 1);
+        assert_eq!(cobre(&e, n("1080p120")), 0);
+        assert_eq!(cobre(&e, n("2160p120")), 0);
+    }
+}
