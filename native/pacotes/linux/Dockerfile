@@ -46,7 +46,7 @@ RUN install -D /src/gst/LICENSE $PREFIXO/licencas/gstreamer.txt \
          f=$(ls /src/gst/subprojects/$p*/LICENSE /src/gst/subprojects/$p*/COPYING 2>/dev/null | head -1); \
          [ -z "$f" ] || cp "$f" $PREFIXO/licencas/$p.txt; done; rm -rf /src/gst
 
-ARG PIPEWIRE=1.4.9
+ARG PIPEWIRE=1.6.12
 RUN git clone -q --depth 1 -b $PIPEWIRE https://gitlab.freedesktop.org/pipewire/pipewire.git /src/pw && cd /src/pw \
     && meson setup b --prefix=$PREFIXO --libdir=lib --buildtype=release -Dauto_features=disabled -Dsession-managers=[] \
        -Dgstreamer=enabled -Dspa-plugins=enabled -Dsupport=enabled -Daudioconvert=enabled -Daudiomixer=enabled -Dcontrol=enabled \
