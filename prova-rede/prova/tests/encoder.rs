@@ -117,3 +117,27 @@ fn ligar_e_desligar_muitas_vezes_fecha_limpo() {
     std::thread::sleep(Duration::from_secs(1));
     assert_eq!(falhas.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
+
+#[test]
+fn arquivo_repete_sem_parar_e_no_horario() {
+    let a = std::env::temp_dir().join(format!("prova-{}.h264", std::process::id()));
+    let feito = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=60:d=1", "-c:v", "libx264", "-preset", "ultrafast", "-bf", "0", "-f", "h264"])
+        .arg(&a)
+        .status()
+        .unwrap();
+    assert!(feito.success());
+    let hub = Hub::novo(1);
+    let c = Codificador::novo(Fonte::Arquivo(a.clone()), &[por_nome("1080p60").unwrap()], hub.clone()).unwrap();
+    let saida = hub.assinar(0);
+    while c.codificados(0) == 0 {
+        c.ativar(0, true).unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let v = colher(&saida, Duration::from_secs(5));
+    let _ = std::fs::remove_file(a);
+    // Um segundo de arquivo, cinco voltas.
+    assert!(v.len() > 280, "{} quadros", v.len());
+    assert!(v.windows(2).all(|w| w[1].0 > w[0].0), "o horário voltou");
+    no_relogio(&v, "arquivo");
+}

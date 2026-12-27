@@ -51,7 +51,8 @@ async fn trinta_microfones() {
     let t = Transmissao::abrir(sessao.clone(), a, o).unwrap();
     let p = Plateia::abrir(sessao, b, Ice::default(), Tempos::default());
     let mut gente = Command::new(env!("CARGO_BIN_EXE_gente"))
-        .args([&serv.url(), SALA, EU, &quantas.to_string()])
+        .args([&serv.url(), SALA, EU])
+        .args(vec!["mic+ve"; quantas])
         .spawn()
         .unwrap();
 

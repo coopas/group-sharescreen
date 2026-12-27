@@ -4,6 +4,7 @@ pub mod conexao;
 pub mod emissor;
 pub mod encoder;
 pub mod hub;
+pub mod medidor;
 pub mod niveis;
 pub mod proto;
 pub mod receptor;

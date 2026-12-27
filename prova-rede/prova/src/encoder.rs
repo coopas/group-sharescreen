@@ -13,6 +13,7 @@ use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
 use std::{
     os::fd::{IntoRawFd, OwnedFd},
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicU64, Ordering::Relaxed},
@@ -22,6 +23,8 @@ use std::{
 
 /// O codificador da AMD erra o controle de bits logo ao nascer; começar baixo evita a rajada.
 const KBPS_INICIAL: u32 = 1500;
+/// Nesta placa o 1 usa 27% menos do motor de vídeo que o padrão, com a mesma imagem (PSNR de −0,3 a +0,6 dB).
+const ESFORCO: u32 = 1;
 const SUBIR_EM: Duration = Duration::from_millis(1500);
 
 /// Marca de teste, para medir se som e imagem chegam juntos: 100 ms no começo de cada segundo.
@@ -32,6 +35,10 @@ pub enum Fonte {
     Teste,
     /// Uma imagem que nunca muda, repetida como a captura repete uma tela parada.
     TesteParado,
+    /// H.264 puro, sem quadros B, repetido sem parar e decodificado pela placa. Para medir e comparar.
+    Arquivo(PathBuf),
+    /// Um arquivo igual, mandado do jeito que está, sem codificar. Só para simular gente sem ocupar a placa.
+    Pronta(PathBuf),
     /// O que a pessoa escolheu em `captura::escolher`.
     Tela { fd: OwnedFd, no: u32 },
 }
@@ -43,6 +50,8 @@ const REPETIR: Duration = Duration::from_millis(200);
 pub enum FonteAudio {
     /// Um bipe por segundo, junto com o clarão. Nunca vai para o alto-falante.
     Teste,
+    /// O mesmo bipe, com o tratamento de voz do microfone.
+    TesteVoz,
     /// O que está tocando no computador.
     Sistema,
     /// Com `eco`, tira do microfone o que a `Saida` tocou. Ela precisa existir antes.
@@ -134,6 +143,8 @@ struct Dentro {
     pipeline: gst::Pipeline,
     tee: gst::Element,
     fps_fonte: u32,
+    /// A fonte já vem codificada.
+    so_repassa: bool,
     degraus: Mutex<Vec<Degrau>>,
     hub: Hub,
 }
@@ -144,6 +155,9 @@ impl Codificador {
     pub fn novo(f: Fonte, escada: &[Nivel], hub: Hub) -> Result<Self> {
         gst::init()?;
         let maior = escada[0];
+        if let Fonte::Pronta(a) = f {
+            return Self::pronta(&a, escada, hub);
+        }
         let fonte = match f {
             Fonte::Teste => format!(
                 "videotestsrc is-live=true pattern=smpte ! video/x-raw,format=NV12,width={},height={},framerate={}/1 \
@@ -153,6 +167,10 @@ impl Codificador {
             Fonte::TesteParado => format!(
                 "appsrc name=parada is-live=true format=time caps=video/x-raw,format=NV12,width={},height={},framerate={}/1",
                 maior.largura, maior.altura, maior.fps
+            ),
+            Fonte::Pronta(_) => unreachable!("já saiu acima"),
+            Fonte::Arquivo(a) => format!(
+                "{} ! vah264dec name=arquivo ! clocksync", repetir_arquivo(&a, maior.fps)
             ),
             Fonte::Tela { fd, no } => format!(
                 "pipewiresrc fd={} path={no} do-timestamp=true keepalive-time={}",
@@ -169,21 +187,17 @@ impl Codificador {
         mostrar_erros(&pipeline, "codificador");
         manter_tamanho(&pipeline)?;
         limitar(&pipeline.by_name("sobe").and_then(|e| e.static_pad("sink")).context("entrada")?, maior.fps);
+        if let Some(p) = pipeline.by_name("arquivo").and_then(|e| e.static_pad("src")) {
+            // O arquivo começa do zero; o relógio comum, não.
+            p.set_offset(agora().nseconds() as i64);
+        }
         if let Some(m) = pipeline.by_name("marca") {
             marcar_video(&m, maior)?;
         }
         if let Some(p) = pipeline.by_name("parada").and_then(|e| e.downcast::<gst_app::AppSrc>().ok()) {
             repetir_imagem(p, maior);
         }
-        let dentro = Arc::new(Dentro {
-            tee: pipeline.by_name("t").context("tee")?,
-            pipeline,
-            fps_fonte: maior.fps,
-            degraus: Mutex::new(
-                escada.iter().map(|n| Degrau { vez: 0, aquecido: false, nivel: *n, kbps: n.kbps, ramo: None, codificados: Default::default() }).collect(),
-            ),
-            hub: hub.clone(),
-        });
+        let dentro = Self::dentro(pipeline, escada, &hub)?;
         let fraco = Arc::downgrade(&dentro);
         hub.ao_pedir_chave(Box::new(move |n| {
             if let Some(d) = fraco.upgrade() {
@@ -194,10 +208,54 @@ impl Codificador {
         Ok(Self(dentro))
     }
 
+    /// Sem ramos para ligar: a mesma imagem vai para todos os níveis.
+    fn pronta(a: &Path, escada: &[Nivel], hub: Hub) -> Result<Self> {
+        let pipeline = gst::parse::launch(&format!(
+            "{} ! video/x-h264,stream-format=byte-stream,alignment=au ! identity name=arquivo ! clocksync \
+             ! tee name=t ! appsink name=saida sync=false max-buffers=4",
+            repetir_arquivo(a, escada[0].fps)
+        ))?
+        .downcast::<gst::Pipeline>()
+        .map_err(|_| anyhow::anyhow!("não é um pipeline"))?;
+        acertar_relogio(&pipeline);
+        mostrar_erros(&pipeline, "arquivo");
+        // Sem decodificador no caminho os quadros vêm sem horário: marca pela contagem.
+        let (zero, fps, conta) = (agora(), escada[0].fps as u64, AtomicU64::new(0));
+        let marca = pipeline.by_name("arquivo").and_then(|e| e.static_pad("src")).context("arquivo")?;
+        marca.add_probe(gst::PadProbeType::BUFFER, move |_, i| {
+            if let Some(b) = i.buffer_mut() {
+                b.make_mut().set_pts(zero + gst::ClockTime::SECOND * conta.fetch_add(1, Relaxed) / fps);
+            }
+            gst::PadProbeReturn::Ok
+        });
+        let mut dentro = Self::dentro(pipeline, escada, &hub)?;
+        Arc::get_mut(&mut dentro).expect("acabou de nascer").so_repassa = true;
+        let saida = dentro.pipeline.by_name("saida").and_then(|e| e.downcast::<gst_app::AppSink>().ok()).context("saída")?;
+        saida.set_callbacks(publicar_em(hub, 0, dentro.degraus.lock().unwrap()[0].codificados.clone()));
+        dentro.pipeline.set_state(gst::State::Playing)?;
+        Ok(Self(dentro))
+    }
+
+    fn dentro(pipeline: gst::Pipeline, escada: &[Nivel], hub: &Hub) -> Result<Arc<Dentro>> {
+        Ok(Arc::new(Dentro {
+            tee: pipeline.by_name("t").context("tee")?,
+            pipeline,
+            so_repassa: false,
+            fps_fonte: escada[0].fps,
+            degraus: Mutex::new(
+                escada.iter().map(|n| Degrau { vez: 0, aquecido: false, nivel: *n, kbps: n.kbps, ramo: None, codificados: Default::default() }).collect(),
+            ),
+            hub: hub.clone(),
+        }))
+    }
+
     /// Liga ou desliga a codificação de um nível. Ligar sempre cria um codificador novo.
     /// Enquanto a fonte não entrega o primeiro quadro não há o que ligar: chame de novo.
     pub fn ativar(&self, nivel: usize, sim: bool) -> Result<()> {
         let d = &self.0;
+        if d.so_repassa {
+            return Ok(());
+        }
         let mut degraus = d.degraus.lock().unwrap();
         let g = &mut degraus[nivel];
         let Some(fonte) = d.tamanho() else { return Ok(()) };
@@ -233,7 +291,7 @@ impl Codificador {
 
     /// Quantos quadros este nível já codificou.
     pub fn codificados(&self, nivel: usize) -> u64 {
-        self.0.degraus.lock().unwrap()[nivel].codificados.load(Relaxed)
+        self.0.degraus.lock().unwrap().get(nivel).map_or(0, |g| g.codificados.load(Relaxed))
     }
 }
 
@@ -253,7 +311,7 @@ impl Dentro {
                 "queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream \
                  ! capssetter caps=video/x-raw,framerate={}/1 ! vapostproc \
                  ! video/x-raw(memory:VAMemory),format=NV12,width={largura},height={altura} \
-                 ! vah264enc name=enc rate-control=cbr b-frames=0 key-int-max=600 bitrate={} \
+                 ! vah264enc name=enc target-usage={ESFORCO} rate-control=cbr b-frames=0 key-int-max=600 bitrate={} \
                  ! video/x-h264,profile=constrained-baseline ! h264parse config-interval=-1 \
                  ! video/x-h264,stream-format=byte-stream,alignment=au ! appsink name=saida sync=false max-buffers=4",
                 n.fps,
@@ -326,6 +384,13 @@ impl Drop for Dentro {
     fn drop(&mut self) {
         let _ = self.pipeline.set_state(gst::State::Null);
     }
+}
+
+fn repetir_arquivo(a: &Path, fps: u32) -> String {
+    format!(
+        "multifilesrc location=\"{}\" loop=true caps=video/x-h264,stream-format=byte-stream,framerate={fps}/1 ! h264parse config-interval=-1",
+        a.display()
+    )
 }
 
 fn limitar(pad: &gst::Pad, fps: u32) {
@@ -421,12 +486,14 @@ impl CodificadorAudio {
     /// Opus de 20 ms em um `Hub` de um nível só. Todo pacote serve para começar.
     pub fn novo(f: FonteAudio, estereo: bool, hub: Hub) -> Result<Self> {
         gst::init()?;
+        const BIPE: &str = "audiotestsrc is-live=true wave=sine freq=880 volume=0.5 samplesperbuffer=240 \
+             ! audio/x-raw,format=S16LE,rate=48000 ! identity name=marca";
         let fonte = match f {
+            FonteAudio::TesteVoz => &format!("{BIPE} ! {}", voz(true)),
             FonteAudio::Microfone { eco } => {
                 &format!("pulsesrc do-timestamp=true buffer-time=40000 latency-time=10000 ! {}", voz(eco))
             }
-            FonteAudio::Teste => "audiotestsrc is-live=true wave=sine freq=880 volume=0.5 samplesperbuffer=240 \
-                 ! audio/x-raw,format=S16LE,rate=48000 ! identity name=marca",
+            FonteAudio::Teste => BIPE,
             FonteAudio::Sistema => "pulsesrc device=@DEFAULT_MONITOR@ do-timestamp=true buffer-time=40000 latency-time=10000",
         };
         let codificados = Arc::new(AtomicU64::new(0));

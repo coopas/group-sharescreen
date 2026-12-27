@@ -146,3 +146,16 @@ async fn parar_de_mostrar_avisa_a_sala() {
     let ultimo = serv.recebidas("sharing").pop().unwrap();
     assert_eq!((&ultimo["sharing"], &ultimo["screen"]), (&json!(false), &json!(false)));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nao_mexe_no_roteador() {
+    let _um = UM_POR_VEZ.lock().await;
+    let serv = Servidor::abrir("127.0.0.1", 0).await.unwrap();
+    let _t = transmitir(&serv, Tempos::default()).await;
+    let _a = Navegador::abrir(&serv, NAV, "");
+    relatorio(&serv, NAV, s(20), |r| r["quadros"].as_u64() > Some(30)).await;
+    // O fio que pede ao roteador para abrir portas (UPnP). O navegador não faz isso, e nós também não.
+    let fios = std::fs::read_dir("/proc/self/task").unwrap().flatten();
+    let nomes: Vec<_> = fios.filter_map(|f| std::fs::read_to_string(f.path().join("comm")).ok()).collect();
+    assert!(!nomes.iter().any(|n| n.starts_with("gupnp")), "{nomes:?}");
+}

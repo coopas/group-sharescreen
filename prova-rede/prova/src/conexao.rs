@@ -50,6 +50,9 @@ impl Conexao {
         acertar_relogio(&pipeline);
         mostrar_erros(&pipeline, "conexão");
         let webrtc = gst::ElementFactory::make("webrtcbin").property_from_str("bundle-policy", "max-bundle").build()?;
+        // De fábrica ele pede ao roteador da pessoa para abrir portas (UPnP).
+        let agente = webrtc.property::<gst::glib::Object>("ice-agent").property::<gst::glib::Object>("agent");
+        agente.set_property("upnp", false);
         if let Some(stun) = &ice.stun {
             webrtc.set_property("stun-server", stun);
         }

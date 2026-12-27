@@ -51,7 +51,8 @@ impl Emissor {
         let (pipeline, webrtc) = (&c.pipeline, &c.webrtc);
         // Quem envia não guarda nada esperando.
         webrtc.set_property("latency", 0u32);
-        let banda = medir_banda(webrtc);
+        // Som não muda de nível: medir a banda dele só gastaria processador, uma vez por pessoa.
+        let banda = if video.is_some() { medir_banda(webrtc) } else { Arc::new(BANDA_INICIAL.into()) };
         esquecer_o_velho(webrtc);
         let mut tarefas = vec![];
         let pedidos = Arc::new(AtomicU64::new(0));
