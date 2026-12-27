@@ -26,7 +26,7 @@ Cliente nativo e **não oficial** do [Go Live](https://golive.nemtudo.me), feito
 - **Mostra a tela do seu jeito.** Prontos para jogo, filme, texto ou internet fraca, e ajustes técnicos para quem quiser: resolução, quadros por segundo, limite de Mbps e cursor.
 - **Escolhe de quais apps vai o som.** O computador todo, só alguns programas ou nada. A voz da própria chamada nunca volta para a sala.
 - **Troca sem parar.** Mude de janela, de qualidade ou de som com a transmissão no ar.
-- **Organiza a chamada.** Destaque uma tela ou use a grade, arraste os quadros, ajuste o volume de cada pessoa e converse por texto.
+- **Organiza a chamada.** Destaque uma tela ou use a grade, ajuste o volume de cada pessoa e converse por texto.
 - **Tem a sua cara.** 12 paletas claras e 12 escuras, favoritos e últimas chamadas.
 
 | | |
@@ -98,7 +98,7 @@ Versão 0.1: funciona, mas é nova. O que você precisa saber antes de usar:
 - **Placas NVIDIA e Intel:** o código escolhe o codificador delas, mas só foi testado de verdade em uma AMD. Sem placa compatível, a transmissão vai até 720p30.
 - **Chamadas longas ou cheias:** os testes com pessoas de verdade foram curtos. Microfone real, muita gente e horas de uso ainda precisam de mais prova.
 - **Internet muito fraca (1,5 Mbps):** a imagem desce para 576p e pode engasgar de vez em quando.
-- **Não tem:** câmera, várias telas da mesma pessoa, amigos, grupos, conversas diretas, ferramentas da sala, gravação e atualização automática. Para isso, use o app oficial.
+- **Não tem:** mudar os quadros de lugar arrastando, câmera, várias telas da mesma pessoa, amigos, grupos, conversas diretas, ferramentas da sala, gravação e atualização automática. Para isso, use o app oficial.
 - **Não existe para macOS nem ARM.**
 
 Achou um problema? [Conte aqui](https://github.com/coopas/group-sharescreen/issues/new/choose). Não coloque o código da sua sala.
