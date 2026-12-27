@@ -27,4 +27,12 @@ Repetir: `cargo run --release -p golive-captcha -- --action join_room --lang pt 
 - Não sabemos se o limite é do domínio inteiro ou por endereço de internet.
 - O servidor não chegou a ver nome, versão nem captcha. Logo, isto não prova que ele aceita nem que recusa o app.
 
+**Mais tarde, no mesmo dia (21:58 a 22:26):**
+
+- Com o app oficial fechado e só o navegador na sala: 4 de 4 barradas. O app aberto junto com o navegador não era a causa.
+- Uma janela anônima no mesmo computador, na mesma internet, conseguiu conectar depois de um tempo tentando: ela recebeu do servidor o aviso de "outro aparelho".
+- Aperto de mão puro, alternando sem nome e com `User-Agent: golive-native/0.0.0`, a cada 16 s: 8 de 8 barradas.
+
+Sobram duas explicações, e nenhuma está provada: vagas raras que o navegador pega por insistir mais, ou um tratamento diferente para quem não é navegador. O que ainda nos separa de um navegador é não mandar `Origin` e a assinatura da conexão segura. **Não vamos imitar nenhum dos dois**: a resposta tem de vir do dono do Go Live.
+
 O programa insistia em silêncio a cada 10 s. Agora diz o motivo, respeita o `retry-after` e desiste em 401 e 403. Provado contra o servidor falso, em 17 testes de sessão.
