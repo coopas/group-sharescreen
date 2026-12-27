@@ -4,7 +4,7 @@ Uso: uso.py nosso|oficial [segundos]"""
 import glob, os, re, sys, time
 
 quem, seg = sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else 30
-qual = {"nosso": r"^\S*/(prova|golive-captcha) ?", "oficial": r"\.mount_Go|Go-Live-[\d.]+AppImage|^/proc/self/exe .*sharescreen|(^|/)sharescreen(\.bin)?( |$)"}[quem]
+qual = {"nosso": r"^\S*/(prova|golive-rust|golive-captcha|pw-dump) ?", "oficial": r"\.mount_Go|Go-Live-[\d.]+AppImage|^/proc/self/exe .*sharescreen|(^|/)sharescreen(\.bin)?( |$)"}[quem]
 hz = os.sysconf("SC_CLK_TCK")
 
 

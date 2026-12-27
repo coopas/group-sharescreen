@@ -55,10 +55,13 @@ fn main() -> anyhow::Result<()> {
             async {}
         })
         .detach();
-        let tamanho = Bounds::centered(None, size(px(1180.), px(760.)), cx);
+        // Em tela pequena, deixa lugar para a barra do sistema e o título.
+        let tela = cx.primary_display().map_or(size(px(1180.), px(760.)), |d| d.bounds().size);
+        let tamanho = size(px(1180.).min(tela.width - px(40.)), px(760.).min(tela.height - px(110.)));
+        let tamanho = Bounds::centered(None, tamanho, cx);
         let opcoes = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(tamanho)),
-            window_min_size: Some(size(px(960.), px(640.))),
+            window_min_size: Some(size(px(960.), px(600.))),
             titlebar: Some(TitlebarOptions { title: Some("Go Live Rust".into()), ..Default::default() }),
             window_decorations: Some(WindowDecorations::Server),
             app_id: Some("golive-rust".into()),

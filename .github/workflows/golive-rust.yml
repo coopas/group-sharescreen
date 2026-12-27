@@ -75,7 +75,9 @@ jobs:
           if ($LASTEXITCODE) { throw "a chamada falhou com o pacote" }
       - name: Abrir o app
         run: |
-          $env:GOLIVE_MUDO = 1
+          # Nenhum teste automático fala com o Go Live: aponta para um endereço local que não responde.
+          $env:GOLIVE_TESTE = 1
+          $env:GOLIVE_URL = 'ws://127.0.0.1:9/ws'
           $a = Start-Process pronto\bin\golive-rust.exe -PassThru -RedirectStandardError erros.txt
           Start-Sleep 12
           Get-Content erros.txt
