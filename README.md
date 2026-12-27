@@ -28,12 +28,17 @@ Cliente nativo e **não oficial** do [Go Live](https://golive.nemtudo.me), feito
 - **Mostra o que está indo.** Você vê a sua própria tela na chamada, e pode esconder.
 - **Usa a sua conta.** O login é na página do próprio Go Live: usuário e senha ou Discord. O app só guarda a sessão.
 - **Troca sem parar.** Mude de janela, de qualidade ou de som com a transmissão no ar.
-- **Organiza a chamada.** Destaque uma tela ou use a grade, ajuste o volume de cada pessoa e converse por texto.
+- **Organiza a chamada.** Destaque uma tela, use a grade ou deixe **só as telas**, várias de uma vez, com as pessoas em uma faixa pequena.
+- **Cala só o que você quiser.** Cada tela, voz ou arquivo tem o seu botão de som e o seu volume, até 300%, lembrado na próxima chamada.
+- **Edita o seu perfil.** Foto, nome, usuário e frase, os mesmos do site.
+- **Continua no ícone perto do relógio.** Fechar a janela não derruba a chamada; o botão direito no ícone fecha de vez. Também pode abrir com o computador.
+- **Se atualiza sozinho.** Baixa a versão nova fora das chamadas, confere e troca quando ninguém está usando.
 - **Tem a sua cara.** 12 paletas claras e 12 escuras, favoritos e últimas chamadas.
 
 | | |
 | --- | --- |
 | ![Escolha do que mostrar e de quais apps vai o som](docs/rust/mostrar-tela.webp) | ![Ajustes com a tela no ar](docs/rust/tela-no-ar.webp) |
+| ![Só as telas, com as pessoas em uma faixa](docs/rust/so-telas.webp) | ![Edição do perfil](docs/rust/perfil.webp) |
 | ![Tela inicial clara](docs/rust/inicio-claro.webp) | ![Paletas de cores](docs/rust/paletas.webp) |
 
 ## Instalar
@@ -54,6 +59,12 @@ Baixe na página de [**versões**](https://github.com/coopas/group-sharescreen/r
 - **No Windows**, o SmartScreen pode avisar que o programa é desconhecido, porque ele não tem assinatura digital paga. Confira o arquivo pelas somas em `SHA256SUMS` antes de continuar.
 - **No Linux**, precisa de glibc 2.35 ou mais nova e do WebKitGTK 4.1, usado no login e na verificação "não sou um robô". Os pacotes .deb, .rpm e do Arch já instalam. Com AppImage ou .tar.gz, instale o `webkit2gtk-4.1` da sua distro se ele faltar.
 - Para mostrar a tela no Wayland, seu ambiente precisa de um `xdg-desktop-portal` funcionando, o que já é o padrão no GNOME e no KDE.
+
+### Atualizações
+
+A partir da 0.2, o instalador do Windows, o .zip, o AppImage e o .tar.gz se atualizam sozinhos pelas versões deste repositório. Dá para desligar em Ajustes.
+Quem usa .deb, .rpm ou o pacote do Arch recebe um aviso no app e instala a nova do mesmo jeito que a primeira, porque isso pede a senha do sistema.
+Se você tem a 0.1, instale a 0.2 por cima uma vez.
 
 ## Comparação com o app oficial
 
@@ -94,14 +105,14 @@ São medidas de uma rodada, em uma placa só. Repita com `native/comparar.sh`.
 
 ## O que ainda não está pronto
 
-Versão 0.1: funciona, mas é nova. O que você precisa saber antes de usar:
+Versão 0.2: funciona, mas é nova. O que você precisa saber antes de usar:
 
-- **Windows:** testado só em uma máquina virtual do GitHub, sem placa de vídeo nem microfone. Ninguém confirmou ainda em um PC comum.
-- **Placas NVIDIA e Intel:** o código escolhe o codificador delas, mas só foi testado de verdade em uma AMD. Sem placa compatível, a transmissão vai até 720p30.
+- **Windows:** nossos testes rodam em uma máquina virtual, sem placa de vídeo. Uma pessoa com RTX 3060 transmite bem, mas a 0.1 fechava sozinha de vez em quando. A 0.2 se recupera de várias falhas de placa e driver que podem causar isso, e ainda falta confirmar que resolveu. Se cair, o app mostra um relatório para você copiar, sem enviar nada sozinho.
+- **Placas NVIDIA e Intel:** nós só testamos em uma AMD. Sem placa compatível, a transmissão vai até 720p30.
 - **Chamadas longas ou cheias:** os testes com pessoas de verdade foram curtos. Microfone real, muita gente e horas de uso ainda precisam de mais prova.
 - **Internet muito fraca (1,5 Mbps):** a imagem desce para 576p e pode engasgar de vez em quando.
 - **Login com Google:** o Google pode recusar a janela de login do app. Use usuário e senha ou Discord.
-- **Não tem:** mudar os quadros de lugar arrastando, câmera, várias telas da mesma pessoa, amigos, grupos, conversas diretas, ferramentas da sala, gravação e atualização automática. Para isso, use o app oficial.
+- **Não tem:** mudar os quadros de lugar arrastando, enviar câmera, mostrar duas telas ao mesmo tempo, escolher o microfone dentro do app, amigos, grupos, conversas diretas, imagens no chat, ferramentas da sala e gravação. Para isso, use o app oficial.
 - **Não existe para macOS nem ARM.**
 
 Achou um problema? [Conte aqui](https://github.com/coopas/group-sharescreen/issues/new/choose). Não coloque o código da sua sala.
@@ -109,7 +120,7 @@ Achou um problema? [Conte aqui](https://github.com/coopas/group-sharescreen/issu
 ## Privacidade
 
 O app fala com o serviço oficial do Go Live e, como toda chamada direta, com o computador de quem está na sala.
-Ele não tem telemetria nossa. A conta fica em um arquivo que só o seu usuário lê.
+Também consulta as versões publicadas neste repositório do GitHub, o que dá para desligar. Ele não tem telemetria nossa. A conta fica em um arquivo que só o seu usuário lê.
 
 ## Compilar
 

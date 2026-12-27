@@ -19,4 +19,9 @@ O código usado é o publicado pelos próprios projetos, sem mudanças:
 | Outras do Linux (PulseAudio, libsndfile…) | https://packages.ubuntu.com/source/jammy/ |
 | Outras do Windows | https://gstreamer.freedesktop.org/data/pkg/windows/1.28.10/ |
 
+## Componente modificado
+
+O `gpui_renderer_d3d11` 0.3.0 (Windows, Apache-2.0) vai com uma mudança nossa: quando a placa de vídeo se perde, o
+desenho recomeça em vez de derrubar o app. O código está em `native/terceiros/gpui_renderer_d3d11`.
+
 A receita completa dos pacotes está em `native/pacotes`, em https://github.com/coopas/group-sharescreen.

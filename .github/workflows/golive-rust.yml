@@ -73,6 +73,18 @@ jobs:
           $env:GST_REGISTRY_1_0 = "$env:RUNNER_TEMP\pacote.bin"
           & $env:PROVA sala:: --test-threads 1 --nocapture
           if ($LASTEXITCODE) { throw "a chamada falhou com o pacote" }
+      # Quedas raras só aparecem repetindo: entrar, mostrar a tela, trocar e sair, muitas vezes no mesmo programa.
+      - name: Repetir chamadas
+        run: |
+          $p = "$PWD\pronto"
+          $env:PATH = "$p\bin;" + (($env:PATH -split ';' | Where-Object { $_ -notlike "$env:GST_RAIZ*" }) -join ';')
+          $env:GST_PLUGIN_SYSTEM_PATH_1_0 = "$p\lib\gstreamer-1.0"
+          $env:GST_PLUGIN_SCANNER_1_0 = "$p\libexec\gstreamer-1.0\gst-plugin-scanner.exe"
+          $env:GST_REGISTRY_1_0 = "$env:RUNNER_TEMP\pacote.bin"
+          foreach ($i in 1..12) {
+            & $env:PROVA sala:: --test-threads 4 > vez.txt 2>&1
+            if ($LASTEXITCODE) { Get-Content vez.txt -Tail 60; throw "caiu na vez $i, código $LASTEXITCODE" }
+          }
       - name: Abrir o app
         run: |
           # Nenhum teste automático fala com o Go Live: aponta para um endereço local que não responde.
@@ -106,6 +118,48 @@ jobs:
           Start-Process "$d\unins000.exe" -Wait -ArgumentList '/VERYSILENT'
           Start-Sleep 3
           if (Test-Path "$d\bin\golive-rust.exe") { throw "não removeu" }
+      - name: Atualizar sozinho
+        run: |
+          $v = (Select-String -Path app\Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          $s = Start-Process python -PassThru -NoNewWindow -ArgumentList 'pacotes/atualizacao.py','7300',"saida/Go_Live_Rust-$v-windows-x64-instalador.exe","saida/Go_Live_Rust-$v-windows-x64.zip"
+          $env:GOLIVE_TESTE = 1
+          $env:GOLIVE_URL = 'ws://127.0.0.1:9/ws'
+          $env:GOLIVE_ATUALIZA = 'http://127.0.0.1:7300'
+          function Provar($nome, $raiz) {
+            Get-Process golive-rust -ErrorAction SilentlyContinue | Stop-Process -Force
+            Start-Sleep 2
+            Get-ChildItem $env:LOCALAPPDATA -Recurse -Filter tentativas -ErrorAction SilentlyContinue | Remove-Item
+            $exe = "$raiz\bin\golive-rust.exe"
+            # Um arquivo que a versão nova não tem mostra que a pasta foi mesmo trocada.
+            Set-Content "$raiz\lib\sobra.txt" velho
+            $a = Start-Process $exe -PassThru -ArgumentList '--escondido'
+            foreach ($i in 1..60) {
+              Start-Sleep 2
+              $n = Get-Process golive-rust -ErrorAction SilentlyContinue | Where-Object Id -ne $a.Id
+              if ($a.HasExited -and $n -and !(Test-Path "$raiz\lib\sobra.txt")) {
+                Start-Sleep 5
+                if (Get-Process -Id $n[0].Id -ErrorAction SilentlyContinue) { "${nome}: trocou e voltou em $($i * 2) s"; return }
+              }
+            }
+            "saiu: $($a.HasExited), voltou: $([bool]$n), trocou: $(!(Test-Path "$raiz\lib\sobra.txt"))"
+            Get-ChildItem $env:LOCALAPPDATA -Recurse -Filter *.txt -ErrorAction SilentlyContinue | Where-Object FullName -match 'diario' | Get-Content -Tail 30
+            throw "${nome}: não atualizou"
+          }
+          Start-Process (Get-Item saida\*.exe) -Wait -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES'
+          Provar 'instalador' "$env:LOCALAPPDATA\Programs\Go Live Rust"
+          Expand-Archive "saida\Go_Live_Rust-$v-windows-x64.zip" "$env:RUNNER_TEMP\zip"
+          Provar 'zip' "$env:RUNNER_TEMP\zip"
+          Get-Process golive-rust | Stop-Process -Force
+          Stop-Process $s
+      # Com isto, o endereço que vem no relatório de uma queda vira nome de função e linha.
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: simbolos
+          path: |
+            native/target/release/golive_rust.pdb
+            native/target/release/golive_captcha.pdb
+          retention-days: 90
       - uses: actions/upload-artifact@v4
         if: always()
         with:
