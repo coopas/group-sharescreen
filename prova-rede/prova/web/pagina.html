@@ -24,11 +24,13 @@ function espelharEstereo(oferta, resposta) {
   return pt ? resposta.replace(new RegExp(`(a=fmtp:${pt} [^\\r\\n]*)`), "$1;stereo=1;sprop-stereo=1") : resposta;
 }
 
+const CAMINHO = { bundlePolicy: "max-bundle", iceTransportPolicy: P.get("relay") ? "relay" : "all",
+  iceServers: P.get("turn") ? [{ urls: P.get("turn"), username: P.get("usuario"), credential: P.get("senha") }] : [] };
+
 async function oferta(d) {
   if (!d.iceRestart || !pc) {
     pc?.close();
-    pc = new RTCPeerConnection({ bundlePolicy: "max-bundle", iceTransportPolicy: P.get("relay") ? "relay" : "all",
-      iceServers: P.get("turn") ? [{ urls: P.get("turn"), username: P.get("usuario"), credential: P.get("senha") }] : [] });
+    pc = new RTCPeerConnection(CAMINHO);
     const este = pc;
     pc.onicecandidate = (e) => e.candidate && este === pc && sinal("ice", { candidate: e.candidate.toJSON() });
     pc.ontrack = (e) => {
@@ -69,7 +71,7 @@ async function oferecer(id, iceRestart) {
   midia ??= produzir();
   if (!iceRestart) {
     envios[id]?.close();
-    const p = envios[id] = new RTCPeerConnection({ bundlePolicy: "max-bundle" });
+    const p = envios[id] = new RTCPeerConnection(CAMINHO);
     p.onicecandidate = (e) => e.candidate && envios[id] === p && mandar(id, "ice", { candidate: e.candidate.toJSON() });
     p.guardados = [];
     for (const f of midia.getTracks()) p.addTrack(f, midia);

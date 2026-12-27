@@ -149,6 +149,10 @@ pub async fn transmitir(serv: &Servidor, tempos: Tempos) -> Transmissao {
 }
 
 pub async fn transmitir_de(serv: &Servidor, tempos: Tempos, fonte: Fonte) -> Transmissao {
+    transmitir_com(serv, tempos, |o| o.fonte = fonte).await
+}
+
+pub async fn transmitir_com(serv: &Servidor, tempos: Tempos, muda: impl FnOnce(&mut Opcoes)) -> Transmissao {
     let c = Config {
         url: serv.url(),
         nome: "Prova Rust".into(),
@@ -157,18 +161,15 @@ pub async fn transmitir_de(serv: &Servidor, tempos: Tempos, fonte: Fonte) -> Tra
         tempos,
     };
     let (sessao, eventos) = Sessao::abrir(c).await.unwrap();
-    Transmissao::abrir(
-        sessao,
-        eventos,
-        Opcoes {
-            canal: "screen".into(),
-            fonte,
-            som: Some(FonteAudio::Teste),
-            escolhido: por_nome("1080p60").unwrap(),
-            texto: false,
-            ice: Ice::default(),
-            tempos,
-        },
-    )
-    .unwrap()
+    let mut o = Opcoes {
+        canal: "screen".into(),
+        fonte: Fonte::Teste,
+        som: Some(FonteAudio::Teste),
+        escolhido: por_nome("1080p60").unwrap(),
+        texto: false,
+        ice: Ice::default(),
+        tempos,
+    };
+    muda(&mut o);
+    Transmissao::abrir(sessao, eventos, o).unwrap()
 }

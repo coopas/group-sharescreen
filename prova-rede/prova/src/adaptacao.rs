@@ -1,6 +1,6 @@
 //! Decide o que cada pessoa recebe conforme a internet dela. Sem relógio nem rede próprios.
 
-use crate::niveis::{Nivel, cobre};
+use crate::niveis::{Nivel, cobre, por_nome};
 use std::time::{Duration, Instant};
 
 const CARENCIA: Duration = Duration::from_secs(8);
@@ -14,6 +14,8 @@ const LIMPO: Duration = Duration::from_secs(3);
 const ACOMODAR: Duration = Duration::from_secs(2);
 const SUBIR: Duration = Duration::from_secs(15);
 const SUBIR_MAX: Duration = Duration::from_secs(300);
+/// O máximo que o site manda por uma conexão que passa por TURN.
+pub const TURN_KBPS: u32 = 4000;
 /// O maior valor que o site usa por conexão.
 const TETO: u32 = 6000;
 
@@ -29,6 +31,8 @@ pub struct Adaptacao {
     inicio: Instant,
     pedido: usize,
     parado: bool,
+    /// O melhor nível para quem passa por TURN.
+    rota: usize,
     /// O melhor nível que a conexão aguenta.
     limite: usize,
     /// Primeiro e último pedido de imagem da perda em curso.
@@ -49,6 +53,7 @@ impl Adaptacao {
             inicio: agora,
             pedido: 0,
             parado: false,
+            rota: 0,
             limite: 0,
             perda: None,
             folga: None,
@@ -71,8 +76,14 @@ impl Adaptacao {
         self.parado = parado;
     }
 
+    /// O TURN é pago por quem mantém o serviço; o site não passa de 1080p60 por ele.
+    pub fn por_turn(&mut self, sim: bool) {
+        let teto = por_nome("1080p60").expect("nível da tabela");
+        self.rota = if sim { cobre(&self.escada, teto) } else { 0 };
+    }
+
     pub fn decisao(&self) -> Decisao {
-        Decisao { nivel: self.pedido.max(self.limite), pausado: self.parado }
+        Decisao { nivel: self.pedido.max(self.limite).max(self.rota), pausado: self.parado }
     }
 
     /// Uma vez por segundo. `banda_kbps` é a estimativa, se houver; `perdeu` diz se chegou pedido de
@@ -308,6 +319,20 @@ mod testes {
         assert_eq!(c.passa(1, None, false), 2);
         c.a.pedido(n("1080p60"), false);
         assert_eq!(c.passa(1, None, false), 0);
+    }
+
+    #[test]
+    fn por_turn_nao_passa_de_1080p60() {
+        let t0 = Instant::now();
+        let mut a = Adaptacao::nova(escada(n("1440p60"), false), false, t0);
+        assert_eq!(a.decisao().nivel, 0);
+        a.por_turn(true);
+        assert_eq!(a.decisao().nivel, 1, "1080p60");
+        a.pedido(n("576p30"), false);
+        assert_eq!(a.decisao().nivel, 2);
+        a.pedido(n("1440p60"), false);
+        a.por_turn(false);
+        assert_eq!(a.decisao().nivel, 0);
     }
 
     #[test]

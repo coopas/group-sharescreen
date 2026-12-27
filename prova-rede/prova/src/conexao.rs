@@ -124,12 +124,23 @@ impl Conexao {
 
     /// O endereço deste computador que a conexão usa agora.
     pub fn endereco(&self) -> Option<IpAddr> {
+        let c = self.daqui()?;
+        // Fora da rede local, o endereço do candidato é o público; o daqui vem como relacionado.
+        let daqui = if c.0 == "host" { c.1 } else { c.2 };
+        daqui?.parse().ok()
+    }
+
+    /// Se a nossa ponta passa por TURN.
+    pub fn por_turn(&self) -> bool {
+        self.daqui().is_some_and(|c| c.0 == "relay")
+    }
+
+    /// Tipo, endereço e endereço relacionado do candidato em uso.
+    fn daqui(&self) -> Option<(String, Option<String>, Option<String>)> {
         let t = self.webrtc.pads().into_iter().next()?.property::<Option<gst_webrtc::WebRTCRTPTransceiver>>("transceiver")?;
         let par = t.sender()?.transport()?.transport()?.selected_candidate_pair()?;
         let c = par.local()?.stats()?;
-        // Fora da rede local, o endereço do candidato é o público; o daqui vem como relacionado.
-        let daqui = if c.type_() == Some("host") { c.ipaddr() } else { c.related_address() };
-        daqui?.parse().ok()
+        Some((c.type_()?.to_owned(), c.ipaddr().map(Into::into), c.related_address().map(Into::into)))
     }
 }
 

@@ -148,6 +148,10 @@ impl Emissor {
         self.c.endereco()
     }
 
+    pub fn por_turn(&self) -> bool {
+        self.c.por_turn()
+    }
+
     /// Quanto a conexão parece aguentar.
     pub fn banda_kbps(&self) -> u32 {
         self.banda.load(Relaxed)

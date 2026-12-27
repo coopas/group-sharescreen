@@ -219,6 +219,11 @@ impl Codificador {
         }
     }
 
+    /// Bits em uso neste nível.
+    pub fn kbps_atual(&self, nivel: usize) -> u32 {
+        self.0.degraus.lock().unwrap()[nivel].kbps
+    }
+
     pub fn pedir_chave(&self, nivel: usize) {
         self.0.pedir_chave(nivel);
     }

@@ -1,7 +1,7 @@
 //! Mostra um canal para a sala inteira: abre, refaz e fecha a conexão de cada pessoa.
 
 use crate::{
-    adaptacao::{Adaptacao, Decisao, alvo_kbps},
+    adaptacao::{Adaptacao, Decisao, TURN_KBPS, alvo_kbps},
     conexao::{Estado, Ice},
     emissor::Emissor,
     encoder::{Codificador, CodificadorAudio, Fonte, FonteAudio},
@@ -87,6 +87,10 @@ impl Transmissao {
         self.codificador.codificados(nivel)
     }
 
+    pub fn kbps(&self, nivel: usize) -> u32 {
+        self.codificador.kbps_atual(nivel)
+    }
+
     /// Conexões abertas agora.
     pub fn vivos(&self) -> usize {
         self.vivos.load(Relaxed)
@@ -123,6 +127,8 @@ struct Aberta {
     amostra: Instant,
     pedidos: u64,
     banda: Option<u32>,
+    /// A pessoa avisou que a ponta dela passa por TURN.
+    turn_la: bool,
 }
 
 struct Quem {
@@ -211,6 +217,11 @@ impl Sala {
                 q.pedido = m.tier.as_deref().and_then(por_nome).unwrap_or(q.pedido);
                 q.adaptacao.pedido(q.pedido, m.idle);
             }
+            Tipo::Route => {
+                if let Vez::Aberta(a) = &mut q.vez {
+                    a.turn_la = m.cloudflare == Some(true);
+                }
+            }
             Tipo::Stop => q.vez = Vez::Parada,
             Tipo::Resume => q.vez = Vez::Fila(Instant::now()),
             Tipo::ReconnectRequest if !matches!(q.vez, Vez::Parada) => q.refazer(),
@@ -258,6 +269,7 @@ impl Sala {
                         amostra: agora,
                         pedidos: 0,
                         banda: None,
+                        turn_la: false,
                     });
                 }
                 _ => {}
@@ -286,7 +298,9 @@ impl Aberta {
             (self.amostra, self.pedidos) = (agora, self.e.pedidos_de_imagem());
         } else if agora >= self.amostra + AMOSTRA {
             let pedidos = self.e.pedidos_de_imagem();
-            self.banda = Some(self.e.banda_kbps());
+            let turn = self.turn_la || self.e.por_turn();
+            ad.por_turn(turn);
+            self.banda = Some(self.e.banda_kbps().min(if turn { TURN_KBPS } else { u32::MAX }));
             ad.amostra(agora.into_std(), self.banda, pedidos > self.pedidos);
             (self.amostra, self.pedidos) = (agora, pedidos);
         }

@@ -154,6 +154,8 @@ struct Vindo {
     /// Candidatos que chegaram antes da oferta.
     guardados: Vec<Candidato>,
     pedido: (Nivel, bool),
+    /// O que já foi dito a quem transmite sobre passarmos por TURN.
+    turn: bool,
     /// Última `quality` enviada. Vazio até a primeira imagem.
     dito: Option<Instant>,
     falhas: u32,
@@ -235,6 +237,7 @@ impl Vindo {
             desde: Instant::now(),
             guardados: vec![],
             pedido: (por_nome("1080p60").expect("nível da tabela"), false),
+            turn: false,
             dito: None,
             falhas: 0,
         }
@@ -280,7 +283,7 @@ impl Dentro {
             (Tipo::Offer, Some(oferta), _) => {
                 let v = self.canais.entry(c.clone()).or_insert_with(Vindo::novo);
                 // A antiga sai antes, para as duas não disputarem o decodificador.
-                (v.r, v.desde, v.dito) = (None, Instant::now(), None);
+                (v.r, v.desde, v.dito, v.turn) = (None, Instant::now(), None, false);
                 match Receptor::novo(&c.1, &c.0, &self.s, &self.ice, &oferta.sdp, self.faixa.clone()) {
                     Ok(r) => {
                         v.guardados.drain(..).for_each(|x| r.c.candidato(x));
@@ -312,6 +315,12 @@ impl Dentro {
                 Some(r) => match r.c.estado() {
                     Estado::Ligado => {
                         v.falhas = 0;
+                        let turn = r.c.por_turn();
+                        if turn != v.turn && c.1 != "mic" {
+                            v.turn = turn;
+                            let aviso = Midia::nova(&c.1, Papel::Viewer, Tipo::Route);
+                            self.s.enviar(&c.0, Midia { cloudflare: Some(turn), ..aviso });
+                        }
                         true
                     }
                     Estado::Conectando => no_prazo,
