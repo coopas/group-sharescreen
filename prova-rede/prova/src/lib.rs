@@ -1,3 +1,4 @@
+pub mod adaptacao;
 pub mod captura;
 pub mod emissor;
 pub mod encoder;

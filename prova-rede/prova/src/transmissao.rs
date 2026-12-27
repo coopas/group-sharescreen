@@ -1,10 +1,11 @@
 //! Mostra um canal para a sala inteira: abre, refaz e fecha a conexão de cada pessoa.
 
 use crate::{
+    adaptacao::{Adaptacao, Decisao, alvo_kbps},
     emissor::{Emissor, Estado, Ice},
     encoder::{Codificador, CodificadorAudio, Fonte, FonteAudio},
     hub::Hub,
-    niveis::{Nivel, cobre, escada, por_nome},
+    niveis::{Nivel, escada, por_nome},
     proto::{Ligado, Midia, Papel, Tipo},
     sessao::{Evento, Sessao, Tempos},
 };
@@ -25,6 +26,7 @@ use tokio::{
 
 /// Tempos do site: ofertas espaçadas para não abrir trinta conexões no mesmo instante.
 const ENTRE_OFERTAS: Duration = Duration::from_millis(150);
+const AMOSTRA: Duration = Duration::from_secs(1);
 const REFAZER_MIN: Duration = Duration::from_secs(2);
 const REFAZER_MAX: Duration = Duration::from_secs(30);
 
@@ -64,6 +66,8 @@ impl Transmissao {
             hub,
             hub_som: som.is_some().then_some(hub_som),
             _som: som,
+            texto: o.texto,
+            kbps: vec![],
             codificador: codificador.clone(),
             pessoas: BTreeMap::new(),
             ultima_oferta: None,
@@ -103,14 +107,27 @@ impl Drop for Transmissao {
 enum Vez {
     /// Esperando a hora de receber uma oferta.
     Fila(Instant),
-    Aberta { e: Emissor, desde: Instant },
+    Aberta(Aberta),
     /// A pessoa pediu para parar.
     Parada,
 }
 
+struct Aberta {
+    e: Emissor,
+    desde: Instant,
+    /// O que já foi pedido ao envio. Vazio até a conexão ficar de pé.
+    aplicado: Option<Decisao>,
+    amostra: Instant,
+    enviados: u64,
+    pedidos: u64,
+    /// O limite medido, quando o envio está perto dele.
+    banda: Option<u32>,
+}
+
 struct Quem {
     vez: Vez,
-    nivel: usize,
+    adaptacao: Adaptacao,
+    pedido: Nivel,
     falhas: u32,
 }
 
@@ -123,6 +140,9 @@ struct Sala {
     hub: Hub,
     hub_som: Option<Hub>,
     _som: Option<CodificadorAudio>,
+    texto: bool,
+    /// Bits que cada nível está usando.
+    kbps: Vec<u32>,
     codificador: Arc<Codificador>,
     pessoas: BTreeMap<String, Quem>,
     ultima_oferta: Option<Instant>,
@@ -165,7 +185,13 @@ impl Sala {
     }
 
     fn chegou(&mut self, id: String) {
-        self.pessoas.entry(id).or_insert_with(|| Quem { vez: Vez::Fila(Instant::now()), nivel: 0, falhas: 0 });
+        let (escada, texto) = (&self.escada, self.texto);
+        self.pessoas.entry(id).or_insert_with(|| Quem {
+            vez: Vez::Fila(Instant::now()),
+            adaptacao: Adaptacao::nova(escada.clone(), texto, Instant::now().into_std()),
+            pedido: escada[0],
+            falhas: 0,
+        });
     }
 
     fn midia(&mut self, de: &str, m: Midia) {
@@ -175,17 +201,13 @@ impl Sala {
         let Some(q) = self.pessoas.get_mut(de) else { return };
         match m.kind {
             Tipo::Answer | Tipo::Ice => {
-                if let Vez::Aberta { e, .. } = &q.vez {
-                    e.sinal(m);
+                if let Vez::Aberta(a) = &q.vez {
+                    a.e.sinal(m);
                 }
             }
             Tipo::Quality => {
-                if let Some(n) = m.tier.as_deref().and_then(por_nome) {
-                    q.nivel = cobre(&self.escada, n);
-                    if let Vez::Aberta { e, .. } = &q.vez {
-                        e.mudar(q.nivel);
-                    }
-                }
+                q.pedido = m.tier.as_deref().and_then(por_nome).unwrap_or(q.pedido);
+                q.adaptacao.pedido(q.pedido, m.idle);
             }
             Tipo::Stop => q.vez = Vez::Parada,
             Tipo::Resume => q.vez = Vez::Fila(Instant::now()),
@@ -198,30 +220,79 @@ impl Sala {
     fn acertar(&mut self) -> Result<()> {
         let agora = Instant::now();
         for (id, q) in &mut self.pessoas {
-            match &q.vez {
-                Vez::Aberta { e, desde } => match e.estado() {
-                    Estado::Ligado => q.falhas = 0,
-                    Estado::Conectando if agora < *desde + self.tempos.conectar => {}
+            match &mut q.vez {
+                Vez::Aberta(a) => match a.e.estado() {
+                    Estado::Ligado => {
+                        q.falhas = 0;
+                        a.cuidar(&mut q.adaptacao, agora);
+                    }
+                    Estado::Conectando if agora < a.desde + self.tempos.conectar => {}
                     _ => q.refazer(),
                 },
                 Vez::Fila(quando) if agora >= *quando && self.ultima_oferta.is_none_or(|u| agora >= u + ENTRE_OFERTAS) => {
                     self.ultima_oferta = Some(agora);
                     let som = self.hub_som.as_ref().map(|h| h.assinar(0));
-                    let e = Emissor::novo(&self.canal, id, self.s.clone(), self.ice.clone(), Some(self.hub.assinar(q.nivel)), som)?;
-                    q.vez = Vez::Aberta { e, desde: agora };
+                    let e = Emissor::novo(&self.canal, id, self.s.clone(), self.ice.clone(), Some(self.hub.assinar(q.adaptacao.decisao().nivel)), som)?;
+                    q.vez = Vez::Aberta(Aberta {
+                        e,
+                        desde: agora,
+                        aplicado: None,
+                        amostra: agora,
+                        enviados: 0,
+                        pedidos: 0,
+                        banda: None,
+                    });
                 }
                 _ => {}
             }
         }
-        for n in 0..self.escada.len() {
+        self.kbps.resize(self.escada.len(), 0);
+        for (n, nivel) in self.escada.iter().enumerate() {
             self.codificador.ativar(n, self.hub.pessoas(n) > 0)?;
+            let bandas: Vec<_> = self.pessoas.values().filter_map(|q| q.banda_em(n)).collect();
+            let alvo = alvo_kbps(*nivel, &bandas);
+            if alvo.abs_diff(self.kbps[n]) > self.kbps[n] / 10 {
+                self.kbps[n] = alvo;
+                self.codificador.kbps(n, alvo);
+            }
         }
-        self.vivos.store(self.pessoas.values().filter(|q| matches!(q.vez, Vez::Aberta { .. })).count(), Relaxed);
+        self.vivos.store(self.pessoas.values().filter(|q| matches!(q.vez, Vez::Aberta(_))).count(), Relaxed);
         Ok(())
     }
 }
 
+impl Aberta {
+    /// Mede a conexão e aplica o que a pessoa deve receber agora.
+    fn cuidar(&mut self, ad: &mut Adaptacao, agora: Instant) {
+        if self.aplicado.is_none() {
+            ad.conectou(agora.into_std());
+            (self.amostra, self.pedidos) = (agora, self.e.pedidos_de_imagem());
+        } else if agora >= self.amostra + AMOSTRA {
+            let (enviados, pedidos) = (self.e.enviados(), self.e.pedidos_de_imagem());
+            let ms = (agora - self.amostra).as_millis() as u64;
+            let kbps = (enviados - self.enviados) * 8 / ms;
+            let banda = self.e.banda_kbps();
+            // Com pouca coisa para enviar, a estimativa encolhe junto e não diz nada sobre a rede.
+            self.banda = (kbps * 10 >= banda as u64 * 8).then_some(banda);
+            ad.amostra(agora.into_std(), self.banda, pedidos > self.pedidos);
+            (self.amostra, self.enviados, self.pedidos) = (agora, enviados, pedidos);
+        }
+        let d = ad.decisao();
+        if self.aplicado != Some(d) {
+            self.e.mudar(d.nivel);
+            self.e.pausar(d.pausado);
+            self.aplicado = Some(d);
+        }
+    }
+}
+
 impl Quem {
+    /// O limite medido desta pessoa, se ela recebe este nível agora.
+    fn banda_em(&self, nivel: usize) -> Option<Option<u32>> {
+        let Vez::Aberta(a) = &self.vez else { return None };
+        a.aplicado.filter(|d| d.nivel == nivel && !d.pausado).map(|_| a.banda)
+    }
+
     fn refazer(&mut self) {
         let espera = REFAZER_MIN.saturating_mul(1 << self.falhas.min(8)).min(REFAZER_MAX);
         self.falhas += 1;

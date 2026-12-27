@@ -13,7 +13,7 @@ use gstreamer_video as gst_video;
 use std::{
     os::fd::{IntoRawFd, OwnedFd},
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicU64, Ordering::Relaxed},
     },
     time::Duration,
@@ -118,6 +118,9 @@ struct Ramo {
 }
 
 struct Degrau {
+    /// Muda a cada ramo novo, para o aumento de bits de um não cair no seguinte.
+    vez: u64,
+    aquecido: bool,
     nivel: Nivel,
     kbps: u32,
     ramo: Option<Ramo>,
@@ -174,7 +177,7 @@ impl Codificador {
             pipeline,
             fps_fonte: maior.fps,
             degraus: Mutex::new(
-                escada.iter().map(|n| Degrau { nivel: *n, kbps: n.kbps, ramo: None, codificados: Default::default() }).collect(),
+                escada.iter().map(|n| Degrau { vez: 0, aquecido: false, nivel: *n, kbps: n.kbps, ramo: None, codificados: Default::default() }).collect(),
             ),
             hub: hub.clone(),
         });
@@ -200,7 +203,10 @@ impl Codificador {
             d.desligar(g.ramo.take().expect("acabou de ser visto"));
         }
         if sim && g.ramo.is_none() {
+            g.vez += 1;
+            g.aquecido = false;
             g.ramo = Some(d.ligar(nivel, g, fonte)?);
+            aquecer(Arc::downgrade(d), nivel, g.vez);
         }
         Ok(())
     }
@@ -208,7 +214,7 @@ impl Codificador {
     pub fn kbps(&self, nivel: usize, v: u32) {
         let g = &mut self.0.degraus.lock().unwrap()[nivel];
         g.kbps = v;
-        if let Some(r) = &g.ramo {
+        if let Some(r) = g.ramo.as_ref().filter(|_| g.aquecido) {
             r.enc.set_property("bitrate", v);
         }
     }
@@ -259,15 +265,6 @@ impl Dentro {
             limitar(&saida, n.fps);
         }
         saida.link(&bin.static_pad("sink").context("ramo sem entrada")?)?;
-
-        let (fraco, alvo) = (enc.downgrade(), g.kbps);
-        std::thread::spawn(move || {
-            std::thread::sleep(SUBIR_EM);
-            // Se alguém já mudou os bits nesse meio-tempo, vale o que foi pedido.
-            if let Some(e) = fraco.upgrade().filter(|e| e.property::<u32>("bitrate") == alvo.min(KBPS_INICIAL)) {
-                e.set_property("bitrate", alvo);
-            }
-        });
         Ok(Ramo { bin, enc, saida, fonte })
     }
 
@@ -301,6 +298,18 @@ impl Dentro {
             e.send_event(gst_video::UpstreamForceKeyUnitEvent::builder().all_headers(true).build());
         }
     }
+}
+
+fn aquecer(d: Weak<Dentro>, nivel: usize, vez: u64) {
+    std::thread::spawn(move || {
+        std::thread::sleep(SUBIR_EM);
+        let Some(d) = d.upgrade() else { return };
+        let g = &mut d.degraus.lock().unwrap()[nivel];
+        if let Some(r) = g.ramo.as_ref().filter(|_| g.vez == vez) {
+            r.enc.set_property("bitrate", g.kbps);
+            g.aquecido = true;
+        }
+    });
 }
 
 impl Drop for Dentro {

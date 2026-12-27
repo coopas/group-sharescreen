@@ -16,11 +16,16 @@ use gstreamer_video as gst_video;
 use gstreamer_webrtc as gst_webrtc;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed},
 };
 use tokio::{sync::watch, task::JoinHandle};
 
 const TWCC: &str = "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01";
+
+/// Começa alto: os bits seguem o mais fraco do nível, e um palpite baixo para quem acabou de
+/// chegar pioraria a imagem de todos.
+const BANDA_INICIAL: u32 = 8_000;
+const BANDA_MAX: u32 = 20_000;
 
 #[derive(Clone, Default)]
 pub struct Ice {
@@ -51,6 +56,8 @@ pub struct Emissor {
     estado: watch::Receiver<Estado>,
     video: Option<Arc<Assinatura>>,
     pedidos: Arc<AtomicU64>,
+    enviados: Arc<AtomicU64>,
+    banda: Arc<AtomicU32>,
     tarefas: Vec<JoinHandle<()>>,
 }
 
@@ -80,11 +87,12 @@ impl Emissor {
         if ice.so_turn {
             webrtc.set_property_from_str("ice-transport-policy", "relay");
         }
+        let banda = medir_banda(&webrtc);
         pipeline.add(&webrtc)?;
 
         let (muda, estado) = watch::channel(Estado::Conectando);
         let mut tarefas = vec![];
-        let pedidos = Arc::new(AtomicU64::new(0));
+        let (pedidos, enviados) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
         let conjunto = format!("golive-{canal}");
         let video = video.map(Arc::new);
         if let Some(a) = &video {
@@ -115,7 +123,7 @@ impl Emissor {
                 }
                 gst::PadProbeReturn::Ok
             });
-            tarefas.push(tokio::spawn(alimentar(a.clone(), entrada, estado.clone())));
+            tarefas.push(tokio::spawn(alimentar(a.clone(), entrada, enviados.clone())));
         }
         if let Some(a) = audio {
             let ssrc: u32 = rand::random();
@@ -135,7 +143,7 @@ impl Emissor {
                 &caps,
                 &conjunto,
             )?;
-            tarefas.push(tokio::spawn(alimentar(Arc::new(a), entrada, estado.clone())));
+            tarefas.push(tokio::spawn(tocar(a, entrada, estado.clone())));
         }
 
         webrtc.connect_notify(Some("connection-state"), move |w, _| {
@@ -158,7 +166,7 @@ impl Emissor {
             None
         });
         pipeline.set_state(gst::State::Playing)?;
-        Ok(Self { pipeline, webrtc, remoto: Default::default(), estado, video, pedidos, tarefas })
+        Ok(Self { pipeline, webrtc, remoto: Default::default(), estado, video, pedidos, enviados, banda, tarefas })
     }
 
     /// Resposta ou candidato vindo de quem assiste.
@@ -205,7 +213,22 @@ impl Emissor {
         }
     }
 
-    pub fn fechar(self) {}
+    /// O envio nasce pausado; quem cuida da sala solta quando a conexão fica de pé.
+    pub fn pausar(&self, sim: bool) {
+        if let Some(v) = &self.video {
+            v.pausar(sim);
+        }
+    }
+
+    /// Bytes de vídeo entregues para envio até agora.
+    pub fn enviados(&self) -> u64 {
+        self.enviados.load(Relaxed)
+    }
+
+    /// Quanto a conexão parece aguentar. Só vale como limite se o envio estiver perto disso.
+    pub fn banda_kbps(&self) -> u32 {
+        self.banda.load(Relaxed)
+    }
 }
 
 impl Drop for Emissor {
@@ -255,21 +278,59 @@ fn trilha(
 
 /// Um primeiro quadro diz ao `webrtcbin` o que será enviado; o resto só vai com a conexão de pé,
 /// para ninguém começar por um acúmulo de imagens velhas.
-async fn alimentar(a: Arc<Assinatura>, entrada: gst_app::AppSrc, mut estado: watch::Receiver<Estado>) {
+async fn alimentar(a: Arc<Assinatura>, entrada: gst_app::AppSrc, enviados: Arc<AtomicU64>) {
     let fila = a.receber();
     let Ok(q) = fila.recv_async().await else { return };
     let _ = entrada.push_buffer(q.dados);
     a.pausar(true);
-    if estado.wait_for(|e| *e == Estado::Ligado).await.is_err() {
-        return;
-    }
     while fila.try_recv().is_ok() {}
-    a.pausar(false);
+    while let Ok(q) = fila.recv_async().await {
+        enviados.fetch_add(q.dados.size() as u64, Relaxed);
+        if entrada.push_buffer(q.dados).is_err() {
+            return;
+        }
+    }
+}
+
+/// O mesmo para o som, que não pausa: quem minimiza a janela continua ouvindo.
+async fn tocar(a: Assinatura, entrada: gst_app::AppSrc, mut estado: watch::Receiver<Estado>) {
+    let fila = a.receber();
+    let Ok(q) = fila.recv_async().await else { return };
+    let _ = entrada.push_buffer(q.dados);
+    let ligou = estado.wait_for(|e| *e == Estado::Ligado);
+    tokio::pin!(ligou);
+    loop {
+        // Joga fora o que toca antes de a pessoa poder ouvir.
+        tokio::select! {
+            r = &mut ligou => if r.is_err() { return } else { break },
+            q = fila.recv_async() => if q.is_err() { return },
+        }
+    }
     while let Ok(q) = fila.recv_async().await {
         if entrada.push_buffer(q.dados).is_err() {
             return;
         }
     }
+}
+
+/// Põe o estimador de banda no caminho de saída e devolve onde ler o valor, em kbps.
+fn medir_banda(webrtc: &gst::Element) -> Arc<AtomicU32> {
+    let banda = Arc::new(AtomicU32::new(BANDA_INICIAL));
+    let guarda = banda.clone();
+    webrtc.connect("request-aux-sender", false, move |_| {
+        let gcc = gst::ElementFactory::make("rtpgccbwe")
+            .property("estimated-bitrate", BANDA_INICIAL * 1000)
+            .property("min-bitrate", 100_000u32)
+            .property("max-bitrate", BANDA_MAX * 1000)
+            .build();
+        let gcc = gcc.inspect_err(|e| eprintln!("envio: sem estimador de banda: {e}")).ok()?;
+        let guarda = guarda.clone();
+        gcc.connect_notify(Some("estimated-bitrate"), move |g, _| {
+            guarda.store(g.property::<u32>("estimated-bitrate") / 1000, Relaxed);
+        });
+        Some(gcc.to_value())
+    });
+    banda
 }
 
 /// A oferta sai antes de aplicar a descrição local, porque é aí que os candidatos começam a surgir.
