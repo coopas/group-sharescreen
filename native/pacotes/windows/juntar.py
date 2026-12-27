@@ -3,6 +3,7 @@ import os
 import pathlib
 import re
 import shutil
+import subprocess
 import sys
 
 import pefile
@@ -56,6 +57,8 @@ licencas.mkdir(parents=True, exist_ok=True)
 raiz = pathlib.Path(__file__).resolve().parents[3]
 shutil.copy2(raiz / "LICENSE", licencas / "golive-rust.txt")
 shutil.copy2(raiz / "native/app/arte/OFL.txt", licencas / "outfit.txt")
+shutil.copy2(raiz / "native/pacotes/LICENCAS.md", licencas / "LEIA-ME.md")
+subprocess.run([sys.executable, raiz / "native/pacotes/licencas.py", "x86_64-pc-windows-msvc", licencas / "rust.txt"], check=True)
 for pasta in (gst / "share/licenses").glob("*"):
     for f in filter(pathlib.Path.is_file, pasta.rglob("*")):
         (licencas / pasta.name).mkdir(exist_ok=True)

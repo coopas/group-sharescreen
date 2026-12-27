@@ -13,6 +13,8 @@ app=$t/golive-rust
 python3 $aqui/juntar.py "$PREFIXO" /alvo/release "$app"
 cp ../LICENSE "$app/share/licencas/golive-rust.txt"
 cp app/arte/OFL.txt "$app/share/licencas/outfit.txt"
+python3 pacotes/licencas.py x86_64-unknown-linux-gnu "$app/share/licencas/rust.txt"
+cp pacotes/LICENCAS.md "$app/share/licencas/LEIA-ME.md"
 export SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-$(date +%s)}
 
 # .tar.gz

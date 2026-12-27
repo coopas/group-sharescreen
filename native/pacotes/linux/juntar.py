@@ -56,6 +56,22 @@ for p in pathlib.Path("/usr/lib/x86_64-linux-gnu/pulseaudio").glob("*.so"):
     onde.setdefault(p.name, p)
 onde |= {p.name: p for p in lib.glob("*.so*")}
 
+
+
+def licenca(p):
+    """Biblioteca do Ubuntu leva junto o aviso do pacote de onde veio."""
+    # O dpkg guarda alguns caminhos sem o /usr.
+    for nome in (str(p), str(p).removeprefix("/usr")):
+        r = subprocess.run(["dpkg", "-S", nome], capture_output=True, text=True)
+        if r.returncode == 0:
+            pacote = r.stdout.split(":")[0]
+            aviso = pathlib.Path("/usr/share/doc") / pacote / "copyright"
+            shutil.copyfile(aviso, saida / f"share/licencas/{pacote}.txt")
+            return
+    if not p.is_relative_to(prefixo):
+        raise SystemExit(f"sem licença conhecida: {p}")
+
+
 # Alguns módulos do PipeWire precisam uns dos outros: esses já estão no lugar.
 prontos = {a.name for a in arquivos}
 fila, vistas, sistema = list(arquivos), set(), set()
@@ -65,6 +81,7 @@ while fila:
             sistema.add(n)
         elif n not in vistas and n not in prontos:
             vistas.add(n)
+            licenca(onde[n].resolve())
             novo = por(onde[n].resolve(), "lib")
             novo = novo.rename(novo.with_name(n))
             arquivos.append(novo)
