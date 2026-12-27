@@ -8,10 +8,7 @@ use crate::{
     sons::{self, Som},
 };
 use flume::{Receiver, Sender};
-use gpui::{
-    AppContext, AsyncApp, ClipboardItem, Context, Entity, FocusHandle, Focusable, Image, ImageFormat, RenderImage,
-    SharedString, Subscription, WeakEntity, Window, WindowAppearance,
-};
+use gpui::{AppContext, AsyncApp, ClipboardItem, Context, Entity, FocusHandle, Focusable, Image, ImageFormat, RenderImage, SharedString, Subscription, WeakEntity, Window, WindowAppearance, ScrollHandle, px};
 use motor::{
     api::{Api, Parceiro, Sala},
     links,
@@ -47,7 +44,8 @@ pub enum Dialogo {
     Nome { depois: Option<String> },
     SalaNova,
     NaoExiste(String),
-    Conta { esperando: bool, erro: Option<String> },
+    Conta { /// Enquanto existir, a verificação fica aberta.
+        esperando: Option<crate::captcha::Fio>, erro: Option<String> },
     Mostrar,
     OutroAparelho(String),
     Aviso { titulo: String, texto: String },
@@ -68,6 +66,7 @@ pub struct Chamada {
     pub conversa: Vec<Mensagem>,
     pub nao_lidas: usize,
     pub conversa_aberta: bool,
+    pub rolagem: ScrollHandle,
     pub mic: bool,
     pub surdo: bool,
     pub tela: bool,
@@ -85,26 +84,69 @@ pub struct Chamada {
     entrada: Option<SystemTime>,
 }
 
+/// Só o que foi pintado ocupa a placa e precisa ser devolvido. Com a janela escondida nada é pintado, e guardar
+/// cada quadro encheria a memória em um minuto.
+struct Troca<T> {
+    atual: Option<T>,
+    pintado: bool,
+    velhos: Vec<T>,
+}
+
+impl<T: Clone> Troca<T> {
+    fn nova() -> Self {
+        Self { atual: None, pintado: false, velhos: vec![] }
+    }
+
+    fn por(&mut self, novo: T) {
+        let antigo = self.atual.replace(novo);
+        if std::mem::take(&mut self.pintado) {
+            self.velhos.extend(antigo);
+        }
+    }
+
+    fn pintar(&mut self) -> Option<T> {
+        self.pintado = self.atual.is_some();
+        self.atual.clone()
+    }
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+
+    #[test]
+    fn janela_escondida_nao_acumula_quadros() {
+        let mut t = Troca::nova();
+        t.por(0);
+        t.pintar();
+        (1..1000).for_each(|n| t.por(n));
+        assert_eq!(t.velhos, [0], "só o que foi pintado espera para sair da placa");
+        assert_eq!(t.pintar(), Some(999));
+    }
+}
+
+/// Mensagens guardadas; as mais antigas continuam no site.
+const CONVERSA_MAX: usize = 500;
+
 /// A imagem de alguém. Fica à parte para um quadro novo não redesenhar a conversa inteira.
 pub struct Video {
-    quadro: Option<Arc<RenderImage>>,
-    velhos: Vec<Arc<RenderImage>>,
+    quadro: Troca<Arc<RenderImage>>,
     pub medida: (u32, u32),
 }
 
 impl Video {
     fn chegou(&mut self, i: Imagem, cx: &mut Context<Self>) {
         let Some(q) = image::RgbaImage::from_raw(i.largura, i.altura, i.bgra) else { return };
-        self.velhos.extend(self.quadro.replace(Arc::new(RenderImage::new(vec![image::Frame::new(q)]))));
+        self.quadro.por(Arc::new(RenderImage::new(vec![image::Frame::new(q)])));
         cx.notify();
     }
 
     /// O quadro de agora, devolvendo à placa a memória dos anteriores.
     pub fn atual(&mut self, window: &mut Window) -> Option<Arc<RenderImage>> {
-        for v in self.velhos.drain(..) {
+        for v in self.quadro.velhos.drain(..) {
             let _ = window.drop_image(v);
         }
-        self.quadro.clone()
+        self.quadro.pintar()
     }
 }
 
@@ -358,10 +400,19 @@ impl Janela {
                 }
             }
             Aviso::Falando(f) => ch.falando = f,
-            Aviso::Conversa(m) => ch.conversa = m,
+            Aviso::Conversa(m) => {
+                ch.conversa = m;
+                ch.rolagem.scroll_to_bottom();
+            }
             Aviso::Mensagem(m) => {
                 let minha = m.de == ch.eu;
+                // Quem está lendo o que passou continua onde está.
+                if minha || ch.rolagem.offset().y <= px(40.) - ch.rolagem.max_offset().y {
+                    ch.rolagem.scroll_to_bottom();
+                }
                 ch.conversa.push(m);
+                let sobra = ch.conversa.len().saturating_sub(CONVERSA_MAX);
+                ch.conversa.drain(..sobra);
                 if !ch.conversa_aberta && !minha {
                     ch.nao_lidas += 1;
                     self.som(Som::Mensagem);
@@ -398,7 +449,8 @@ impl Janela {
         for (chave, i) in novos {
             // Um quadro atrasado de quem já saiu não volta a ocupar memória.
             let conhecida = self.ch.as_ref().is_some_and(|c| {
-                chave.0 == PAUSA && c.pausa.is_some() || c.pessoas.iter().any(|p| p.id == chave.0)
+                chave.0 == PAUSA && c.pausa.is_some()
+                    || matches!(chave.1.as_str(), "screen" | "camera") && c.pessoas.iter().any(|p| p.id == chave.0)
             });
             if !conhecida {
                 continue;
@@ -407,7 +459,7 @@ impl Janela {
             let v = self
                 .videos
                 .entry(chave)
-                .or_insert_with(|| cx.new(|_| Video { quadro: None, velhos: vec![], medida: (0, 0) }));
+                .or_insert_with(|| cx.new(|_| Video { quadro: Troca::nova(), medida: (0, 0) }));
             v.update(cx, |v, cx| v.chegou(i, cx));
             if novo {
                 cx.notify();
@@ -618,6 +670,7 @@ impl Janela {
             conversa: vec![],
             nao_lidas: 0,
             conversa_aberta: false,
+            rolagem: ScrollHandle::new(),
             mic: false,
             surdo: false,
             tela: false,
@@ -730,6 +783,7 @@ impl Janela {
     pub fn trocar_conversa(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ch) = &mut self.ch else { return };
         ch.conversa_aberta = !ch.conversa_aberta;
+        ch.rolagem.scroll_to_bottom();
         ch.nao_lidas = 0;
         let alvo = if ch.conversa_aberta { self.campos.mensagem.focus_handle(cx) } else { self.foco.clone() };
         window.focus(&alvo, cx);
@@ -812,8 +866,9 @@ impl Janela {
 
     pub fn botao_tela(&mut self, cx: &mut Context<Self>) {
         let Some(ch) = &self.ch else { return };
-        if ch.eu.is_empty() || ch.escolhendo {
-        } else if ch.tela {
+        if ch.eu.is_empty() {
+        } else if ch.tela || ch.escolhendo {
+            // Também desiste da escolha aberta: parar é parar.
             self.pedir(Pedido::PararTela);
         } else {
             self.abrir_mostrar(cx);
@@ -822,6 +877,9 @@ impl Janela {
 
     /// Abre a lista de telas com os ajustes de agora: com uma no ar, a nova entra no lugar dela.
     pub fn trocar_tela(&mut self, cx: &mut Context<Self>) {
+        if self.ch.as_ref().is_none_or(|c| c.escolhendo) {
+            return;
+        }
         if cfg!(windows) { self.abrir_mostrar(cx) } else { self.mostrar(false, cx) }
     }
 
@@ -870,7 +928,7 @@ impl Janela {
     // --- conta ---
 
     pub fn abrir_conta(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.dialogo = Some(Dialogo::Conta { esperando: false, erro: None });
+        self.dialogo = Some(Dialogo::Conta { esperando: None, erro: None });
         let f = self.campos.usuario.focus_handle(cx);
         window.focus(&f, cx);
         cx.notify();
@@ -879,30 +937,39 @@ impl Janela {
     pub fn entrar_na_conta(&mut self, cx: &mut Context<Self>) {
         let (usuario, senha) = (self.campos.usuario.read(cx).texto(), self.campos.senha.read(cx).texto());
         let Some(Dialogo::Conta { esperando, erro }) = &mut self.dialogo else { return };
-        if *esperando || usuario.is_empty() || senha.is_empty() {
+        if esperando.is_some() || usuario.is_empty() || senha.is_empty() {
             return;
         }
-        (*esperando, *erro) = (true, None);
+        let verificacao = match crate::captcha::abrir("login") {
+            Ok((fio, v)) => {
+                (*esperando, *erro) = (Some(fio), None);
+                v
+            }
+            Err(e) => {
+                *erro = Some(format!("{e:#}"));
+                return cx.notify();
+            }
+        };
         cx.notify();
         let api = self.api.clone();
         let vai = cx.background_spawn(async move {
-            let passe = crate::captcha::pedir("login")?;
+            let passe = verificacao.esperar()?;
             api.entrar(&usuario, &senha, &passe)
         });
         cx.spawn(async move |j: WeakEntity<Self>, cx: &mut AsyncApp| {
             let r = vai.await;
             let _ = j.update(cx, |j, cx| match r {
+                // Fechar o diálogo é desistir, mesmo com a resposta a caminho.
+                _ if !matches!(j.dialogo, Some(Dialogo::Conta { esperando: Some(_), .. })) => {}
                 Ok(c) => {
                     j.campos.senha.update(cx, |c, cx| c.por("", cx));
                     j.recado(format!("Você entrou como {}.", c.nome), cx);
                     j.guardar_conta(Some(Conta { nome: c.nome, token: c.token }), cx);
-                    if matches!(j.dialogo, Some(Dialogo::Conta { .. })) {
-                        j.dialogo = None;
-                    }
+                    j.dialogo = None;
                 }
                 Err(e) => {
                     if let Some(Dialogo::Conta { esperando, erro }) = &mut j.dialogo {
-                        (*esperando, *erro) = (false, Some(format!("{e:#}")));
+                        (*esperando, *erro) = (None, Some(format!("{e:#}")));
                     }
                     cx.notify();
                 }

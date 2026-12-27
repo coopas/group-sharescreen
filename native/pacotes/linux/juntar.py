@@ -6,8 +6,8 @@ import subprocess
 import sys
 
 PLUGINS = """app audiobuffersplit audioconvert audiomixer audioparsers audioresample audiotestsrc autodetect coreelements
-dtls isomp4 level libav matroska nice nvcodec openh264 opus opusparse pbtypes pipewire playback pulseaudio reqwest rsrtp
-rtp rtpmanager sctp srtp typefindfunctions va videoconvertscale videoparsersbad videorate videotestsrc volume webrtc
+debug dtls isomp4 level libav matroska nice nvcodec openh264 opus opusparse pbtypes pipewire playback pulseaudio reqwest
+rsrtp rtp rtpmanager sctp srtp typefindfunctions va videoconvertscale videoparsersbad videorate videotestsrc volume webrtc
 webrtcdsp""".split()
 MODULOS = "adapter client-device client-node metadata protocol-native rt session-manager".split()
 SPA = "audioconvert audiomixer control support videoconvert".split()
@@ -56,12 +56,14 @@ for p in pathlib.Path("/usr/lib/x86_64-linux-gnu/pulseaudio").glob("*.so"):
     onde.setdefault(p.name, p)
 onde |= {p.name: p for p in lib.glob("*.so*")}
 
+# Alguns módulos do PipeWire precisam uns dos outros: esses já estão no lugar.
+prontos = {a.name for a in arquivos}
 fila, vistas, sistema = list(arquivos), set(), set()
 while fila:
     for n in precisa(fila.pop()):
         if DO_SISTEMA.match(n):
             sistema.add(n)
-        elif n not in vistas:
+        elif n not in vistas and n not in prontos:
             vistas.add(n)
             novo = por(onde[n].resolve(), "lib")
             novo = novo.rename(novo.with_name(n))
@@ -72,7 +74,7 @@ for a in arquivos:
     a.chmod(0o755)
     acima = "/".join([".."] * (len(a.relative_to(saida).parts) - 1))
     subprocess.run(["strip", "--strip-unneeded", a], check=True)
-    subprocess.run(["patchelf", "--set-rpath", f"$ORIGIN/{acima}/lib", a], check=True)
+    subprocess.run(["patchelf", "--set-rpath", f"$ORIGIN:$ORIGIN/{acima}/lib", a], check=True)
 subprocess.run(["strip", "--strip-unneeded", verificacao], check=True)
 
 print("do sistema:", *sorted(sistema))

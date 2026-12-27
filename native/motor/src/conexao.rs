@@ -1,7 +1,7 @@
 //! O que envio e recepção têm em comum: abrir o caminho até a pessoa e saber se ele está de pé.
 
 use crate::{
-    encoder::{acertar_relogio, mostrar_erros},
+    encoder::{acertar_relogio, vigiar},
     proto::{Candidato, Midia, Papel, Tipo},
     sessao::Sessao,
 };
@@ -48,7 +48,7 @@ impl Conexao {
         gst::init()?;
         let pipeline = gst::Pipeline::new();
         acertar_relogio(&pipeline);
-        mostrar_erros(&pipeline, "conexão");
+        vigiar(&pipeline, "conexão");
         let webrtc = gst::ElementFactory::make("webrtcbin")
             .property_from_str("bundle-policy", "max-bundle")
             .build()?;

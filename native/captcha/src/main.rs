@@ -33,7 +33,7 @@ const SAIDA_FECHOU: i32 = 5;
 
 fn uso() -> ! {
     eprintln!(
-        "uso: golive-captcha --action <join_room|login> [--lang pt|en|es] [--theme light|dark] [--sem-filtro]"
+        "uso: golive-captcha --action <join_room|login> [--lang pt|en|es] [--theme light|dark] [--sem-filtro] [--junto]"
     );
     std::process::exit(64);
 }
@@ -49,7 +49,7 @@ fn escolher<'a>(valor: Option<String>, aceitos: &[&'a str]) -> &'a str {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let (mut acao, mut lingua, mut tema, mut filtro) = (None, "pt", "light", true);
+    let (mut acao, mut lingua, mut tema, mut filtro, mut junto) = (None, "pt", "light", true, false);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -57,10 +57,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--lang" => lingua = escolher(args.next(), &["pt", "en", "es"]),
             "--theme" => tema = escolher(args.next(), &["light", "dark"]),
             "--sem-filtro" => filtro = false,
+            "--junto" => junto = true,
             _ => uso(),
         }
     }
     let Some(acao) = acao else { uso() };
+    if junto {
+        // Quem abriu desistiu ou fechou: esta janela não fica para trás.
+        std::thread::spawn(|| {
+            let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+            std::process::exit(SAIDA_FECHOU);
+        });
+    }
 
     let laco = EventLoopBuilder::<Msg>::with_user_event().build();
     let janela = WindowBuilder::new()

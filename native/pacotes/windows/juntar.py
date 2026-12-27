@@ -1,12 +1,14 @@
 """Junta o app, os plugins do GStreamer que ele usa e as bibliotecas de que eles precisam."""
+import os
 import pathlib
+import re
 import shutil
 import sys
 
 import pefile
 
 PLUGINS = """app audiobuffersplit audioconvert audiomixer audioparsers audioresample audiotestsrc autodetect
-amfcodec coreelements d3d11 dtls isomp4 level matroska mediafoundation nice nvcodec openh264 opus opusparse pbtypes
+amfcodec coreelements d3d11 debug dtls isomp4 level matroska mediafoundation nice nvcodec openh264 opus opusparse pbtypes
 playback qsv reqwest rsrtp rtp rtpmanager sctp srtp typefindfunctions videoconvertscale videoparsersbad videorate
 videotestsrc volume vpx wasapi2 webrtc webrtcdsp""".split()
 
@@ -43,7 +45,21 @@ while fila:
             fora.add(nome)
     pe.close()
 
-# O scanner roda de outra pasta e precisa achar as mesmas bibliotecas.
+# O Visual C++ nem sempre está instalado; a Microsoft permite levar estas junto do programa.
+for nome in sorted(fora):
+    if re.match(r"(vcruntime|msvcp|concrt)\d+(_\w+)?\.dll$", nome):
+        shutil.copy2(pathlib.Path(os.environ["SystemRoot"]) / "System32" / nome, bin_)
+        fora.discard(nome)
+        print("da Microsoft:", nome)
+licencas = saida / "share/licencas"
+licencas.mkdir(parents=True, exist_ok=True)
+raiz = pathlib.Path(__file__).resolve().parents[3]
+shutil.copy2(raiz / "LICENSE", licencas / "golive-rust.txt")
+shutil.copy2(raiz / "native/app/arte/OFL.txt", licencas / "outfit.txt")
+for pasta in (gst / "share/licenses").glob("*"):
+    for f in filter(pathlib.Path.is_file, pasta.rglob("*")):
+        (licencas / pasta.name).mkdir(exist_ok=True)
+        shutil.copy2(f, licencas / pasta.name / f.name)
 print("do sistema:", *sorted(fora))
 print("plugins que não vieram:", *faltam)
 print(f"{sum(p.stat().st_size for p in saida.rglob('*') if p.is_file()) / 1e6:.0f} MB")

@@ -6,7 +6,7 @@ ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential ca-certificates curl git python3-pip ninja-build nasm flex bison pkg-config clang cmake patchelf \
     file rpm desktop-file-utils zstd xz-utils squashfs-tools \
-    libglib2.0-dev libssl-dev libsrtp2-dev libopus-dev libpulse-dev libva-dev libdrm-dev libgudev-1.0-dev libdbus-1-dev \
+    libglib2.0-dev libssl-dev libopus-dev libpulse-dev libva-dev libdrm-dev libgudev-1.0-dev libdbus-1-dev \
     libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig-dev libx11-xcb-dev libxcb1-dev libvulkan-dev \
     libwebkit2gtk-4.1-dev libgtk-3-dev libxdo-dev \
     && rm -rf /var/lib/apt/lists/* \
@@ -27,7 +27,7 @@ RUN git clone -q --depth 1 -b $GST https://gitlab.freedesktop.org/gstreamer/gstr
     && meson setup b --prefix=$PREFIXO --libdir=lib --buildtype=release -Dauto_features=disabled -Dgpl=disabled \
        -Dgstreamer:check=enabled -Dorc=enabled \
        -Dbase=enabled -Dgood=enabled -Dbad=enabled -Dlibav=enabled -Dlibnice=enabled -Dtools=enabled \
-       -Dlibnice:gstreamer=enabled \
+       -Dlibnice:gstreamer=enabled -Dlibsrtp2:crypto-library=openssl \
        -Dgst-plugins-base:app=enabled -Dgst-plugins-base:audioconvert=enabled -Dgst-plugins-base:audiomixer=enabled \
        -Dgst-plugins-base:audioresample=enabled -Dgst-plugins-base:audiotestsrc=enabled -Dgst-plugins-base:opus=enabled \
        -Dgst-plugins-base:pbtypes=enabled -Dgst-plugins-base:playback=enabled -Dgst-plugins-base:typefind=enabled \
@@ -35,14 +35,14 @@ RUN git clone -q --depth 1 -b $GST https://gitlab.freedesktop.org/gstreamer/gstr
        -Dgst-plugins-base:videotestsrc=enabled -Dgst-plugins-base:volume=enabled \
        -Dgst-plugins-good:autodetect=enabled -Dgst-plugins-good:audioparsers=enabled -Dgst-plugins-good:isomp4=enabled -Dgst-plugins-good:matroska=enabled \
        -Dgst-plugins-good:multifile=enabled -Dgst-plugins-good:pulse=enabled -Dgst-plugins-good:rtp=enabled \
-       -Dgst-plugins-good:rtpmanager=enabled -Dgst-plugins-good:level=enabled \
+       -Dgst-plugins-good:rtpmanager=enabled -Dgst-plugins-good:level=enabled -Dgst-plugins-good:debugutils=enabled \
        -Dgst-plugins-bad:webrtc=enabled -Dgst-plugins-bad:webrtcdsp=enabled -Dgst-plugins-bad:dtls=enabled \
        -Dgst-plugins-bad:srtp=enabled -Dgst-plugins-bad:sctp=enabled -Dgst-plugins-bad:va=enabled \
        -Dgst-plugins-bad:openh264=enabled -Dgst-plugins-bad:nvcodec=enabled -Dgst-plugins-bad:videoparsers=enabled \
        -Dgst-plugins-bad:audiobuffersplit=enabled -Dgst-plugins-bad:opus=enabled \
     && ninja -C b install > /src/gst.log 2>&1 || (tail -60 /src/gst.log; exit 1)
 RUN install -D /src/gst/LICENSE $PREFIXO/licencas/gstreamer.txt \
-    && for p in openh264 webrtc-audio-processing libnice; do \
+    && for p in openh264 webrtc-audio-processing libnice libsrtp2 orc; do \
          f=$(ls /src/gst/subprojects/$p*/LICENSE /src/gst/subprojects/$p*/COPYING 2>/dev/null | head -1); \
          [ -z "$f" ] || cp "$f" $PREFIXO/licencas/$p.txt; done; rm -rf /src/gst
 

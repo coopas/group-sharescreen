@@ -57,8 +57,55 @@ jobs:
         run: |
           pip install --quiet pefile
           python pacotes/windows/juntar.py $env:GST_RAIZ target/release pronto
+      # Uma chamada inteira, com tela e voz, usando só o que vai no pacote. O Rust do teste é o mesmo do app.
+      - name: Chamada com o pacote
+        run: |
+          $p = "$PWD\pronto"
+          $env:PATH = "$p\bin;" + (($env:PATH -split ';' | Where-Object { $_ -notlike "$env:GST_RAIZ*" }) -join ';')
+          $env:GST_PLUGIN_SYSTEM_PATH_1_0 = "$p\lib\gstreamer-1.0"
+          $env:GST_PLUGIN_SCANNER_1_0 = "$p\libexec\gstreamer-1.0\gst-plugin-scanner.exe"
+          $env:GST_REGISTRY_1_0 = "$env:RUNNER_TEMP\pacote.bin"
+          $t = Get-ChildItem target\release\deps\golive_rust-*.exe, target\release\build\golive-rust\*\out\golive_rust-*.exe -ErrorAction Ignore |
+            Where-Object { & $_.FullName --list 2>$null | Select-String 'dois_apps' } | Select-Object -First 1
+          if (!$t) { throw "teste não encontrado" }
+          & $t.FullName sala:: --test-threads 1 --nocapture
+          if ($LASTEXITCODE) { throw "a chamada falhou com o pacote" }
+      - name: Abrir o app
+        run: |
+          $env:GOLIVE_MUDO = 1
+          $a = Start-Process pronto\bin\golive-rust.exe -PassThru -RedirectStandardError erros.txt
+          Start-Sleep 12
+          Get-Content erros.txt
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $r = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $b = New-Object System.Drawing.Bitmap $r.Width, $r.Height
+          [System.Drawing.Graphics]::FromImage($b).CopyFromScreen(0, 0, 0, 0, $b.Size)
+          $b.Save("$PWD\janela.png")
+          if ($a.HasExited) { throw "o app fechou sozinho, código $($a.ExitCode)" }
+          "memória: {0:N0} MB" -f ($a.WorkingSet64 / 1MB)
+          Stop-Process $a
+      - name: Instalador
+        run: |
+          $v = (Select-String -Path app\Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          New-Item -ItemType Directory saida | Out-Null
+          Compress-Archive pronto\* "saida\Go_Live_Rust-$v-windows-x64.zip"
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q "/DVersao=$v" pacotes\windows\instalador.iss
+          if ($LASTEXITCODE) { throw "instalador" }
+          Get-ChildItem saida
+      - name: Instalar e remover
+        run: |
+          $i = Get-ChildItem saida\*.exe
+          Start-Process $i -Wait -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES'
+          $d = "$env:LOCALAPPDATA\Programs\Go Live Rust"
+          if (!(Test-Path "$d\bin\golive-rust.exe")) { throw "não instalou" }
+          Start-Process "$d\unins000.exe" -Wait -ArgumentList '/VERYSILENT'
+          Start-Sleep 3
+          if (Test-Path "$d\bin\golive-rust.exe") { throw "não removeu" }
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: windows-pasta
-          path: native/pronto
-          retention-days: 3
+          name: windows
+          path: |
+            native/saida
+            native/janela.png
+          retention-days: 14

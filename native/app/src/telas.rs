@@ -12,7 +12,7 @@ use crate::{
 use gpui::{
     Animation, AnimationExt, AnyElement, App, BoxShadow, ClickEvent, Context, Decorations, Div, Entity, FontWeight,
     Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ObjectFit, ParentElement, Render, ResizeEdge,
-    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage, Window, canvas, div, hsla,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage, Window, canvas, div, hsla,
     img, point, prelude::FluentBuilder, px, relative, svg,
 };
 use motor::{links, proto::Pessoa};
@@ -1369,8 +1369,6 @@ impl Janela {
     fn conversa(&self, cx: &mut Cx) -> impl IntoElement {
         let c = self.cores;
         let ch = self.ch.as_ref().expect("em chamada");
-        let fim = ScrollHandle::new();
-        fim.scroll_to_bottom();
         let mut antes = "";
         let mut linhas = vec![];
         for m in &ch.conversa {
@@ -1412,7 +1410,7 @@ impl Janela {
                     .px(px(14.))
                     .pb(px(10.))
                     .overflow_y_scroll()
-                    .track_scroll(&fim)
+                    .track_scroll(&ch.rolagem)
                     .when(ch.conversa.is_empty(), |d| {
                         d.child(
                             div()
@@ -1674,8 +1672,8 @@ impl Janela {
                         )
                         .child(cancela(cx))
                         .child(
-                            botao("ok-conta", if *esperando { "Entrando" } else { "Entrar" }, true, &c)
-                                .when(*esperando, |d| d.opacity(0.55))
+                            botao("ok-conta", if esperando.is_some() { "Entrando" } else { "Entrar" }, true, &c)
+                                .when(esperando.is_some(), |d| d.opacity(0.55))
                                 .on_click(cx.listener(|j, _, _, cx| j.entrar_na_conta(cx))),
                         ),
                     ),

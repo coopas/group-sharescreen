@@ -221,7 +221,7 @@ mod linux {
     };
 
     pub fn captura(serie: u64) -> String {
-        format!("pipewiresrc target-object={serie} do-timestamp=true stream-properties=p,node.dont-reconnect=true")
+        format!("pipewiresrc target-object={serie} do-timestamp=true stream-properties=p,node.dont-reconnect=true,node.dont-fallback=true")
     }
 
     fn pw_dump() -> Command {

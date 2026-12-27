@@ -537,6 +537,9 @@ impl Drop for Plateia {
     }
 }
 
+const CANAIS: [&str; 3] = ["mic", "screen", "camera"];
+const CANDIDATOS_MAX: usize = 64;
+
 fn tranca(d: &Mutex<Dentro>) -> MutexGuard<'_, Dentro> {
     d.lock().unwrap()
 }
@@ -587,6 +590,10 @@ impl Dentro {
     }
 
     fn midia(&mut self, de: String, m: Midia) {
+        // Cada oferta custa uma conexão: só vale o que o app mostra, de quem está na sala.
+        if !CANAIS.contains(&m.channel.as_str()) || !self.pessoas.contains_key(&de) {
+            return;
+        }
         let c = (de, m.channel);
         match (m.kind, m.sdp, m.candidate) {
             // O webrtcbin aceita um reinício de caminho e não faz nada com ele.
@@ -625,7 +632,8 @@ impl Dentro {
                 let v = self.canais.entry(c).or_insert_with(Vindo::novo);
                 match &v.r {
                     Some(r) => r.c.candidato(x),
-                    None => v.guardados.push(x),
+                    None if v.guardados.len() < CANDIDATOS_MAX => v.guardados.push(x),
+                    None => {}
                 }
             }
             (Tipo::Stop, ..) => drop(self.canais.remove(&c)),

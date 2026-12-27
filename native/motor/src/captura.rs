@@ -51,6 +51,18 @@ mod linux {
     pub struct Lembranca(Arc<Escolhida>);
 
     impl Lembranca {
+        /// Termina quando a pessoa manda parar pelo sistema.
+        pub async fn fechar(self) {
+            use futures_util::StreamExt;
+            if let Some(s) = &self.0.sessao
+                && let Ok(mut fechou) = s.receive_closed().await
+            {
+                fechou.next().await;
+                return;
+            }
+            std::future::pending().await
+        }
+
         /// Cada captura precisa da sua ligação com o sistema.
         pub async fn abrir(self) -> Result<Alvo> {
             let sessao = self.0.sessao.as_ref().context("a captura já terminou")?;
@@ -144,6 +156,11 @@ mod windows {
     impl Lembranca {
         pub async fn abrir(self) -> Result<Alvo> {
             Ok(self.0)
+        }
+
+        /// Aqui quem avisa é a própria captura.
+        pub async fn fechar(self) {
+            std::future::pending().await
         }
     }
 

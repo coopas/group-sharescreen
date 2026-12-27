@@ -113,8 +113,10 @@ pub enum Evento {
     },
     /// Pausa de anúncio: a imagem que enviamos para até o servidor liberar.
     Anuncio(bool),
-    /// O servidor mandou parar: limite de convidado ou permissão da sala.
+    /// O servidor mandou parar: acabou o tempo de convidado.
     PararVideo(String),
+    /// A administração da sala não permite isto.
+    Negado(String),
     /// A conexão caiu; a sessão já está tentando de novo.
     Caiu,
     /// Não conseguiu conectar; tenta de novo depois da espera.
@@ -190,6 +192,9 @@ impl Sessao {
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+/// Mais que isto a pessoa já desistiu, e um valor absurdo estouraria a conta.
+const PEDIDA_MAX: Duration = Duration::from_secs(600);
+
 enum Fim {
     Reconectar,
     /// Nem chegou a conectar. A espera é a que o servidor pediu.
@@ -248,7 +253,7 @@ impl Ator {
             self.tentativas += 1;
             let mut espera = teto.mul_f64(rand::rng().random_range(0.5..=1.0));
             if let Some((motivo, pedida)) = falha {
-                espera += pedida;
+                espera += pedida.min(PEDIDA_MAX);
                 if self
                     .avisa
                     .send(Evento::Esperando { motivo, espera })
@@ -472,7 +477,7 @@ impl Ator {
                         DoServidor::AdGateLivre => avisa!(Evento::Anuncio(false)),
                         DoServidor::GuestLimit => avisa!(Evento::PararVideo("limite-de-convidado".into())),
                         DoServidor::PermissionDenied { permission } => {
-                            avisa!(Evento::PararVideo(format!("permissao:{permission}")))
+                            avisa!(Evento::Negado(permission))
                         }
                         DoServidor::Welcome { .. } | DoServidor::Outra(_) => {}
                     }

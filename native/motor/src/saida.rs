@@ -1,7 +1,7 @@
 //! A mesa de som: tudo que a sala fala passa por aqui antes da caixa de som. É o que ela mostra ao
 //! cancelador de eco do microfone como "isto fomos nós que tocamos".
 
-use crate::encoder::{acertar_relogio, mostrar_erros};
+use crate::encoder::{acertar_relogio, vigiar};
 use anyhow::{Context, Result};
 use gst::prelude::*;
 use gstreamer as gst;
@@ -52,7 +52,7 @@ impl Saida {
         .downcast::<gst::Pipeline>()
         .map_err(|_| anyhow::anyhow!("não é um pipeline"))?;
         acertar_relogio(&pipeline);
-        mostrar_erros(&pipeline, "saída de som");
+        vigiar(&pipeline, "saída de som");
         let energia = Arc::new(Mutex::new(0.0));
         let soma = energia.clone();
         let sonda = pipeline

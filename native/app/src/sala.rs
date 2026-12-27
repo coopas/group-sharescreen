@@ -27,6 +27,8 @@ use tokio::sync::mpsc;
 /// Convidado não tem direito ao TURN do Go Live; só descobre o próprio endereço.
 const STUN: &str = "stun://stun.l.google.com:19302";
 const PASSO: Duration = Duration::from_millis(100);
+/// Quem não passou para a tela nova até aqui está com a rede ruim, e a antiga já não ajuda.
+const TROCA_MAX: Duration = Duration::from_secs(8);
 /// Quanto cada parceiro fica, como no site.
 const TROCA_PARCEIRO: Duration = Duration::from_secs(180);
 const PRIMEIRO_PARCEIRO: Duration = Duration::from_secs(20);
@@ -41,6 +43,8 @@ pub enum Pedido {
     Surdo(bool),
     Mostrar(Tela),
     PararTela,
+    /// O app vai fechar: sai da sala e responde.
+    Fechar(Sender<()>),
     /// Troca de quais programas o som da tela vai, sem parar de mostrar.
     SomDaTela(Escolha),
     Dizer(String),
@@ -143,7 +147,10 @@ pub struct Meios {
 }
 
 enum Interno {
-    Tela(Result<Alvo, String>, Tela),
+    /// O número diz a qual pedido responde: parar, sair ou escolher de novo invalida os anteriores.
+    Tela(u64, Result<Alvo, String>, Tela),
+    /// A pessoa parou pelo sistema.
+    Fechou(u64),
     Pausa(Option<Parceiro>),
     Parceiro(Parceiro, Option<Vec<u8>>),
 }
@@ -171,6 +178,8 @@ struct Chamada {
     mic: Option<Transmissao>,
     mic_ligado: bool,
     tela: Option<Transmissao>,
+    /// A tela que a de cima substituiu, no ar até todos passarem para a nova.
+    saindo: Option<(Transmissao, Instant)>,
     /// O que está no ar, para recomeçar sem perguntar.
     alvo: Option<Lembranca>,
     surdo: bool,
@@ -193,12 +202,13 @@ pub struct Centro {
     manda: mpsc::UnboundedSender<Interno>,
     internos: mpsc::UnboundedReceiver<Interno>,
     c: Option<Chamada>,
+    vez_da_tela: u64,
 }
 
 impl Centro {
     pub fn novo(meios: Meios, avisos: Sender<Aviso>, quadros: Quadros) -> Self {
         let (manda, internos) = mpsc::unbounded_channel();
-        Self { api: Api::nova(&meios.ws), meios, avisos, quadros, manda, internos, c: None }
+        Self { api: Api::nova(&meios.ws), meios, avisos, quadros, manda, internos, c: None, vez_da_tela: 0 }
     }
 
     /// Roda até a janela fechar.
@@ -231,11 +241,21 @@ impl Centro {
     }
 
     async fn sair(&mut self) {
-        let Some(c) = self.c.take() else { return };
-        // As transmissões avisam cada pessoa ao fechar; a sessão só sai depois delas.
+        self.vez_da_tela += 1;
+        let Some(mut c) = self.c.take() else { return };
+        // As transmissões avisam cada pessoa ao fechar; a sessão só sai depois delas, e para de sair se
+        // ninguém mais ouvir o que ela conta.
         let s = c.s.clone();
+        let mut eventos = std::mem::replace(&mut c.eventos, mpsc::channel(1).1);
         drop(c);
-        s.sair().await;
+        let ouvir = async {
+            while eventos.recv().await.is_some() {}
+            std::future::pending::<()>().await
+        };
+        tokio::select! {
+            _ = s.sair() => {}
+            _ = ouvir => {}
+        }
         self.quadros.tirar();
     }
 
@@ -254,6 +274,12 @@ impl Centro {
                 return;
             }
             Pedido::Sair => return self.sair().await,
+            Pedido::Fechar(pronto) => {
+                self.sair().await;
+                let _ = pronto.send(());
+                return;
+            }
+            Pedido::PararTela => self.vez_da_tela += 1,
             _ => {}
         }
         let Some(c) = &mut self.c else { return };
@@ -277,9 +303,7 @@ impl Centro {
             Pedido::Dizer(texto) => c.s.dizer(ParaServidor::Chat { texto }),
             Pedido::Mostrar(t) => self.escolher(t),
             Pedido::PararTela => {
-                c.tela = None;
-                c.alvo = None;
-                c.gate = None;
+                c.largar_tela();
                 self.avisar(Aviso::Tela(false));
                 self.avisar(Aviso::Pausa(None));
             }
@@ -300,7 +324,7 @@ impl Centro {
             }
             Pedido::ParceiroVisto(id) => c.s.dizer(ParaServidor::ParceiroVisto { id }),
             Pedido::ParceiroClicado { id, onde } => c.s.dizer(ParaServidor::ParceiroClicado { id, onde }),
-            Pedido::Entrar(_) | Pedido::Sair => {}
+            Pedido::Entrar(_) | Pedido::Sair | Pedido::Fechar(_) => {}
         }
     }
 
@@ -355,6 +379,7 @@ impl Centro {
             mic: None,
             mic_ligado: e.mic,
             tela: None,
+            saindo: None,
             alvo: None,
             surdo: false,
             volumes: HashMap::new(),
@@ -399,7 +424,9 @@ impl Centro {
     }
 
     /// Pergunta o que mostrar sem parar a chamada enquanto a pessoa escolhe.
-    fn escolher(&self, mut t: Tela) {
+    fn escolher(&mut self, mut t: Tela) {
+        self.vez_da_tela += 1;
+        let vez = self.vez_da_tela;
         let (manda, teste) = (self.manda.clone(), self.meios.teste);
         let atual = self.c.as_ref().and_then(|c| c.alvo.clone()).filter(|_| t.mesma);
         tokio::spawn(async move {
@@ -409,7 +436,7 @@ impl Centro {
                 None if teste => Err("teste".into()),
                 None => motor::captura::escolher(t.cursor).await.map_err(|e| format!("{e:#}")),
             };
-            let _ = manda.send(Interno::Tela(alvo, t));
+            let _ = manda.send(Interno::Tela(vez, alvo, t));
         });
     }
 
@@ -417,7 +444,13 @@ impl Centro {
         let teste = self.meios.teste;
         let Some(c) = &mut self.c else { return };
         match i {
-            Interno::Tela(alvo, t) => {
+            Interno::Tela(vez, ..) | Interno::Fechou(vez) if vez != self.vez_da_tela => {}
+            Interno::Fechou(_) => {
+                c.largar_tela();
+                self.avisar(Aviso::Tela(false));
+                self.avisar(Aviso::Pausa(None));
+            }
+            Interno::Tela(vez, alvo, t) => {
                 let no_ar = c.tela.is_some();
                 let guardar = alvo.as_ref().ok().map(Alvo::lembrar);
                 let fonte = match alvo {
@@ -432,7 +465,15 @@ impl Centro {
                 match c.transmitir("screen", Some(fonte), som, nivel, t.texto, t.kbps).await {
                     Ok(t) => {
                         if let Some(velha) = c.tela.replace(t) {
-                            velha.trocar();
+                            velha.dar_lugar();
+                            c.saindo = Some((velha, Instant::now()));
+                        }
+                        if let Some(g) = guardar.clone() {
+                            let manda = self.manda.clone();
+                            tokio::spawn(async move {
+                                g.fechar().await;
+                                let _ = manda.send(Interno::Fechou(vez));
+                            });
                         }
                         c.alvo = guardar;
                         let pausada = c.anuncio;
@@ -474,7 +515,12 @@ impl Centro {
 
     fn abrir_gate(&mut self) {
         let Some(c) = &mut self.c else { return };
-        if c.gate.is_some() || c.tela.is_none() {
+        // O servidor repetiu o pedido: o que dissemos antes se perdeu, e a pessoa precisa poder dizer de novo.
+        if let Some(g) = &mut c.gate {
+            g.voltando = false;
+            return;
+        }
+        if c.tela.is_none() {
             return;
         }
         c.gate = Some(Gate {
@@ -499,6 +545,9 @@ impl Centro {
         let mut mudou = true;
         match e {
             Evento::Entrou { eu, pessoas } => {
+                if let Some(g) = &mut c.gate {
+                    g.voltando = false;
+                }
                 c.eu = eu.clone();
                 c.pessoas = pessoas;
                 let primeira = c.mic.is_none();
@@ -533,6 +582,10 @@ impl Centro {
                     Evento::MensagemRecusada(m) => self.recado(format!("Mensagem não enviada: {m}")),
                     Evento::Caiu | Evento::Esperando { .. } => self.avisar(Aviso::Conexao(Conexao::Voltando)),
                     Evento::PararVideo(m) => self.recado(por_que_parou(&m)),
+                    // Tela e microfone param e avisam por conta própria.
+                    Evento::Negado(p) if ["mic", "screen", "videoSource"].contains(&p.as_str()) => {}
+                    Evento::Negado(p) if p == "chat" => self.recado("A conversa está desligada nesta sala."),
+                    Evento::Negado(_) => self.recado("A administração da sala não permite isso."),
                     Evento::Anuncio(true) => {
                         c.anuncio = true;
                         self.abrir_gate();
@@ -556,17 +609,22 @@ impl Centro {
         let Some(c) = &mut self.c else { return };
         c.acertar();
         let mut avisos = vec![];
+        let nova = c.tela.as_ref().map_or(0, |t| t.ligados());
+        c.saindo.take_if(|(velha, desde)| nova >= velha.ligados() || desde.elapsed() > TROCA_MAX || c.anuncio);
         if let Some(m) = c.tela.as_ref().and_then(|t| t.acabou()) {
-            c.tela = None;
-            c.alvo = None;
-            c.gate = None;
+            self.vez_da_tela += 1;
+            c.largar_tela();
             avisos.extend([Aviso::Tela(false), Aviso::Pausa(None)]);
             avisos.push(Aviso::Recado(por_que_parou(&m)));
         }
         if let Some(m) = c.mic.as_ref().and_then(|t| t.acabou()) {
             c.mic = None;
             c.mic_ligado = false;
-            avisos.extend([Aviso::Mic(false), Aviso::Recado(format!("O microfone parou: {m}"))]);
+            avisos.push(Aviso::Mic(false));
+            avisos.push(Aviso::Recado(match m.as_str() {
+                "permissao:mic" => "A administração da sala desligou os microfones.".into(),
+                m => format!("O microfone parou: {m}"),
+            }));
         }
         let falando = c.ouvir();
         if falando != c.falando {
@@ -577,6 +635,11 @@ impl Centro {
             let mut passou = g.desde.elapsed();
             if let Some(v) = &g.video {
                 match v.situacao() {
+                    // Vídeo que emperra não pode prender a pessoa na pausa.
+                    Situacao::Tocando { visto } if passou > visto + ESPERA => {
+                        (g.video, g.parceiro, g.desde) = (None, None, Instant::now());
+                        passou = Duration::ZERO;
+                    }
                     Situacao::Tocando { visto } => passou = visto,
                     Situacao::Acabou => (g.ate_o_fim, g.pode, g.video) = (true, true, None),
                     // Quem não viu anúncio nenhum não pode contar como visto.
@@ -610,11 +673,17 @@ fn por_que_parou(m: &str) -> String {
         "limite-de-convidado" => {
             "Acabou o tempo de transmissão de convidado. Entre com sua conta para continuar.".into()
         }
+        "permissao:screen" | "permissao:videoSource" => "A administração da sala não permite mostrar a tela.".into(),
+        "a captura terminou" => "Sua tela parou: a janela foi fechada.".into(),
         m => format!("Sua tela parou: {m}"),
     }
 }
 
 impl Chamada {
+    fn largar_tela(&mut self) {
+        (self.tela, self.saindo, self.alvo, self.gate) = (None, None, None, None);
+    }
+
     /// Entrega o evento a quem recebe e a quem envia.
     async fn repassar(&mut self, e: &Evento) {
         for i in (0..self.ramos.len()).rev() {
@@ -881,6 +950,52 @@ mod testes {
         pede.send(Pedido::Entrar(e)).ok().unwrap();
         let espera = async { while ouve.recv_async().await.unwrap() != Aviso::Fora("full".into()) {} };
         tokio::time::timeout(Duration::from_secs(5), espera).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn so_para_o_que_foi_recusado_e_parar_vale_com_a_escolha_aberta() {
+        let serv = Servidor::abrir("127.0.0.1", 0).await.unwrap();
+        let ana = janela(&serv, "Ana", true).await;
+        ana.ate(|a| *a == Aviso::Mic(true)).await;
+        ana.pede(tela(false));
+        ana.ate(|a| *a == Aviso::Tela(true)).await;
+
+        let negar = |p: &str| serv.mandar("Ana", json!({"type":"room-permission-denied","permission":p,"message":"não"}));
+        negar("chat");
+        ana.ate(|a| matches!(a, Aviso::Recado(_))).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let parou = ana.ouve.drain().any(|a| matches!(a, Aviso::Tela(false) | Aviso::Mic(false)));
+        assert!(!parou, "a conversa recusada não derruba nada");
+        negar("mic");
+        ana.ate(|a| *a == Aviso::Mic(false)).await;
+        negar("screen");
+        ana.ate(|a| *a == Aviso::Tela(false)).await;
+
+        ana.pede(tela(false));
+        ana.pede(Pedido::PararTela);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let fim = ana.ouve.drain().filter(|a| matches!(a, Aviso::Tela(_))).last();
+        assert_eq!(fim, Some(Aviso::Tela(false)), "a escolha que chega depois de parar não vale");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sair_avisa_a_sala_mesmo_com_ela_agitada() {
+        let serv = Arc::new(Servidor::abrir("127.0.0.1", 0).await.unwrap());
+        let ana = janela(&serv, "Ana", true).await;
+        let (agita, para) = (serv.clone(), Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let ate = para.clone();
+        std::thread::spawn(move || {
+            while !ate.load(std::sync::atomic::Ordering::Relaxed) {
+                agita.mandar("Ana", json!({"type":"chat-rejected","message":"x"}));
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        let (pronto, saiu) = flume::bounded(1);
+        ana.pede(Pedido::Fechar(pronto));
+        tokio::time::timeout(Duration::from_secs(3), saiu.recv_async()).await.unwrap().unwrap();
+        para.store(true, std::sync::atomic::Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(serv.recebidas("leave").len(), 1);
     }
 
     /// Uma sala com gente de mentira para ver e fotografar a janela:

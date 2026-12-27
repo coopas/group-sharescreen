@@ -390,6 +390,7 @@ fn narrar(e: Evento, nomes: &mut HashMap<String, String>) -> Result<()> {
                 espera.as_secs()
             )
         }
+        Evento::Negado(p) => println!("a sala não permite: {p}"),
         Evento::PararVideo(m) => println!("a tela parou: {}", explicar(&m)),
         Evento::Recusado(m) => bail!("o servidor recusou: {m}"),
         Evento::Anuncio(true) => {

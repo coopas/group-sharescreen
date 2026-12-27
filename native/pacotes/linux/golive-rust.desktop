@@ -6,6 +6,6 @@ Comment[en]=Lightweight, unofficial Go Live client
 Exec=golive-rust %u
 Icon=golive-rust
 Terminal=false
-Categories=Network;AudioVideo;Chat;
+Categories=Network;InstantMessaging;
 Keywords=tela;chamada;screen;share;call;
 StartupWMClass=golive-rust

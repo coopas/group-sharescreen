@@ -30,7 +30,7 @@ fn main() -> anyhow::Result<()> {
     let captcha = if teste { std::sync::Arc::new(|| Box::pin(async { Ok("teste".into()) }) as _) } else { captcha::da_sala() };
     let meios = Meios { ws, captcha, mudo: teste, teste, video: std::env::var_os("GOLIVE_VIDEO").map(Into::into) };
     let centro = Centro::novo(meios, avisa, quadros.clone());
-    let linha = std::thread::Builder::new().name("chamada".into()).spawn(move || {
+    std::thread::Builder::new().name("chamada".into()).spawn(move || {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -47,11 +47,12 @@ fn main() -> anyhow::Result<()> {
         campo::teclas(cx);
         cx.on_window_closed(|cx, _| cx.quit()).detach();
         // Avisa a sala antes de fechar, para ninguém ficar como fantasma.
-        let linha = std::cell::Cell::new(Some(linha));
-        cx.on_app_quit(move |cx| {
-            let _ = sai.send(sala::Pedido::Sair);
-            let _ = &linha;
-            cx.background_executor().timer(std::time::Duration::from_millis(400))
+        cx.on_app_quit(move |_| {
+            // Espera aqui mesmo: o GPUI não dá tempo certo para tarefa nenhuma terminar depois disto.
+            let (pronto, saiu) = flume::bounded(1);
+            let _ = sai.send(sala::Pedido::Fechar(pronto));
+            let _ = saiu.recv_timeout(std::time::Duration::from_millis(1500));
+            async {}
         })
         .detach();
         let tamanho = Bounds::centered(None, size(px(1180.), px(760.)), cx);

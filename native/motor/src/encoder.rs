@@ -84,16 +84,33 @@ pub fn acertar_relogio(p: &gst::Pipeline) {
     p.set_base_time(*zero);
 }
 
-/// Erro de pipeline sai no terminal; sem isto ele só para em silêncio.
-pub(crate) fn mostrar_erros(p: &gst::Pipeline, quem: &'static str) {
+/// Por que o pipeline parou sozinho. Vazio enquanto ele anda.
+type Parou = Arc<OnceLock<String>>;
+
+/// Guarda por que o pipeline parou: sem isto a sala veria a última imagem congelada para sempre.
+pub(crate) fn vigiar(p: &gst::Pipeline, quem: &'static str) -> Parou {
+    let parou = Parou::default();
     if let Some(bus) = p.bus() {
+        let parou = parou.clone();
         bus.set_sync_handler(move |_, m| {
-            if let gst::MessageView::Error(e) = m.view() {
-                eprintln!("{quem}: {} ({:?})", e.error(), e.debug());
+            match m.view() {
+                gst::MessageView::Error(e) => {
+                    eprintln!("{quem}: {} ({:?})", e.error(), e.debug());
+                    let _ = parou.set(e.error().to_string());
+                }
+                gst::MessageView::Eos(_) => drop(parou.set("a captura terminou".into())),
+                _ => {}
             }
             gst::BusSyncReply::Drop
         });
     }
+    parou
+}
+
+/// Desliga em outra linha: a última referência pode morrer dentro do próprio pipeline, que esperaria por si mesmo.
+fn desligar(p: &gst::Pipeline) {
+    let p = p.clone();
+    std::thread::spawn(move || p.set_state(gst::State::Null));
 }
 
 fn na_marca(b: &gst::BufferRef) -> bool {
@@ -145,6 +162,7 @@ struct Degrau {
 
 struct Dentro {
     pipeline: gst::Pipeline,
+    parou: Parou,
     tee: gst::Element,
     fps_fonte: u32,
     /// A fonte já vem codificada.
@@ -200,7 +218,7 @@ impl Codificador {
         .downcast::<gst::Pipeline>()
         .map_err(|_| anyhow::anyhow!("não é um pipeline"))?;
         acertar_relogio(&pipeline);
-        mostrar_erros(&pipeline, "codificador");
+        let parou = vigiar(&pipeline, "codificador");
         manter_tamanho(&pipeline, placa.memoria)?;
         limitar(
             &pipeline
@@ -225,7 +243,7 @@ impl Codificador {
         {
             repetir_imagem(p, maior);
         }
-        let mut dentro = Self::dentro(codec, Some(placa), pipeline, escada, &hub)?;
+        let mut dentro = Self::dentro(codec, Some(placa), pipeline, parou, escada, &hub)?;
         Arc::get_mut(&mut dentro).expect("acabou de nascer").fonte = Some(f);
         let fraco = Arc::downgrade(&dentro);
         hub.ao_pedir_chave(Box::new(move |n| {
@@ -247,7 +265,7 @@ impl Codificador {
         .downcast::<gst::Pipeline>()
         .map_err(|_| anyhow::anyhow!("não é um pipeline"))?;
         acertar_relogio(&pipeline);
-        mostrar_erros(&pipeline, "arquivo");
+        let parou = vigiar(&pipeline, "arquivo");
         // Sem decodificador no caminho os quadros vêm sem horário: marca pela contagem.
         let (zero, fps, conta) = (agora(), escada[0].fps as u64, AtomicU64::new(0));
         let marca = pipeline
@@ -261,7 +279,7 @@ impl Codificador {
             }
             gst::PadProbeReturn::Ok
         });
-        let mut dentro = Self::dentro(Codec::H264, None, pipeline, escada, &hub)?;
+        let mut dentro = Self::dentro(Codec::H264, None, pipeline, parou, escada, &hub)?;
         Arc::get_mut(&mut dentro)
             .expect("acabou de nascer")
             .so_repassa = true;
@@ -283,12 +301,14 @@ impl Codificador {
         codec: Codec,
         placa: Option<&'static Placa>,
         pipeline: gst::Pipeline,
+        parou: Parou,
         escada: &[Nivel],
         hub: &Hub,
     ) -> Result<Arc<Dentro>> {
         Ok(Arc::new(Dentro {
             tee: pipeline.by_name("t").context("tee")?,
             pipeline,
+            parou,
             so_repassa: false,
             fonte: None,
             placa,
@@ -309,6 +329,11 @@ impl Codificador {
             ),
             hub: hub.clone(),
         }))
+    }
+
+    /// Por que a captura parou sozinha: janela fechada, aparelho que sumiu.
+    pub fn parou(&self) -> Option<String> {
+        self.0.parou.get().cloned()
     }
 
     /// Liga ou desliga a codificação de um nível. Ligar sempre cria um codificador novo.
@@ -500,7 +525,7 @@ fn aquecer(d: Weak<Dentro>, nivel: usize, vez: u64) {
 
 impl Drop for Dentro {
     fn drop(&mut self) {
-        let _ = self.pipeline.set_state(gst::State::Null);
+        desligar(&self.pipeline);
     }
 }
 
@@ -625,6 +650,7 @@ pub fn voz(eco: bool) -> String {
 
 pub struct CodificadorAudio {
     pipeline: gst::Pipeline,
+    parou: Parou,
     ouvinte: Option<Ouvinte>,
     codificados: Arc<AtomicU64>,
 }
@@ -654,7 +680,7 @@ impl CodificadorAudio {
         .downcast::<gst::Pipeline>()
         .map_err(|_| anyhow::anyhow!("não é um pipeline"))?;
         acertar_relogio(&pipeline);
-        mostrar_erros(&pipeline, "áudio");
+        let parou = vigiar(&pipeline, "áudio");
         if let Some(m) = pipeline.by_name("marca") {
             m.static_pad("src")
                 .context("marca")?
@@ -676,9 +702,14 @@ impl CodificadorAudio {
         let ouvinte = sistema.map(|e| Ouvinte::novo(&pipeline, e)).transpose()?;
         Ok(Self {
             pipeline,
+            parou,
             codificados,
             ouvinte,
         })
+    }
+
+    pub fn parou(&self) -> Option<String> {
+        self.parou.get().cloned()
     }
 
     /// Manda silêncio sem desligar nada: desligar e religar custaria a primeira palavra.

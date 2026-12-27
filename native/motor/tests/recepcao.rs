@@ -320,3 +320,22 @@ async fn volume_muda_o_que_toca_e_nao_quem_fala() {
     sleep(s(4)).await;
     assert!(saida.energia() > tocou);
 }
+
+/// Cada oferta aceita custa uma conexão inteira: só entra o que o app mostra, de quem está na sala.
+#[tokio::test(flavor = "multi_thread")]
+async fn oferta_estranha_nao_abre_conexao() {
+    let _um = UM_POR_VEZ.lock().await;
+    let serv = Servidor::abrir("127.0.0.1", 0).await.unwrap();
+    let p = assistir(&serv, Tempos::default()).await;
+    let sdp = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n";
+    for i in 0..60 {
+        for (de, canal) in [("fantasma", "screen".to_owned()), ("fantasma", format!("canal-{i}"))] {
+            serv.mandar(
+                "Prova Rust",
+                json!({"type":"signal","from":de,"data":{"channel":canal,"role":"broadcaster","kind":"offer","sdp":{"type":"offer","sdp":sdp}}}),
+            );
+        }
+    }
+    sleep(s(1)).await;
+    assert_eq!(p.vivos(), 0);
+}

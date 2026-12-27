@@ -159,9 +159,9 @@ impl Transmissao {
         }
     }
 
-    /// Encerra sem avisar a sala, porque outra já ocupa o mesmo canal. Quem assiste recebe a oferta nova
-    /// e troca de imagem sem ver a tela sumir.
-    pub fn trocar(self) {
+    /// Outra vai ocupar o mesmo canal. Esta continua servindo quem já assiste até ser largada, e então some sem
+    /// avisar a sala: quem assiste troca de imagem sem ver a tela sumir.
+    pub fn dar_lugar(&self) {
         self.trocada.store(true, Relaxed);
     }
 
@@ -194,6 +194,14 @@ impl Transmissao {
 impl Drop for Transmissao {
     fn drop(&mut self) {
         self.tarefa.abort();
+    }
+}
+
+/// Recusar a conversa, por exemplo, não é motivo para parar a tela.
+fn nega(canal: &str, permissao: &str) -> bool {
+    match canal {
+        "screen" => matches!(permissao, "screen" | "videoSource"),
+        c => c == permissao,
     }
 }
 
@@ -286,6 +294,8 @@ impl Sala {
                     Some(Evento::Midia { de, dado }) => self.midia(&de, dado),
                     Some(Evento::PararVideo(m)) if self.codificador.is_some() => return m,
                     Some(Evento::Recusado(m)) => return m,
+                    // Sem a permissão certa a sala não nos mostra: o que foi recusado para, o resto segue.
+                    Some(Evento::Negado(p)) if nega(&self.canal, &p) => return format!("permissao:{p}"),
                     Some(Evento::Anuncio(sim)) => self.anuncio = sim,
                     Some(_) => {}
                     None => return "sessão encerrada".into(),
@@ -312,7 +322,8 @@ impl Sala {
     }
 
     fn midia(&mut self, de: &str, m: Midia) {
-        if m.channel != self.canal || m.role != Papel::Viewer {
+        // Depois da troca, as respostas são para a transmissão nova.
+        if self.trocada.load(Relaxed) || m.channel != self.canal || m.role != Papel::Viewer {
             return;
         }
         let Some(q) = self.pessoas.get_mut(de) else {
@@ -363,6 +374,20 @@ impl Sala {
 
     /// Leva cada pessoa ao estado certo e codifica só os níveis em uso.
     fn acertar(&mut self) -> Result<()> {
+        // De saída: segue como está para quem ainda não passou para a nova, sem abrir nem refazer nada.
+        if self.trocada.load(Relaxed) {
+            anyhow::ensure!(!self.anuncio, "pausa de anúncio");
+            return Ok(());
+        }
+        let parou = match (&self.codificador, &self._som) {
+            (Some(c), _) => c.parou(),
+            // O som é a transmissão inteira; na tela, a imagem segue sem ele.
+            (None, Some(s)) => s.parou(),
+            _ => None,
+        };
+        if let Some(m) = parou {
+            anyhow::bail!(m);
+        }
         let agora = Instant::now();
         self.trocou_de_rede(agora);
         for (id, q) in &mut self.pessoas {
