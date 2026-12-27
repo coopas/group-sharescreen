@@ -5,6 +5,7 @@ use crate::{
     hub::{Hub, Quadro},
     niveis::{Codec, Nivel, encaixar},
     placa::{Memoria, Placa, placa},
+    receptor::{Ajuste, Imagem, copiar},
     ritmo::Ritmo,
     saida::SONDA,
 };
@@ -107,6 +108,14 @@ pub(crate) fn vigiar(p: &gst::Pipeline, quem: &'static str) -> Parou {
     parou
 }
 
+/// "Element failed to change its state" não ajuda ninguém; o motivo de verdade veio pelo bus.
+fn tocar(p: &gst::Pipeline, parou: &Parou) -> Result<()> {
+    if p.set_state(gst::State::Playing).is_err() {
+        anyhow::bail!("{}", parou.get().map_or("o sistema não entregou a captura", |m| m));
+    }
+    Ok(())
+}
+
 /// Desliga em outra linha: a última referência pode morrer dentro do próprio pipeline, que esperaria por si mesmo.
 fn desligar(p: &gst::Pipeline) {
     let p = p.clone();
@@ -139,6 +148,19 @@ fn publicar_em(hub: Hub, nivel: usize, conta: Arc<AtomicU64>) -> gst_app::AppSin
             Ok(gst::FlowSuccess::Ok)
         })
         .build()
+}
+
+/// Quem desenha a prévia. Chamado na linha da captura, então precisa ser rápido.
+pub type Previa = Arc<dyn Fn(Imagem) + Send + Sync>;
+
+/// Basta para conferir o que está indo.
+const FPS_PREVIA: u32 = 15;
+
+/// A tela de quem transmite, para a própria pessoa ver.
+struct Espelho {
+    bin: gst::Bin,
+    saida: gst::Pad,
+    ajuste: Arc<Mutex<Ajuste>>,
 }
 
 struct Ramo {
@@ -174,6 +196,7 @@ struct Dentro {
     placa: Option<&'static Placa>,
     codec: Codec,
     degraus: Mutex<Vec<Degrau>>,
+    espelho: Mutex<Option<Espelho>>,
     hub: Hub,
 }
 
@@ -251,7 +274,7 @@ impl Codificador {
                 d.pedir_chave(n);
             }
         }));
-        dentro.pipeline.set_state(gst::State::Playing)?;
+        tocar(&dentro.pipeline, &dentro.parou)?;
         Ok(Self(dentro))
     }
 
@@ -327,8 +350,31 @@ impl Codificador {
                     })
                     .collect(),
             ),
+            espelho: Mutex::default(),
             hub: hub.clone(),
         }))
+    }
+
+    /// Mostra a quem transmite o que está indo, no tamanho do quadro. Zero desliga.
+    pub fn previa(&self, cabe: (u32, u32), ver: &Previa) -> Result<()> {
+        let d = &self.0;
+        let mut espelho = d.espelho.lock().unwrap();
+        if d.so_repassa || cabe.0 == 0 || cabe.1 == 0 {
+            if let Some(e) = espelho.take() {
+                d.desligar(e.bin, e.saida);
+            }
+            return Ok(());
+        }
+        if let Some(e) = &*espelho {
+            let mut a = e.ajuste.lock().unwrap();
+            if a.cabe != cabe {
+                a.cabe = cabe;
+                a.aplicar();
+            }
+            return Ok(());
+        }
+        *espelho = Some(d.espelhar(cabe, ver.clone())?);
+        Ok(())
     }
 
     /// Por que a captura parou sozinha: janela fechada, aparelho que sumiu.
@@ -350,7 +396,8 @@ impl Codificador {
         };
         // Janela que muda de tamanho pede ramo novo, senão a imagem sairia esticada.
         if g.ramo.as_ref().is_some_and(|r| !sim || r.fonte != fonte) {
-            d.desligar(g.ramo.take().expect("acabou de ser visto"));
+            let r = g.ramo.take().expect("acabou de ser visto");
+            d.desligar(r.bin, r.saida);
         }
         if sim && g.ramo.is_none() {
             g.vez += 1;
@@ -466,11 +513,57 @@ impl Dentro {
         })
     }
 
-    fn desligar(&self, r: Ramo) {
+    fn espelhar(&self, cabe: (u32, u32), ver: Previa) -> Result<Espelho> {
+        let m = self.placa.context("fonte já codificada")?.memoria;
+        // A placa da VA-API entrega na memória comum sozinha.
+        let recurso = m.recurso().filter(|_| m != Memoria::Va).map(|r| format!("({r})")).unwrap_or_default();
+        let bin = gst::parse::bin_from_description(
+            &format!(
+                "queue name=entra max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! {} \
+                 ! capsfilter name=tamanho caps=video/x-raw{recurso},format=BGRA {}! fakesink name=fim sync=false",
+                m.converter(),
+                m.descer(),
+            ),
+            true,
+        )?;
+        let mut ajuste = Ajuste::default();
+        (ajuste.cabe, ajuste.filtro) = (cabe, bin.by_name("tamanho"));
+        let ajuste = Arc::new(Mutex::new(ajuste));
+        let pad = |nome: &str| bin.by_name(nome).and_then(|e| e.static_pad("sink")).context("prévia");
+        let a = ajuste.clone();
+        // A janela mostrada pode mudar de tamanho no meio.
+        pad("entra")?.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, i| {
+            if let Some(gst::EventView::Caps(c)) = i.event().map(|e| e.view())
+                && let Some(c) = c.caps().structure(0)
+                && let (Ok(l), Ok(h)) = (c.get::<i32>("width"), c.get::<i32>("height"))
+            {
+                let mut a = a.lock().unwrap();
+                a.fonte = Some((l as u32, h as u32));
+                a.aplicar();
+            }
+            gst::PadProbeReturn::Ok
+        });
+        pad("fim")?.add_probe(gst::PadProbeType::BUFFER, move |pad, i| {
+            if let Some((b, caps)) = i.buffer().zip(pad.current_caps())
+                && let Some(imagem) = copiar(b, &caps)
+            {
+                ver(imagem);
+            }
+            gst::PadProbeReturn::Ok
+        });
+        self.pipeline.add(&bin)?;
+        let saida = self.tee.request_pad_simple("src_%u").context("tee sem saída")?;
+        bin.sync_state_with_parent()?;
+        limitar(&saida, FPS_PREVIA);
+        saida.link(&bin.static_pad("sink").context("prévia sem entrada")?)?;
+        Ok(Espelho { bin, saida, ajuste })
+    }
+
+    fn desligar(&self, bin: gst::Bin, saida: gst::Pad) {
         let pipeline = self.pipeline.downgrade();
-        let ramo = Mutex::new(Some(r.bin));
+        let ramo = Mutex::new(Some(bin));
         // Só entre dois quadros: soltar no meio de um derruba o pipeline inteiro.
-        r.saida.add_probe(gst::PadProbeType::IDLE, move |pad, _| {
+        saida.add_probe(gst::PadProbeType::IDLE, move |pad, _| {
             let Some(bin) = ramo.lock().unwrap().take() else {
                 return gst::PadProbeReturn::Remove;
             };
@@ -698,7 +791,7 @@ impl CodificadorAudio {
             .and_then(|e| e.downcast::<gst_app::AppSink>().ok())
             .context("saída")?
             .set_callbacks(publicar_em(hub, 0, codificados.clone()));
-        pipeline.set_state(gst::State::Playing)?;
+        tocar(&pipeline, &parou)?;
         let ouvinte = sistema.map(|e| Ouvinte::novo(&pipeline, e)).transpose()?;
         Ok(Self {
             pipeline,

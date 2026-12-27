@@ -5,7 +5,7 @@ use crate::{
     computador::Escolha,
     conexao::{Estado, Ice},
     emissor::Emissor,
-    encoder::{Codificador, CodificadorAudio, Fonte, FonteAudio},
+    encoder::{Codificador, CodificadorAudio, Fonte, FonteAudio, Previa},
     hub::Hub,
     niveis::{Codec, Nivel, com_teto, escada, por_nome},
     placa::placa,
@@ -174,6 +174,15 @@ impl Transmissao {
     pub fn escolher_som(&self, e: Escolha) {
         if let Some(som) = &self.som {
             som.escolher(e);
+        }
+    }
+
+    /// Mostra a quem transmite o que está indo, no tamanho do quadro. Zero desliga.
+    pub fn previa(&self, cabe: (u32, u32), ver: &Previa) {
+        if let Some(c) = &self.codificador
+            && let Err(e) = c.previa(cabe, ver)
+        {
+            eprintln!("prévia: {e:#}");
         }
     }
 

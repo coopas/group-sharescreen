@@ -22,6 +22,10 @@ pub struct Guardado {
     pub escura: usize,
     pub sons: bool,
     pub mic_ao_entrar: bool,
+    /// Começar salas públicas, que aparecem na lista do Go Live.
+    pub publica: bool,
+    /// Ver a própria tela na chamada.
+    pub previa: bool,
     pub envio: Envio,
     pub favoritas: Vec<String>,
     pub recentes: Vec<Recente>,
@@ -123,6 +127,8 @@ impl Default for Guardado {
             escura: 0,
             sons: true,
             mic_ao_entrar: true,
+            publica: false,
+            previa: true,
             envio: Envio::default(),
             favoritas: vec![],
             recentes: vec![],

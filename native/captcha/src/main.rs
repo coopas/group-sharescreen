@@ -1,7 +1,8 @@
-//! Abre a página oficial de captcha do Go Live e imprime o token que ela entrega.
+//! Abre uma página oficial do Go Live, a do captcha ou a de login, e imprime o que ela entrega.
 //! Não resolve, não repete e não guarda nada.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod login;
 mod mensagem;
 mod prazo;
 
@@ -33,7 +34,7 @@ const SAIDA_FECHOU: i32 = 5;
 
 fn uso() -> ! {
     eprintln!(
-        "uso: golive-captcha --action <join_room|login> [--lang pt|en|es] [--theme light|dark] [--sem-filtro] [--junto]"
+        "uso: golive-captcha <--entrar | --action join_room> [--lang pt|en|es] [--theme light|dark] [--sem-filtro] [--junto]"
     );
     std::process::exit(64);
 }
@@ -50,18 +51,28 @@ fn escolher<'a>(valor: Option<String>, aceitos: &[&'a str]) -> &'a str {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (mut acao, mut lingua, mut tema, mut filtro, mut junto) = (None, "pt", "light", true, false);
+    let mut entrar = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
-            "--action" => acao = Some(escolher(args.next(), &["join_room", "login"])),
+            "--action" => acao = Some(escolher(args.next(), &["join_room"])),
             "--lang" => lingua = escolher(args.next(), &["pt", "en", "es"]),
             "--theme" => tema = escolher(args.next(), &["light", "dark"]),
+            "--entrar" => entrar = true,
             "--sem-filtro" => filtro = false,
             "--junto" => junto = true,
             _ => uso(),
         }
     }
-    let Some(acao) = acao else { uso() };
+    let (titulo, tamanho, endereco) = match acao {
+        None if entrar => ("Go Live: entrar na conta", LogicalSize::new(500.0, 760.0), login::pagina()),
+        Some(acao) if !entrar => (
+            "Go Live: verificação",
+            LogicalSize::new(420.0, 220.0),
+            format!("{PAGINA}?action={acao}&lang={lingua}&theme={tema}"),
+        ),
+        _ => uso(),
+    };
     if junto {
         // Quem abriu desistiu ou fechou: esta janela não fica para trás.
         std::thread::spawn(|| {
@@ -72,8 +83,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let laco = EventLoopBuilder::<Msg>::with_user_event().build();
     let janela = WindowBuilder::new()
-        .with_title("Go Live: verificação")
-        .with_inner_size(LogicalSize::new(420.0, 220.0))
+        .with_title(titulo)
+        .with_inner_size(tamanho)
         .build(&laco)?;
     let aviso = laco.create_proxy();
     // O WebView2 guardaria isto ao lado do programa, onde não dá para escrever.
@@ -82,20 +93,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pagina = WebViewBuilder::new_with_web_context(&mut contexto).with_incognito(true);
     #[cfg(target_os = "linux")]
     let pagina = pagina.with_initialization_script(PONTE);
+    let pagina = if entrar { pagina.with_initialization_script(login::roteiro()) } else { pagina };
     let pagina = pagina
         .with_ipc_handler(move |req| {
-            if let Some(m) = ler(req.body()) {
+            let m = if entrar { login::ler(&req.uri().to_string(), req.body()) } else { ler(req.body()) };
+            if let Some(m) = m {
                 let _ = aviso.send_event(m);
             }
         })
         .with_navigation_handler(move |url| {
-            let pode = !filtro || pode_navegar(&url);
+            let pode = !filtro || if entrar { login::pode_navegar(&url) } else { pode_navegar(&url) };
             if !pode {
                 eprintln!("navegação barrada: {}", so_o_site(&url));
             }
             pode
         })
-        .with_url(format!("{PAGINA}?action={acao}&lang={lingua}&theme={tema}"));
+        .with_url(endereco);
     #[cfg(target_os = "linux")]
     let pagina = pagina.build_gtk(janela.default_vbox().ok_or("janela sem área para a página")?)?;
     #[cfg(windows)]
@@ -154,7 +167,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             },
             _ => {
-                *fluxo = ControlFlow::WaitUntil(prazo.fim());
+                // Digitar a senha leva o tempo que levar; a verificação, não.
+                *fluxo = if entrar { ControlFlow::Wait } else { ControlFlow::WaitUntil(prazo.fim()) };
                 return;
             }
         };

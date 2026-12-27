@@ -1,7 +1,7 @@
 //! O que o Go Live responde por HTTP. Bloqueia: chame fora da linha da interface.
 
 use anyhow::{Context, Result, bail};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::time::Duration;
 use ureq::Agent;
 
@@ -19,12 +19,6 @@ pub struct Sala {
     pub descricao: String,
     pub pessoas: u64,
     pub telas: u64,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Conta {
-    pub token: String,
-    pub nome: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -95,32 +89,12 @@ impl Api {
         Ok(self.ler(&format!("/rooms/{sala}/exists"), None)?["exists"] == true)
     }
 
-    /// `captcha` vem da página oficial, com a ação `login`.
-    pub fn entrar(&self, usuario: &str, senha: &str, captcha: &str) -> Result<Conta> {
-        let corpo = json!({ "username": usuario, "password": senha, "turnstileToken": captcha });
-        let mut r = self
-            .agente
-            .post(format!("{}/auth/login", self.base))
-            .send_json(corpo)
-            .context("sem conexão com o Go Live")?;
-        let ok = r.status().is_success();
-        let v: Value = r.body_mut().read_json().unwrap_or_default();
-        let token = v["token"].as_str().filter(|_| ok);
-        let Some(token) = token else {
-            bail!(
-                "{}",
-                v["error"].as_str().unwrap_or("usuário ou senha incorretos")
-            )
-        };
-        let a = &v["account"];
-        let nome = a["displayName"]
-            .as_str()
-            .or(a["username"].as_str())
-            .unwrap_or(usuario);
-        Ok(Conta {
-            token: token.into(),
-            nome: nome.into(),
-        })
+    /// Como a conta aparece para os outros.
+    pub fn nome_da_conta(&self, conta: &str) -> Result<String> {
+        let v = self.ler("/auth/me", Some(conta))?;
+        let a = if v["account"].is_object() { &v["account"] } else { &v };
+        let nome = a["displayName"].as_str().filter(|n| !n.is_empty()).or(a["username"].as_str());
+        Ok(nome.context("o Go Live não disse o nome da conta")?.into())
     }
 
     /// Troca a sessão por uma nova. `None` quando o Go Live diz que ela acabou; erro de rede não encerra nada.
@@ -238,6 +212,7 @@ fn fechar(s: &str) -> String {
 #[cfg(test)]
 mod testes {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn turn_no_formato_do_gstreamer() {

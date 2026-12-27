@@ -1,7 +1,7 @@
 //! Campo de texto de uma linha.
 //!
 //! Adaptado de `examples/input.rs` do GPUI (Zed Industries, Apache License 2.0):
-//! senha escondida, limite de tamanho, rolagem lateral, cores e Enter.
+//! limite de tamanho, rolagem lateral, cores e Enter.
 
 use crate::cores::Cores;
 use gpui::{
@@ -46,7 +46,6 @@ pub struct Campo {
     is_selecting: bool,
     /// Quanto o texto andou para a esquerda para o cursor caber.
     andou: Pixels,
-    segredo: bool,
     limite: usize,
     cores: Cores,
 }
@@ -89,15 +88,9 @@ impl Campo {
             last_bounds: None,
             is_selecting: false,
             andou: px(0.),
-            segredo: false,
             limite,
             cores,
         }
-    }
-
-    pub fn segredo(mut self) -> Self {
-        self.segredo = true;
-        self
     }
 
     pub fn texto(&self) -> String {
@@ -119,23 +112,6 @@ impl Campo {
 
     fn enviar(&mut self, _: &Enviar, _: &mut Window, cx: &mut Context<Self>) {
         cx.emit(Enviou);
-    }
-
-    /// O que aparece: a senha vira bolinhas, uma por letra.
-    fn mostrado(&self) -> SharedString {
-        if self.segredo { "•".repeat(self.content.chars().count()).into() } else { self.content.clone() }
-    }
-
-    /// Posição no texto → posição no que aparece.
-    fn la(&self, i: usize) -> usize {
-        if self.segredo { self.content[..i].chars().count() * "•".len() } else { i }
-    }
-
-    fn ca(&self, i: usize) -> usize {
-        if !self.segredo {
-            return i;
-        }
-        self.content.char_indices().nth(i / "•".len()).map_or(self.content.len(), |(p, _)| p)
     }
 
     fn left(&mut self, _: &Left, window: &mut Window, cx: &mut Context<Self>) {
@@ -235,14 +211,14 @@ impl Campo {
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() && !self.segredo {
+        if !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
             ));
         }
     }
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() && !self.segredo {
+        if !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
             ));
@@ -280,7 +256,7 @@ impl Campo {
         if position.y > bounds.bottom() {
             return self.content.len();
         }
-        self.ca(line.closest_index_for_x(position.x - bounds.left() + self.andou))
+        line.closest_index_for_x(position.x - bounds.left() + self.andou)
     }
 
     fn select_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
@@ -483,17 +459,17 @@ impl EntityInputHandler for Campo {
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let last_layout = self.last_layout.as_ref()?;
-        if last_layout.text != self.mostrado() {
+        if last_layout.text != self.content {
             return None;
         }
         let range = self.range_from_utf16(&range_utf16);
         Some(Bounds::from_corners(
             point(
-                bounds.left() + last_layout.x_for_index(self.la(range.start)) - self.andou,
+                bounds.left() + last_layout.x_for_index(range.start) - self.andou,
                 bounds.top(),
             ),
             point(
-                bounds.left() + last_layout.x_for_index(self.la(range.end)) - self.andou,
+                bounds.left() + last_layout.x_for_index(range.end) - self.andou,
                 bounds.bottom(),
             ),
         ))
@@ -520,10 +496,10 @@ impl EntityInputHandler for Campo {
         let line_point = self.last_bounds?.localize(&point)?;
         let last_layout = self.last_layout.as_ref()?;
 
-        if last_layout.text != self.mostrado() {
+        if last_layout.text != self.content {
             return None;
         }
-        let utf8_index = self.ca(last_layout.closest_index_for_x(line_point.x + self.andou));
+        let utf8_index = last_layout.closest_index_for_x(line_point.x + self.andou);
         Some(self.offset_to_utf16(utf8_index))
     }
 }
@@ -574,9 +550,9 @@ impl Element for TextElement {
         cx: &mut App,
     ) -> Self::PrepaintState {
         let input = self.input.read(cx);
-        let content = input.mostrado();
-        let selected_range = input.la(input.selected_range.start)..input.la(input.selected_range.end);
-        let cursor = input.la(input.cursor_offset());
+        let content = input.content.clone();
+        let selected_range = input.selected_range.start..input.selected_range.end;
+        let cursor = input.cursor_offset();
         let (cores, antes) = (input.cores, input.andou);
         let style = window.text_style();
 
@@ -594,7 +570,7 @@ impl Element for TextElement {
             underline: None,
             strikethrough: None,
         };
-        let runs = if let Some(marked_range) = input.marked_range.as_ref().filter(|_| !input.segredo) {
+        let runs = if let Some(marked_range) = input.marked_range.as_ref() {
             vec![
                 TextRun {
                     len: marked_range.start,

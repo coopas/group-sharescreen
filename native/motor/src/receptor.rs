@@ -49,12 +49,12 @@ pub struct Imagem {
 pub type Janela = Arc<dyn Fn(&str, &str, Imagem) + Send + Sync>;
 
 /// O que a pessoa escolheu para um canal. Continua valendo quando a conexão é refeita.
-struct Ajuste {
+pub(crate) struct Ajuste {
     volume: f64,
     /// O maior lado que interessa, em pontos da tela.
-    cabe: (u32, u32),
-    fonte: Option<(u32, u32)>,
-    filtro: Option<gst::Element>,
+    pub cabe: (u32, u32),
+    pub fonte: Option<(u32, u32)>,
+    pub filtro: Option<gst::Element>,
     som: Option<gst::Element>,
 }
 
@@ -71,7 +71,7 @@ impl Default for Ajuste {
 }
 
 impl Ajuste {
-    fn aplicar(&self) {
+    pub fn aplicar(&self) {
         if let Some(s) = &self.som {
             s.set_property("volume", self.volume);
         }

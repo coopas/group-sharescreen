@@ -8,7 +8,7 @@ use motor::{
     captura::{Alvo, Lembranca},
     computador::Escolha,
     conexao::Ice,
-    encoder::{Fonte, FonteAudio},
+    encoder::{Fonte, FonteAudio, Previa},
     niveis::{Codec, Nivel, por_nome},
     proto::{Mensagem, ParaServidor, Pessoa},
     receptor::{Imagem, Plateia},
@@ -34,6 +34,8 @@ const TROCA_PARCEIRO: Duration = Duration::from_secs(180);
 const PRIMEIRO_PARCEIRO: Duration = Duration::from_secs(20);
 /// Nome da imagem do anúncio da pausa entre os quadros.
 pub const PAUSA: &str = "pausa";
+/// E o da própria tela. O número que o servidor nos dá muda quando a conexão volta; este não.
+pub const EU: &str = "eu";
 
 pub enum Pedido {
     Entrar(Entrada),
@@ -185,6 +187,7 @@ struct Chamada {
     surdo: bool,
     volumes: HashMap<(String, &'static str), f64>,
     cabem: HashMap<(String, &'static str), (u32, u32)>,
+    previa: Previa,
     energias: HashMap<String, f64>,
     falando: BTreeSet<String>,
     anuncio: bool,
@@ -366,6 +369,7 @@ impl Centro {
         }
         let quadros = self.quadros.clone();
         plateia.mostrar_em(Arc::new(move |id, canal, i| quadros.por(id, canal, i)));
+        let quadros = self.quadros.clone();
         self.c = Some(Chamada {
             s,
             eventos,
@@ -384,6 +388,7 @@ impl Centro {
             surdo: false,
             volumes: HashMap::new(),
             cabem: HashMap::new(),
+            previa: Arc::new(move |i| quadros.por(EU, "screen", i)),
             energias: HashMap::new(),
             falando: BTreeSet::new(),
             anuncio: false,
@@ -740,7 +745,13 @@ impl Chamada {
                 self.plateia.volume(&p.id, canal, if self.surdo { 0.0 } else { v });
             }
         }
-        for ((id, canal), (l, a)) in &self.cabem {
+        if let Some(t) = &self.tela {
+            t.previa(self.cabem.get(&(EU.into(), "screen")).copied().unwrap_or_default(), &self.previa);
+        }
+        if let Some((velha, _)) = &self.saindo {
+            velha.previa((0, 0), &self.previa);
+        }
+        for ((id, canal), (l, a)) in self.cabem.iter().filter(|((id, _), _)| id != EU) {
             let visivel = *l > 0 && *a > 0;
             if visivel {
                 self.plateia.tamanho(id, canal, *l, *a);
@@ -889,6 +900,13 @@ mod testes {
         }
         assert_eq!(tamanho, (640, 360), "a imagem chega no tamanho do quadro");
 
+        // Quem mostra também vê, só enquanto o quadro está na janela.
+        let minha = (EU.to_owned(), "screen".to_owned());
+        assert!(!ana.quadros.tirar().contains_key(&minha), "ninguém pediu para ver");
+        ana.pede(Pedido::Cabe { id: EU.into(), canal: "screen", largura: 320, altura: 320 });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(ana.quadros.tirar().get(&minha).map(|i| (i.largura, i.altura)), Some((320, 180)));
+
         // Trocar no meio: a sala nunca vê a tela parar, e a imagem nova chega no lugar da antiga.
         bia.ouve.drain().for_each(drop);
         ana.pede(tela(false));
@@ -899,6 +917,12 @@ mod testes {
         assert!(bia.quadros.tirar().contains_key(&chave), "a imagem continua chegando");
         let parou = bia.ouve.drain().any(|a| matches!(a, Aviso::Pessoas(p) if p.iter().any(|p| !p.screen)));
         assert!(!parou, "a troca não aparece como parada");
+        assert!(ana.quadros.tirar().contains_key(&minha), "a tela nova também aparece para quem mostra");
+        ana.pede(Pedido::Cabe { id: EU.into(), canal: "screen", largura: 0, altura: 0 });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        ana.quadros.tirar();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!ana.quadros.tirar().contains_key(&minha), "fora da vista ela para");
 
         bia.pede(Pedido::Dizer("oi".into()));
         ana.ate(|a| matches!(a, Aviso::Mensagem(m) if m.texto == "oi" && m.nome == "Bia")).await;
@@ -1017,6 +1041,7 @@ mod testes {
                     s("musica-boa", "Peça a próxima no chat", 2, 0),
                 ]})),
                 ("/rooms/estudo-rust/exists", json!({"exists":true})),
+                ("/auth/me", json!({"account":{"username":"nina","displayName":"Nina Prado"}})),
                 ("/partner/ad-gate", json!({"partner":null})),
                 ("/partner", json!({"partner":std::env::var_os("GOLIVE_PAUSA").map(|_| json!({
                     "id":"p1","title":"Café da Vila","description":"Grãos torrados na hora, entregues em casa.",

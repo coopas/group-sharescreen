@@ -6,7 +6,7 @@ use crate::{
     cores::{self, Cores, degrade},
     guardado::{Envio, PRONTAS, Recente, SomDaTela},
     janela::{Chamada, Dialogo, Janela, ORIGINAL, Pagina, SITE, Salas, Video, agora},
-    sala::{Conexao, PAUSA, Pausa, Pedido},
+    sala::{Conexao, EU, PAUSA, Pausa, Pedido},
     sons::Som,
 };
 use gpui::{
@@ -516,7 +516,6 @@ impl Janela {
     // --- início ---
 
     fn inicio(&self, cx: &mut Cx) -> AnyElement {
-        let c = self.cores;
         let busca = self.campos.busca.read(cx).texto();
         let parece_sala = busca.contains(['/', '.']) || busca.starts_with("priv-");
         linha()
@@ -527,27 +526,105 @@ impl Janela {
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .child(
-                        linha()
-                            .gap(px(10.))
-                            .p(px(14.))
-                            .flex_none()
-                            .border_b_1()
-                            .border_color(c.linha)
-                            .child(
-                                caixa(&self.campos.busca, &c)
-                                    .flex_1()
-                                    .child(icone(if parece_sala { "elo" } else { "busca" }, c.fraca)),
-                            )
-                            .child(
-                                botao("entrar", "Entrar", !busca.is_empty(), &c)
-                                    .on_click(cx.listener(|j, _, _, cx| j.entrar_do_campo(cx))),
-                            ),
-                    )
+                    .child(self.cartao_de_entrada(&busca, parece_sala, cx))
                     .child(self.lista_de_salas(&busca, parece_sala, cx)),
             )
             .child(self.coluna_do_inicio(cx))
             .into_any_element()
+    }
+
+    /// Entrar em uma sala ou começar a sua: o que se vem fazer aqui, no maior lugar da tela.
+    fn cartao_de_entrada(&self, busca: &str, parece_sala: bool, cx: &mut Cx) -> impl IntoElement + use<> {
+        let c = self.cores;
+        let publica = self.g.publica;
+        let nome = self.campos.sala.read(cx).texto();
+        let codigo = match (publica, links::sala_publica(&nome)) {
+            (true, s) if s.is_empty() => "nome-da-sala".into(),
+            (true, s) => s,
+            (false, _) => format!("{}000000", links::sala_privada(&nome)),
+        };
+        let grande = |campo, desenho| {
+            caixa(campo, &c).flex_1().min_w_0().h(px(52.)).rounded(px(15.)).text_size(px(17.)).child(icone(desenho, c.fraca))
+        };
+        let lado = |id: &'static str, desenho, rotulo: &'static str, esta: bool, cx: &mut Cx| {
+            linha()
+                .id(id)
+                .h(px(38.))
+                .px(px(11.))
+                .gap(px(6.))
+                .rounded(px(11.))
+                .cursor_pointer()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if esta { c.destaque_texto } else { c.suave })
+                .when(esta, |d| d.bg(c.cartao).border_1().border_color(c.borda))
+                .child(icone(desenho, if esta { c.destaque_texto } else { c.suave }))
+                .child(rotulo)
+                .on_click(cx.listener(move |j, _, _, cx| j.trocar_tipo(id == "publica", cx)))
+        };
+        coluna()
+            .m(px(14.))
+            .p(px(18.))
+            .gap(px(12.))
+            .flex_none()
+            .rounded(px(20.))
+            .bg(c.cartao)
+            .border_1()
+            .border_color(c.borda)
+            .shadow(sombra(&c))
+            .child(titulo("Entrar em uma sala"))
+            .child(
+                linha()
+                    .gap(px(10.))
+                    .child(grande(&self.campos.busca, if parece_sala || busca.is_empty() { "elo" } else { "busca" }))
+                    .child(
+                        botao("entrar", "Entrar", true, &c)
+                            .h(px(52.))
+                            .w(px(116.))
+                            .rounded(px(15.))
+                            .text_size(px(16.))
+                            .on_click(cx.listener(|j, _, w, cx| j.entrar_do_campo(w, cx))),
+                    ),
+            )
+            .child(div().h(px(1.)).my(px(4.)).bg(c.linha))
+            .child(
+                linha().justify_between().gap(px(10.)).child(titulo("Começar a sua")).child(
+                    linha()
+                        .p(px(3.))
+                        .gap(px(2.))
+                        .flex_none()
+                        .rounded(px(14.))
+                        .bg(c.ficha)
+                        .child(lado("privada", "cadeado", "Privada", !publica, cx))
+                        .child(lado("publica", "globo", "Pública", publica, cx)),
+                ),
+            )
+            .child(
+                linha()
+                    .gap(px(10.))
+                    .child(grande(&self.campos.sala, if publica { "globo" } else { "cadeado" }))
+                    .child(
+                        botao("comecar", "Começar", false, &c)
+                            .h(px(52.))
+                            .w(px(116.))
+                            .rounded(px(15.))
+                            .text_size(px(16.))
+                            .bg(c.destaque_leve)
+                            .text_color(c.destaque_texto)
+                            .on_click(cx.listener(|j, _, w, cx| j.criar_sala(w, cx))),
+                    ),
+            )
+            .child(
+                coluna()
+                    .gap(px(2.))
+                    .text_size(px(13.))
+                    .text_color(c.fraca)
+                    .child(if publica {
+                        "Aparece na lista do Go Live: qualquer pessoa pode entrar."
+                    } else {
+                        "Só entra quem tiver o link. O número no fim é sorteado."
+                    })
+                    .child(div().truncate().text_color(c.suave).child(format!("golive.nemtudo.me/watch/{codigo}"))),
+            )
     }
 
     fn lista_de_salas(&self, busca: &str, parece_sala: bool, cx: &mut Cx) -> impl IntoElement {
@@ -669,13 +746,13 @@ impl Janela {
                     .h(px(44.))
                     .child(icone("tela", c.no_destaque))
                     .child("Mostrar minha tela")
-                    .on_click(cx.listener(|j, _, w, cx| j.nova_sala(true, w, cx))),
+                    .on_click(cx.listener(|j, _, _, cx| j.nova_sala(true, cx))),
             )
             .child(
                 botao_vazio("nova", false, &c)
                     .child(icone("mais", c.destaque_texto))
-                    .child("Nova sala")
-                    .on_click(cx.listener(|j, _, w, cx| j.nova_sala(false, w, cx))),
+                    .child("Sala rápida")
+                    .on_click(cx.listener(|j, _, _, cx| j.nova_sala(false, cx))),
             )
             .child(div().pt(px(16.)).text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child("Últimas chamadas"))
             .when(ultimas.is_empty(), |d| {
@@ -772,7 +849,7 @@ impl Janela {
                         ))
                         .child(
                             botao("entrar-conta", "Entrar na conta", true, &c)
-                                .on_click(cx.listener(|j, _, w, cx| j.abrir_conta(w, cx))),
+                                .on_click(cx.listener(|j, _, _, cx| j.abrir_conta(cx))),
                         ),
                 ),
         };
@@ -919,11 +996,11 @@ struct Lugar {
 
 impl Lugar {
     fn imagem(&self) -> bool {
-        !self.eu && self.canal != "mic"
+        self.canal != "mic"
     }
 }
 
-fn lugares(ch: &Chamada, eu: &str) -> Vec<Lugar> {
+fn lugares(ch: &Chamada, eu: &str, previa: bool) -> Vec<Lugar> {
     let mut l = vec![];
     let de = |p: &Pessoa, canal| Lugar {
         id: p.id.clone(),
@@ -933,9 +1010,18 @@ fn lugares(ch: &Chamada, eu: &str) -> Vec<Lugar> {
         fala: canal != "screen" && ch.falando.contains(&p.id),
         eu: false,
     };
+    // Quem mostra a tela se vê no começo, sem rolar: a própria tela ou, escondida, o quadro que a traz de volta.
+    let eu = |id: String, canal, mic| Lugar { id, canal, nome: eu.into(), mic, fala: false, eu: true };
+    let meu = eu(ch.eu.clone(), "mic", ch.mic);
+    let (antes, depois) = match (ch.tela, previa) {
+        (true, true) => (Some(eu(EU.into(), "screen", false)), Some(meu)),
+        (true, false) => (Some(meu), None),
+        _ => (None, Some(meu)),
+    };
+    l.extend(antes);
     l.extend(ch.pessoas.iter().filter(|p| p.screen).map(|p| de(p, "screen")));
     l.extend(ch.pessoas.iter().map(|p| de(p, if p.camera { "camera" } else { "mic" })));
-    l.push(Lugar { id: ch.eu.clone(), canal: "mic", nome: eu.into(), mic: ch.mic, fala: false, eu: true });
+    l.extend(depois);
     l
 }
 
@@ -945,12 +1031,12 @@ impl Janela {
         let nome = self.nome();
         let Some(ch) = &self.ch else { return div().into_any_element() };
         let entrou = !ch.eu.is_empty();
-        let todos = lugares(ch, &nome);
+        let todos = lugares(ch, &nome, self.g.previa);
         let grande = ch
             .foco
             .as_ref()
             .and_then(|(id, canal)| todos.iter().position(|l| l.id == *id && l.canal == *canal))
-            .or_else(|| todos.iter().position(|l| l.canal == "screen").filter(|_| !ch.grade));
+            .or_else(|| todos.iter().position(|l| l.canal == "screen" && (!l.eu || ch.pessoas.is_empty())).filter(|_| !ch.grade));
         let visiveis: HashSet<_> = todos
             .iter()
             .enumerate()
@@ -1121,6 +1207,12 @@ impl Janela {
             .bg(c.mata.opacity(0.16))
             .child(retrato(&self.nome(), 120., &c))
             .child(titulo("Só você por aqui").mt(px(8.)))
+            .when(ch.tela, |d| {
+                d.child(
+                    botao("ver-previa", "Ver minha tela", false, &c)
+                        .on_click(cx.listener(|j, _, _, cx| j.ver_previa(true, cx))),
+                )
+            })
             .child(div().max_w(px(380.)).text_center().text_color(c.suave).child(if ch.tela {
                 "Sua tela está pronta: quem entrar já vê. Mande o link da sala."
             } else {
@@ -1140,6 +1232,7 @@ impl Janela {
         let tom = [c.destaque, c.mata, c.noite][fundo(&l.nome)];
         let atras = if l.imagem() { gpui::black() } else { tom.opacity(0.22) };
         let rotulo = match l.canal {
+            "screen" if l.eu => "Sua tela".into(),
             "screen" => format!("Tela de {}", l.nome),
             _ if l.eu => "Você".into(),
             _ => l.nome.clone(),
@@ -1203,9 +1296,12 @@ impl Janela {
                     }))
             })
             .when(!l.imagem(), |d| {
-                d.child(retrato(&l.nome, if grande { 160. } else { 84. }, &c)).when(l.eu && ch.tela, |d| {
+                d.child(retrato(&l.nome, if grande { 160. } else { 84. }, &c)).when(ch.tela && l.eu && !self.g.previa, |d| {
                     d.child(
                         div()
+                            .id("previa-volta")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|j, _, _, cx| j.ver_previa(true, cx)))
                             .absolute()
                             .top(px(8.))
                             .px(px(10.))
@@ -1214,7 +1310,7 @@ impl Janela {
                             .bg(c.destaque)
                             .text_color(c.no_destaque)
                             .text_size(px(12.))
-                            .child("Mostrando sua tela"),
+                            .child("Mostrando sua tela · Ver"),
                     )
                 })
             })
@@ -1239,6 +1335,14 @@ impl Janela {
                         )
                     })
                     .child(div().truncate().child(rotulo))
+                    .when(l.eu && l.canal == "screen", |d| {
+                        d.child(div().id("previa-esconde").opacity(0.8).cursor_pointer().child("· Esconder").on_click(
+                            cx.listener(|j, _, _, cx| {
+                                cx.stop_propagation();
+                                j.ver_previa(false, cx)
+                            }),
+                        ))
+                    })
                     .when(!l.eu && (volume - 1.).abs() > 0.01, |d| {
                         d.child(div().opacity(0.8).child(format!("{:.0}%", volume * 100.)))
                     })
@@ -1605,16 +1709,18 @@ impl Janela {
                             .on_click(cx.listener(|j, _, _, cx| j.confirmar_nome(cx))),
                     )),
             ),
-            Dialogo::SalaNova => (
-                "d-nova",
-                base("Nova sala")
-                    .child(texto("Só entra quem tiver o link. O código no fim dele é sorteado."))
-                    .child(caixa(&self.campos.sala, &c))
-                    .child(pe().child(cancela(cx)).child(
-                        botao("ok-nova", "Criar e entrar", true, &c)
-                            .on_click(cx.listener(|j, _, _, cx| j.criar_sala(cx))),
-                    )),
-            ),
+            Dialogo::JaExiste(sala) => {
+                let s = sala.clone();
+                (
+                    "d-ja-existe",
+                    base("Já tem uma sala com esse nome")
+                        .child(texto(&format!("“{sala}” é pública e está aberta agora. Entre nela, ou volte e escolha outro nome.")))
+                        .child(pe().child(cancela(cx)).child(
+                            botao("ok-ja-existe", "Entrar nela", true, &c)
+                                .on_click(cx.listener(move |j, _, _, cx| j.entrar_ou_voltar(s.clone(), cx))),
+                        )),
+                )
+            }
             Dialogo::NaoExiste(sala) => {
                 let s = sala.clone();
                 (
@@ -1653,30 +1759,18 @@ impl Janela {
             Dialogo::Conta { esperando, erro } => (
                 "d-conta",
                 base("Entrar na conta do Go Live")
-                    .child(texto(
-                        "A verificação abre em uma janela do próprio Go Live. Sua senha vai direto para ele e não fica guardada aqui.",
-                    ))
-                    .child(caixa(&self.campos.usuario, &c))
-                    .child(caixa(&self.campos.senha, &c))
+                    .child(texto(if esperando.is_some() {
+                        "Termine na janela que abriu, com a página do Go Live: usuário e senha, Discord ou conta nova. Este app não vê a senha, só guarda a sessão que o site criar. O Google pode recusar o login nessa janela."
+                    } else {
+                        "O login é feito na página do próprio Go Live, em uma janela à parte."
+                    }))
                     .children(erro.clone().map(|e| div().text_color(c.perigo).child(e)))
-                    .child(
-                        pe().child(
-                            div()
-                                .id("criar-conta")
-                                .flex_1()
-                                .text_color(c.destaque_texto)
-                                .cursor_pointer()
-                                .underline()
-                                .child("Criar conta no site")
-                                .on_click(cx.listener(|_, _, _, cx| crate::pacote::abrir(SITE, cx))),
+                    .child(pe().child(cancela(cx)).when(esperando.is_none(), |d| {
+                        d.child(
+                            botao("ok-conta", "Tentar de novo", true, &c)
+                                .on_click(cx.listener(|j, _, _, cx| j.abrir_conta(cx))),
                         )
-                        .child(cancela(cx))
-                        .child(
-                            botao("ok-conta", if esperando.is_some() { "Entrando" } else { "Entrar" }, true, &c)
-                                .when(esperando.is_some(), |d| d.opacity(0.55))
-                                .on_click(cx.listener(|j, _, _, cx| j.entrar_na_conta(cx))),
-                        ),
-                    ),
+                    })),
             ),
             Dialogo::Volume(id) => {
                 let ch = self.ch.as_ref()?;

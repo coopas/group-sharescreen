@@ -272,3 +272,41 @@ fn repetir_os_mesmos_bits_nao_gera_quadro_inteiro() {
         );
     }
 }
+
+/// Quem mostra a tela vê o que está indo, no tamanho do quadro, sem gastar com o que não aparece.
+#[test]
+fn previa_segue_o_quadro_e_para_fora_da_vista() {
+    let _so_eu = PLACA.lock().unwrap_or_else(|e| e.into_inner());
+    gst::init().unwrap();
+    let c = Codificador::novo(Fonte::Teste, &[por_nome("1080p60").unwrap()], Hub::novo(1)).unwrap();
+    let vistos = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+    let v = vistos.clone();
+    let ver: Previa = std::sync::Arc::new(move |i| {
+        assert_eq!(i.bgra.len(), (i.largura * i.altura * 4) as usize);
+        // As barras de teste têm cor: tudo preto seria imagem perdida no caminho.
+        let clara = i.bgra.chunks(4).any(|p| p[..3].iter().any(|c| *c > 100));
+        v.lock().unwrap().push((i.largura, i.altura, clara));
+    });
+    let colher = |t| {
+        vistos.lock().unwrap().clear();
+        std::thread::sleep(Duration::from_millis(t));
+        std::mem::take(&mut *vistos.lock().unwrap())
+    };
+    c.previa((640, 640), &ver).unwrap();
+    colher(500);
+    let q = colher(2000);
+    assert!((24..=34).contains(&q.len()), "{} quadros em 2 s", q.len());
+    assert!(q.iter().all(|q| *q == (640, 360, true)), "{:?}", q.last());
+
+    c.previa((320, 180), &ver).unwrap();
+    colher(500);
+    assert_eq!(colher(500).last(), Some(&(320, 180, true)));
+
+    c.previa((0, 0), &ver).unwrap();
+    colher(300);
+    assert_eq!(colher(500), vec![], "fora da vista não custa nada");
+
+    c.previa((320, 180), &ver).unwrap();
+    colher(500);
+    assert!(!colher(500).is_empty(), "e volta");
+}

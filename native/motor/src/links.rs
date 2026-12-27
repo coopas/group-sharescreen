@@ -43,8 +43,8 @@ fn abrir(p: &str) -> Option<String> {
     String::from_utf8(r).ok()
 }
 
-/// Uma sala privada nova: quem tem o link entra, então o código é sorteado.
-pub fn sala_nova(nome: &str) -> String {
+/// O que a pessoa digitou, do jeito que cabe em um código.
+fn limpar(nome: &str, ate: usize) -> String {
     let mut limpo = String::new();
     for c in nome.trim().chars().map(sem_acento) {
         if c.is_ascii_alphanumeric() || c == '_' {
@@ -53,13 +53,26 @@ pub fn sala_nova(nome: &str) -> String {
             limpo.push('-');
         }
     }
-    limpo.truncate(20);
-    let limpo = limpo.trim_end_matches('-');
-    format!(
-        "priv-{}-{:06}",
-        if limpo.is_empty() { "sala" } else { limpo },
-        rand::rng().random_range(0..1_000_000)
-    )
+    limpo.truncate(ate);
+    limpo.trim_end_matches('-').into()
+}
+
+/// Começo do código de uma sala privada, sem o número sorteado.
+pub fn sala_privada(nome: &str) -> String {
+    let limpo = limpar(nome, 20);
+    format!("priv-{}-", if limpo.is_empty() { "sala" } else { &limpo })
+}
+
+/// Uma sala privada nova: quem tem o link entra, então o código é sorteado.
+pub fn sala_nova(nome: &str) -> String {
+    format!("{}{:06}", sala_privada(nome), rand::rng().random_range(0..1_000_000))
+}
+
+/// O código de uma sala pública é o próprio nome. Vazio quando não sobra nome.
+pub fn sala_publica(nome: &str) -> String {
+    let limpo = limpar(nome, 32);
+    // Com este começo o Go Live trataria a sala como privada.
+    limpo.trim_start_matches("priv-").into()
 }
 
 fn sem_acento(c: char) -> char {
@@ -149,8 +162,19 @@ mod testes {
             assert!(codigo_valido(&s), "{s}");
         }
         assert!(sala_nova("Ação de Sábado").starts_with("priv-acao-de-sabado-"));
+        assert_eq!(sala_privada("Ação!"), "priv-acao-");
         assert_eq!(nome_da_sala("priv-reuniao-time-123456"), "reuniao-time");
         assert_eq!(nome_da_sala("priv-familia-12345"), "priv-familia-12345");
         assert_eq!(nome_da_sala("time"), "time");
+    }
+
+    #[test]
+    fn sala_publica_e_o_proprio_nome() {
+        assert_eq!(sala_publica(" Noite de Jogos! "), "noite-de-jogos");
+        assert_eq!(sala_publica("priv-priv-familia-123456"), "familia-123456", "pública nunca vira privada");
+        assert_eq!(sala_publica("!!!"), "");
+        assert_eq!(sala_publica("priv-"), "priv");
+        let s = sala_publica("um nome bem mais comprido do que cabe em uma sala");
+        assert!(codigo_valido(&s) && !s.ends_with('-'), "{s}");
     }
 }

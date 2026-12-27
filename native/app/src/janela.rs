@@ -4,7 +4,7 @@ use crate::{
     campo::{Campo, Enviou},
     cores::{self, Cores},
     guardado::{self, Conta, Envio, Guardado, SomDaTela},
-    sala::{Aviso, Conexao, Entrada, PAUSA, Pausa, Pedido, Quadros, Tela},
+    sala::{Aviso, Conexao, EU, Entrada, PAUSA, Pausa, Pedido, Quadros, Tela},
     sons::{self, Som},
 };
 use flume::{Receiver, Sender};
@@ -42,9 +42,10 @@ pub enum Pagina {
 pub enum Dialogo {
     /// O nome vem antes da primeira sala; depois dele, entra na que estava pedida.
     Nome { depois: Option<String> },
-    SalaNova,
     NaoExiste(String),
-    Conta { /// Enquanto existir, a verificação fica aberta.
+    /// O nome escolhido para uma sala pública já é de outra, com gente dentro.
+    JaExiste(String),
+    Conta { /// Enquanto existir, a janela de login fica aberta.
         esperando: Option<crate::captcha::Fio>, erro: Option<String> },
     Mostrar,
     OutroAparelho(String),
@@ -139,8 +140,6 @@ pub struct Campos {
     pub busca: Entity<Campo>,
     pub nome: Entity<Campo>,
     pub sala: Entity<Campo>,
-    pub usuario: Entity<Campo>,
-    pub senha: Entity<Campo>,
     pub mensagem: Entity<Campo>,
 }
 
@@ -173,6 +172,8 @@ pub struct Janela {
     pasta: PathBuf,
     /// Cada recado e cada cartão somem no seu tempo; o número diz de qual relógio é.
     vez: usize,
+    /// Qual janela de login ainda vale.
+    vez_da_conta: usize,
     #[cfg(windows)]
     pub alvos: Vec<(String, motor::captura::Alvo)>,
     #[cfg(windows)]
@@ -206,24 +207,18 @@ impl Janela {
         let cores = cores::paleta(escuro, if escuro { g.escura } else { g.clara });
         let campo = |dica: &str, limite, cx: &mut Context<Self>| cx.new(|cx| Campo::novo(dica, limite, cores, cx));
         let campos = Campos {
-            busca: campo("Cole um link ou código, ou procure uma sala", 300, cx),
+            busca: campo("Link, código ou nome da sala", 300, cx),
             nome: campo("Como você quer aparecer", 40, cx),
-            sala: campo("Nome da sala (opcional)", 20, cx),
-            usuario: campo("Usuário", 80, cx),
-            senha: cx.new(|cx| Campo::novo("Senha", 200, cores, cx).segredo()),
+            sala: campo("Dê um nome à sua sala", 32, cx),
             mensagem: campo("Mensagem para a sala", 2000, cx),
         };
         campos.nome.update(cx, |c, cx| c.por(&g.nome, cx));
         let ouvintes = vec![
-            cx.subscribe(&campos.busca, |j, _, _: &Enviou, cx| j.entrar_do_campo(cx)),
+            cx.subscribe_in(&campos.busca, window, |j, _, _: &Enviou, w, cx| j.entrar_do_campo(w, cx)),
             cx.observe(&campos.busca, |_, _, cx| cx.notify()),
             cx.subscribe(&campos.nome, |j, _, _: &Enviou, cx| j.confirmar_nome(cx)),
-            cx.subscribe(&campos.sala, |j, _, _: &Enviou, cx| j.criar_sala(cx)),
-            cx.subscribe_in(&campos.usuario, window, |j, _, _: &Enviou, window, cx| {
-                let f = j.campos.senha.focus_handle(cx);
-                window.focus(&f, cx);
-            }),
-            cx.subscribe(&campos.senha, |j, _, _: &Enviou, cx| j.entrar_na_conta(cx)),
+            cx.subscribe_in(&campos.sala, window, |j, _, _: &Enviou, w, cx| j.criar_sala(w, cx)),
+            cx.observe(&campos.sala, |_, _, cx| cx.notify()),
             cx.subscribe(&campos.mensagem, |j, _, _: &Enviou, cx| j.dizer(cx)),
             cx.observe_window_appearance(window, |j, window, cx| {
                 if j.g.escuro.is_none() {
@@ -255,6 +250,7 @@ impl Janela {
             api: l.api,
             pasta: l.pasta,
             vez: 0,
+            vez_da_conta: 0,
             #[cfg(windows)]
             alvos: vec![],
             #[cfg(windows)]
@@ -371,11 +367,12 @@ impl Janela {
                 let ids: HashSet<_> = p.iter().map(|p| p.id.clone()).collect();
                 let (chegou, saiu) = (p.len() > antes && antes > 0, p.len() < antes);
                 ch.pessoas = p;
-                if ch.foco.as_ref().is_some_and(|(id, _)| !ids.contains(id)) {
+                if ch.foco.as_ref().is_some_and(|(id, _)| id != EU && !ids.contains(id)) {
                     ch.foco = None;
                 }
                 self.videos.retain(|(id, canal), _| {
                     id == PAUSA
+                        || id == EU
                         || ch.pessoas.iter().any(|p| p.id == *id && if canal == "camera" { p.camera } else { p.screen })
                 });
                 if chegou {
@@ -410,6 +407,10 @@ impl Janela {
                 (ch.tela, ch.escolhendo) = (sim, false);
                 let pedido = ch.pedido.take();
                 ch.no_ar = if sim { pedido.or(ch.no_ar.take()) } else { None };
+                if !sim {
+                    ch.foco.take_if(|(id, _)| id == EU);
+                    self.videos.remove(&(EU.into(), "screen".into()));
+                }
                 if antes != sim {
                     self.som(if sim { Som::Liga } else { Som::Desliga });
                 }
@@ -435,6 +436,7 @@ impl Janela {
             // Um quadro atrasado de quem já saiu não volta a ocupar memória.
             let conhecida = self.ch.as_ref().is_some_and(|c| {
                 chave.0 == PAUSA && c.pausa.is_some()
+                    || chave.0 == EU && c.tela && self.g.previa
                     || matches!(chave.1.as_str(), "screen" | "camera") && c.pessoas.iter().any(|p| p.id == chave.0)
             });
             if !conhecida {
@@ -566,8 +568,6 @@ impl Janela {
             &self.campos.busca,
             &self.campos.nome,
             &self.campos.sala,
-            &self.campos.usuario,
-            &self.campos.senha,
             &self.campos.mensagem,
         ] {
             campo.update(cx, |x, cx| {
@@ -598,10 +598,12 @@ impl Janela {
 
     // --- entrar e sair ---
 
-    pub fn entrar_do_campo(&mut self, cx: &mut Context<Self>) {
+    pub fn entrar_do_campo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let colado = self.campos.busca.read(cx).texto();
         if colado.is_empty() {
-            return;
+            let f = self.campos.busca.focus_handle(cx);
+            window.focus(&f, cx);
+            return self.recado("Cole no campo o link ou o código da sala. Para abrir a sua, dê um nome logo abaixo.", cx);
         }
         self.entrar_por(&colado, cx);
     }
@@ -721,21 +723,52 @@ impl Janela {
         cx.notify();
     }
 
-    pub fn nova_sala(&mut self, mostrar: bool, window: &mut Window, cx: &mut Context<Self>) {
+    /// Uma sala privada na hora, sem escolher nome.
+    pub fn nova_sala(&mut self, mostrar: bool, cx: &mut Context<Self>) {
         self.mostrar_ao_entrar = mostrar;
-        if mostrar {
-            return self.entrar(links::sala_nova("tela"), false, cx);
-        }
-        self.dialogo = Some(Dialogo::SalaNova);
-        let f = self.campos.sala.focus_handle(cx);
-        window.focus(&f, cx);
-        cx.notify();
+        self.entrar(links::sala_nova(if mostrar { "tela" } else { "" }), false, cx);
     }
 
-    pub fn criar_sala(&mut self, cx: &mut Context<Self>) {
+    pub fn criar_sala(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let nome = self.campos.sala.read(cx).texto();
-        self.campos.sala.update(cx, |c, cx| c.por("", cx));
-        self.entrar(links::sala_nova(&nome), false, cx);
+        self.mostrar_ao_entrar = false;
+        if !self.g.publica {
+            self.campos.sala.update(cx, |c, cx| c.por("", cx));
+            return self.entrar(links::sala_nova(&nome), false, cx);
+        }
+        let sala = links::sala_publica(&nome);
+        if sala.is_empty() {
+            let f = self.campos.sala.focus_handle(cx);
+            window.focus(&f, cx);
+            return self.recado("Uma sala pública precisa de um nome, com letras ou números.", cx);
+        }
+        // Começar uma sala não pode jogar a pessoa no meio da conversa de outras sem avisar.
+        let (api, s) = (self.api.clone(), sala.clone());
+        let busca = cx.background_spawn(async move { api.existe(&s) });
+        cx.spawn(async move |j: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let r = busca.await;
+            let _ = j.update(cx, |j, cx| match r {
+                Ok(true) => {
+                    j.dialogo = Some(Dialogo::JaExiste(sala));
+                    cx.notify();
+                }
+                Ok(false) => {
+                    j.campos.sala.update(cx, |c, cx| c.por("", cx));
+                    j.entrar(sala, false, cx);
+                }
+                Err(e) => j.recado(format!("Não consegui conferir o nome: {e:#}"), cx),
+            });
+        })
+        .detach();
+    }
+
+    pub fn trocar_tipo(&mut self, publica: bool, cx: &mut Context<Self>) {
+        if self.g.publica != publica {
+            self.g.publica = publica;
+            self.som(Som::Toque);
+            self.gravar();
+            cx.notify();
+        }
     }
 
     pub fn copiar_link(&mut self, sala: &str, cx: &mut Context<Self>) {
@@ -900,6 +933,19 @@ impl Janela {
         cx.notify();
     }
 
+    /// Ver ou não a própria tela na chamada.
+    pub fn ver_previa(&mut self, sim: bool, cx: &mut Context<Self>) {
+        self.g.previa = sim;
+        self.gravar();
+        if !sim {
+            if let Some(ch) = &mut self.ch {
+                ch.foco.take_if(|(id, _)| id == EU);
+            }
+            self.videos.remove(&(EU.into(), "screen".into()));
+        }
+        cx.notify();
+    }
+
     pub fn volume(&mut self, id: &str, v: f64, cx: &mut Context<Self>) {
         let Some(ch) = &mut self.ch else { return };
         let v = v.clamp(0., 2.);
@@ -912,50 +958,38 @@ impl Janela {
 
     // --- conta ---
 
-    pub fn abrir_conta(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.dialogo = Some(Dialogo::Conta { esperando: None, erro: None });
-        let f = self.campos.usuario.focus_handle(cx);
-        window.focus(&f, cx);
+    /// Abre a página de login do próprio Go Live. A senha, o Discord e a conta nova são com ela.
+    pub fn abrir_conta(&mut self, cx: &mut Context<Self>) {
         cx.notify();
-    }
-
-    pub fn entrar_na_conta(&mut self, cx: &mut Context<Self>) {
-        let (usuario, senha) = (self.campos.usuario.read(cx).texto(), self.campos.senha.read(cx).texto());
-        let Some(Dialogo::Conta { esperando, erro }) = &mut self.dialogo else { return };
-        if esperando.is_some() || usuario.is_empty() || senha.is_empty() {
-            return;
-        }
-        let verificacao = match crate::captcha::abrir("login") {
-            Ok((fio, v)) => {
-                (*esperando, *erro) = (Some(fio), None);
-                v
+        let janela = match crate::captcha::login() {
+            Ok((fio, janela)) => {
+                self.dialogo = Some(Dialogo::Conta { esperando: Some(fio), erro: None });
+                janela
             }
             Err(e) => {
-                *erro = Some(format!("{e:#}"));
-                return cx.notify();
+                self.dialogo = Some(Dialogo::Conta { esperando: None, erro: Some(format!("{e:#}")) });
+                return;
             }
         };
-        cx.notify();
         let api = self.api.clone();
         let vai = cx.background_spawn(async move {
-            let passe = verificacao.esperar()?;
-            api.entrar(&usuario, &senha, &passe)
+            let token = janela.esperar()?;
+            anyhow::Ok(Conta { nome: api.nome_da_conta(&token)?, token })
         });
+        self.vez_da_conta += 1;
+        let vez = self.vez_da_conta;
         cx.spawn(async move |j: WeakEntity<Self>, cx: &mut AsyncApp| {
             let r = vai.await;
             let _ = j.update(cx, |j, cx| match r {
                 // Fechar o diálogo é desistir, mesmo com a resposta a caminho.
-                _ if !matches!(j.dialogo, Some(Dialogo::Conta { esperando: Some(_), .. })) => {}
+                _ if j.vez_da_conta != vez || !matches!(j.dialogo, Some(Dialogo::Conta { esperando: Some(_), .. })) => {}
                 Ok(c) => {
-                    j.campos.senha.update(cx, |c, cx| c.por("", cx));
                     j.recado(format!("Você entrou como {}.", c.nome), cx);
-                    j.guardar_conta(Some(Conta { nome: c.nome, token: c.token }), cx);
+                    j.guardar_conta(Some(c), cx);
                     j.dialogo = None;
                 }
                 Err(e) => {
-                    if let Some(Dialogo::Conta { esperando, erro }) = &mut j.dialogo {
-                        (*esperando, *erro) = (None, Some(format!("{e:#}")));
-                    }
+                    j.dialogo = Some(Dialogo::Conta { esperando: None, erro: Some(format!("{e:#}")) });
                     cx.notify();
                 }
             });
@@ -971,7 +1005,6 @@ impl Janela {
     pub fn fechar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // A pausa de anúncio não fecha com Esc.
         if self.dialogo.take().is_some() {
-            self.campos.senha.update(cx, |c, cx| c.por("", cx));
             self.mostrar_ao_entrar = false;
         } else if self.cheia {
             self.tela_cheia(window, cx);
