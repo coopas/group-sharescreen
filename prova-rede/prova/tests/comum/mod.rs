@@ -70,9 +70,20 @@ impl Navegador {
     }
 
     pub fn abrir(s: &Servidor, nome: &str, extra: &str) -> Self {
+        Self::chrome(Command::new("google-chrome-stable"), "127.0.0.1", s, nome, extra)
+    }
+
+    /// Chrome em um espaço de rede de `rede-ruim.sh`. O isolamento próprio dele não funciona ali dentro.
+    pub fn abrir_na_rede(s: &Servidor, nome: &str, rede: &str) -> Self {
+        let mut c = Command::new("ip");
+        c.args(["netns", "exec", rede, "google-chrome-stable", "--no-sandbox"]);
+        Self::chrome(c, "10.9.9.1", s, nome, "")
+    }
+
+    fn chrome(mut comando: Command, host: &str, s: &Servidor, nome: &str, extra: &str) -> Self {
         static N: AtomicU32 = AtomicU32::new(0);
         let perfil = std::env::temp_dir().join(format!("prova-chrome-{}-{}", std::process::id(), N.fetch_add(1, SeqCst)));
-        let processo = Command::new("google-chrome-stable")
+        let processo = comando
             .args([
                 "--headless=new",
                 "--mute-audio",
@@ -85,7 +96,7 @@ impl Navegador {
                 "--window-size=1280,720",
             ])
             .arg(format!("--user-data-dir={}", perfil.display()))
-            .arg(format!("http://127.0.0.1:{}/pagina.html?sala={SALA}&nome={nome}{extra}", s.porta))
+            .arg(format!("http://{host}:{}/pagina.html?sala={SALA}&nome={nome}{extra}", s.porta))
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()

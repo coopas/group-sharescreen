@@ -93,3 +93,27 @@ fn nivel_baixo_que_entra_depois_tem_30_quadros() {
     let por_s = (c.codificados(2) - antes) as f64 / 2.0;
     assert!((27.0..=33.0).contains(&por_s), "{por_s} por segundo");
 }
+
+/// Níveis ligam e desligam a chamada inteira; um ramo mal fechado derruba o programa mais tarde.
+#[test]
+fn ligar_e_desligar_muitas_vezes_fecha_limpo() {
+    gst::init().unwrap();
+    let falhas = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let conta = falhas.clone();
+    gst::glib::log_set_default_handler(move |dominio, grau, texto| {
+        if matches!(grau, gst::glib::LogLevel::Error | gst::glib::LogLevel::Critical) {
+            eprintln!("{dominio:?}: {texto}");
+            conta.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let escada = prova::niveis::escada(por_nome("1080p60").unwrap(), false);
+    for vez in 0..12 {
+        let c = Codificador::novo(Fonte::Teste, &escada, Hub::novo(escada.len())).unwrap();
+        for passo in 0..6 {
+            (0..escada.len()).for_each(|n| c.ativar(n, (passo + n) % 2 == 0).unwrap());
+            std::thread::sleep(Duration::from_millis(20 + 7 * vez));
+        }
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(falhas.load(std::sync::atomic::Ordering::SeqCst), 0);
+}

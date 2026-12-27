@@ -282,6 +282,8 @@ impl Dentro {
             }
             let pipeline = pipeline.clone();
             std::thread::spawn(move || {
+                // Travado, o pipeline não o religa no meio do caminho.
+                bin.set_locked_state(true);
                 let _ = bin.set_state(gst::State::Null);
                 if let Some(p) = pipeline.upgrade() {
                     let _ = p.remove(&bin);

@@ -11,7 +11,8 @@ use crate::{
 };
 use anyhow::Result;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
+    net::IpAddr,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering::Relaxed},
@@ -26,6 +27,8 @@ use tokio::{
 
 /// Tempos do site: ofertas espaçadas para não abrir trinta conexões no mesmo instante.
 const ENTRE_OFERTAS: Duration = Duration::from_millis(150);
+/// De quanto em quanto tempo conferir se o computador trocou de rede.
+const ENDERECOS: Duration = Duration::from_millis(500);
 const AMOSTRA: Duration = Duration::from_secs(1);
 const REFAZER_MIN: Duration = Duration::from_secs(2);
 const REFAZER_MAX: Duration = Duration::from_secs(30);
@@ -71,6 +74,7 @@ impl Transmissao {
             codificador: codificador.clone(),
             pessoas: BTreeMap::new(),
             ultima_oferta: None,
+            enderecos: (Instant::now(), enderecos()),
             vivos: vivos.clone(),
         };
         let tarefa = tokio::spawn(async move {
@@ -118,9 +122,7 @@ struct Aberta {
     /// O que já foi pedido ao envio. Vazio até a conexão ficar de pé.
     aplicado: Option<Decisao>,
     amostra: Instant,
-    enviados: u64,
     pedidos: u64,
-    /// O limite medido, quando o envio está perto dele.
     banda: Option<u32>,
 }
 
@@ -146,6 +148,7 @@ struct Sala {
     codificador: Arc<Codificador>,
     pessoas: BTreeMap<String, Quem>,
     ultima_oferta: Option<Instant>,
+    enderecos: (Instant, HashSet<IpAddr>),
     vivos: Arc<AtomicUsize>,
 }
 
@@ -216,9 +219,29 @@ impl Sala {
         }
     }
 
+    /// Refaz na hora as conexões presas a um endereço que sumiu: sozinhas, levariam 30 s para notar.
+    fn trocou_de_rede(&mut self, agora: Instant) {
+        if agora < self.enderecos.0 + ENDERECOS {
+            return;
+        }
+        let antes = std::mem::replace(&mut self.enderecos, (agora, enderecos())).1;
+        let sumiram: HashSet<_> = antes.difference(&self.enderecos.1).collect();
+        if sumiram.is_empty() {
+            return;
+        }
+        for q in self.pessoas.values_mut() {
+            if let Vez::Aberta(a) = &q.vez
+                && a.e.endereco().is_none_or(|e| sumiram.contains(&e))
+            {
+                q.vez = Vez::Fila(agora);
+            }
+        }
+    }
+
     /// Leva cada pessoa ao estado certo e codifica só os níveis em uso.
     fn acertar(&mut self) -> Result<()> {
         let agora = Instant::now();
+        self.trocou_de_rede(agora);
         for (id, q) in &mut self.pessoas {
             match &mut q.vez {
                 Vez::Aberta(a) => match a.e.estado() {
@@ -238,7 +261,6 @@ impl Sala {
                         desde: agora,
                         aplicado: None,
                         amostra: agora,
-                        enviados: 0,
                         pedidos: 0,
                         banda: None,
                     });
@@ -261,6 +283,10 @@ impl Sala {
     }
 }
 
+fn enderecos() -> HashSet<IpAddr> {
+    if_addrs::get_if_addrs().unwrap_or_default().into_iter().filter(|i| !i.is_loopback()).map(|i| i.ip()).collect()
+}
+
 impl Aberta {
     /// Mede a conexão e aplica o que a pessoa deve receber agora.
     fn cuidar(&mut self, ad: &mut Adaptacao, agora: Instant) {
@@ -268,14 +294,10 @@ impl Aberta {
             ad.conectou(agora.into_std());
             (self.amostra, self.pedidos) = (agora, self.e.pedidos_de_imagem());
         } else if agora >= self.amostra + AMOSTRA {
-            let (enviados, pedidos) = (self.e.enviados(), self.e.pedidos_de_imagem());
-            let ms = (agora - self.amostra).as_millis() as u64;
-            let kbps = (enviados - self.enviados) * 8 / ms;
-            let banda = self.e.banda_kbps();
-            // Com pouca coisa para enviar, a estimativa encolhe junto e não diz nada sobre a rede.
-            self.banda = (kbps * 10 >= banda as u64 * 8).then_some(banda);
+            let pedidos = self.e.pedidos_de_imagem();
+            self.banda = Some(self.e.banda_kbps());
             ad.amostra(agora.into_std(), self.banda, pedidos > self.pedidos);
-            (self.amostra, self.enviados, self.pedidos) = (agora, enviados, pedidos);
+            (self.amostra, self.pedidos) = (agora, pedidos);
         }
         let d = ad.decisao();
         if self.aplicado != Some(d) {
@@ -287,7 +309,7 @@ impl Aberta {
 }
 
 impl Quem {
-    /// O limite medido desta pessoa, se ela recebe este nível agora.
+    /// A banda desta pessoa, se ela recebe este nível agora.
     fn banda_em(&self, nivel: usize) -> Option<Option<u32>> {
         let Vez::Aberta(a) = &self.vez else { return None };
         a.aplicado.filter(|d| d.nivel == nivel && !d.pausado).map(|_| a.banda)

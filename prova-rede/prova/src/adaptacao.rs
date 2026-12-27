@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 const CARENCIA: Duration = Duration::from_secs(8);
 const PERDENDO: Duration = Duration::from_secs(4);
 const PERDENDO_TEXTO: Duration = Duration::from_secs(8);
+/// Medições seguidas abaixo da metade do necessário, sem sinal de melhora.
+const SEM_BANDA: u32 = 3;
 /// Sem pedido de imagem por este tempo, a perda acabou.
 const LIMPO: Duration = Duration::from_secs(3);
 /// Toda troca de nível faz o navegador pedir uma imagem; isso não é perda.
@@ -32,6 +34,8 @@ pub struct Adaptacao {
     /// Primeiro e último pedido de imagem da perda em curso.
     perda: Option<(Instant, Instant)>,
     folga: Option<Instant>,
+    /// Quantas medições ruins seguidas, e a última delas.
+    curta: (u32, u32),
     espera: Duration,
     subiu: Option<Instant>,
     trocou: Option<Instant>,
@@ -48,6 +52,7 @@ impl Adaptacao {
             limite: 0,
             perda: None,
             folga: None,
+            curta: (0, 0),
             espera: SUBIR,
             subiu: None,
             trocou: None,
@@ -70,18 +75,16 @@ impl Adaptacao {
         Decisao { nivel: self.pedido.max(self.limite), pausado: self.parado }
     }
 
-    /// Uma vez por segundo. `banda_kbps` é `None` quando nada indica que a conexão esteja no limite;
-    /// `perdeu` diz se chegou pedido de imagem desde a última.
+    /// Uma vez por segundo. `banda_kbps` é a estimativa, se houver; `perdeu` diz se chegou pedido de
+    /// imagem desde a última.
     pub fn amostra(&mut self, agora: Instant, banda_kbps: Option<u32>, perdeu: bool) -> Decisao {
         if self.parado {
             (self.perda, self.folga) = (None, None);
             return self.decisao();
         }
-        if agora.duration_since(self.inicio) < CARENCIA {
-            return self.decisao();
-        }
         let acomodando = self.trocou.is_some_and(|t| agora.duration_since(t) < ACOMODAR);
-        if perdeu && !acomodando {
+        let cedo = agora.duration_since(self.inicio) < CARENCIA;
+        if perdeu && !acomodando && !cedo {
             let desde = self.perda.map_or(agora, |(d, _)| d);
             self.perda = Some((desde, agora));
         } else if self.perda.is_some_and(|(_, u)| agora.duration_since(u) >= LIMPO) {
@@ -91,24 +94,27 @@ impl Adaptacao {
         let nivel = self.decisao().nivel;
         let limite_tempo = if self.texto { PERDENDO_TEXTO } else { PERDENDO };
         let perdendo = perdeu && self.perda.is_some_and(|(d, _)| agora.duration_since(d) >= limite_tempo);
-        let sem_banda = banda_kbps.filter(|b| *b < self.escada[nivel].kbps / 2);
-        if perdendo || sem_banda.is_some() {
-            self.descer(nivel, sem_banda, agora);
-        } else if self.perda.is_some() || banda_kbps.is_some_and(|b| b < self.escada[nivel].kbps) {
+        self.curta = match banda_kbps {
+            Some(b) if b < self.escada[nivel].kbps / 2 && (self.curta.0 == 0 || b <= self.curta.1) => (self.curta.0 + 1, b),
+            Some(b) if b < self.escada[nivel].kbps / 2 => (1, b),
+            _ => (0, 0),
+        };
+        if perdendo || self.curta.0 >= SEM_BANDA {
+            self.descer(nivel, banda_kbps, agora);
+        } else if self.limite == 0
+            || self.perda.is_some()
+            || banda_kbps.is_some_and(|b| !cabe(self.escada[self.limite - 1], b))
+        {
             self.folga = None;
-        } else {
-            let desde = *self.folga.get_or_insert(agora);
-            let da = self.limite > 0 && banda_kbps.is_none_or(|b| cabe(self.escada[self.limite - 1], b));
-            if da && agora.duration_since(desde) >= self.espera {
-                self.limite -= 1;
-                (self.subiu, self.trocou, self.folga) = (Some(agora), Some(agora), None);
-            }
+        } else if agora.duration_since(*self.folga.get_or_insert(agora)) >= self.espera {
+            self.limite -= 1;
+            (self.subiu, self.trocou, self.folga) = (Some(agora), Some(agora), None);
         }
         self.decisao()
     }
 
     fn descer(&mut self, nivel: usize, banda: Option<u32>, agora: Instant) {
-        (self.perda, self.folga) = (None, None);
+        (self.perda, self.folga, self.curta) = (None, None, (0, 0));
         let novo = match banda {
             Some(b) => (nivel + 1..self.escada.len()).find(|i| cabe(self.escada[*i], b)).unwrap_or(self.escada.len() - 1),
             None => nivel + 1,
@@ -194,7 +200,6 @@ mod testes {
     #[test]
     fn nao_desce_nos_primeiros_8_s() {
         assert_eq!(Cena::nova(false).passa(7, None, true), 0);
-        assert_eq!(Cena::nova(false).passa(7, Some(100), true), 0);
     }
 
     #[test]
@@ -229,14 +234,21 @@ mod testes {
     }
 
     #[test]
-    fn desce_na_hora_com_banda_abaixo_da_metade() {
+    fn desce_em_3_s_com_banda_abaixo_da_metade() {
+        // Vale desde o começo: insistir seriam 10 s de imagem travada para quem tem internet ruim.
         let mut c = Cena::nova(false);
-        assert_eq!(c.passa(20, Some(2600), false), 0);
+        assert_eq!(c.passa(2, Some(2400), false), 0);
         assert_eq!(c.passa(1, Some(2400), false), 1);
-        // Vai direto ao que cabe, sem passar pelo do meio.
+        assert_eq!(Cena::nova(false).passa(30, Some(2600), false), 0);
+        assert_eq!(Cena::nova(false).passa(3, Some(1200), false), 2, "vai direto ao que cabe");
+    }
+
+    #[test]
+    fn banda_baixa_que_esta_crescendo_nao_desce() {
         let mut c = Cena::nova(false);
-        c.passa(20, None, false);
-        assert_eq!(c.passa(1, Some(1200), false), 2);
+        for b in (1000..5000).step_by(150) {
+            assert_eq!(c.passa(1, Some(b), false), 0, "{b} kbps");
+        }
     }
 
     #[test]
@@ -252,9 +264,9 @@ mod testes {
     fn nao_tenta_subir_ao_que_a_banda_nao_aguenta() {
         let mut c = Cena::nova(false);
         c.passa(20, None, false);
-        assert_eq!(c.passa(1, Some(1400), false), 2);
+        assert_eq!(c.passa(3, Some(1400), false), 2);
         assert_eq!(c.passa(120, Some(1400), false), 2, "720p precisa de 1500, e 1400 com folga dá 1190");
-        assert_eq!(c.passa(17, Some(2200), false), 1);
+        assert_eq!(c.passa(17, Some(2000), false), 1);
     }
 
     #[test]

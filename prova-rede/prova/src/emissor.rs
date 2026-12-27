@@ -14,9 +14,12 @@ use gstreamer_rtp::prelude::*;
 use gstreamer_sdp as gst_sdp;
 use gstreamer_video as gst_video;
 use gstreamer_webrtc as gst_webrtc;
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed},
+use std::{
+    net::IpAddr,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed},
+    },
 };
 use tokio::{sync::watch, task::JoinHandle};
 
@@ -25,6 +28,7 @@ const TWCC: &str = "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-
 /// Começa alto: os bits seguem o mais fraco do nível, e um palpite baixo para quem acabou de
 /// chegar pioraria a imagem de todos.
 const BANDA_INICIAL: u32 = 8_000;
+const REENVIO_MS: u32 = 500;
 const BANDA_MAX: u32 = 20_000;
 
 #[derive(Clone, Default)]
@@ -56,7 +60,6 @@ pub struct Emissor {
     estado: watch::Receiver<Estado>,
     video: Option<Arc<Assinatura>>,
     pedidos: Arc<AtomicU64>,
-    enviados: Arc<AtomicU64>,
     banda: Arc<AtomicU32>,
     tarefas: Vec<JoinHandle<()>>,
 }
@@ -88,11 +91,12 @@ impl Emissor {
             webrtc.set_property_from_str("ice-transport-policy", "relay");
         }
         let banda = medir_banda(&webrtc);
+        esquecer_o_velho(&webrtc);
         pipeline.add(&webrtc)?;
 
         let (muda, estado) = watch::channel(Estado::Conectando);
         let mut tarefas = vec![];
-        let (pedidos, enviados) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let pedidos = Arc::new(AtomicU64::new(0));
         let conjunto = format!("golive-{canal}");
         let video = video.map(Arc::new);
         if let Some(a) = &video {
@@ -123,7 +127,7 @@ impl Emissor {
                 }
                 gst::PadProbeReturn::Ok
             });
-            tarefas.push(tokio::spawn(alimentar(a.clone(), entrada, enviados.clone())));
+            tarefas.push(tokio::spawn(alimentar(a.clone(), entrada)));
         }
         if let Some(a) = audio {
             let ssrc: u32 = rand::random();
@@ -166,7 +170,7 @@ impl Emissor {
             None
         });
         pipeline.set_state(gst::State::Playing)?;
-        Ok(Self { pipeline, webrtc, remoto: Default::default(), estado, video, pedidos, enviados, banda, tarefas })
+        Ok(Self { pipeline, webrtc, remoto: Default::default(), estado, video, pedidos, banda, tarefas })
     }
 
     /// Resposta ou candidato vindo de quem assiste.
@@ -220,12 +224,17 @@ impl Emissor {
         }
     }
 
-    /// Bytes de vídeo entregues para envio até agora.
-    pub fn enviados(&self) -> u64 {
-        self.enviados.load(Relaxed)
+    /// O endereço deste computador que a conexão usa agora.
+    pub fn endereco(&self) -> Option<IpAddr> {
+        let t = self.webrtc.static_pad("sink_0")?.property::<Option<gst_webrtc::WebRTCRTPTransceiver>>("transceiver")?;
+        let par = t.sender()?.transport()?.transport()?.selected_candidate_pair()?;
+        let c = par.local()?.stats()?;
+        // Fora da rede local, o endereço do candidato é o público; o daqui vem como relacionado.
+        let daqui = if c.type_() == Some("host") { c.ipaddr() } else { c.related_address() };
+        daqui?.parse().ok()
     }
 
-    /// Quanto a conexão parece aguentar. Só vale como limite se o envio estiver perto disso.
+    /// Quanto a conexão parece aguentar.
     pub fn banda_kbps(&self) -> u32 {
         self.banda.load(Relaxed)
     }
@@ -278,14 +287,13 @@ fn trilha(
 
 /// Um primeiro quadro diz ao `webrtcbin` o que será enviado; o resto só vai com a conexão de pé,
 /// para ninguém começar por um acúmulo de imagens velhas.
-async fn alimentar(a: Arc<Assinatura>, entrada: gst_app::AppSrc, enviados: Arc<AtomicU64>) {
+async fn alimentar(a: Arc<Assinatura>, entrada: gst_app::AppSrc) {
     let fila = a.receber();
     let Ok(q) = fila.recv_async().await else { return };
     let _ = entrada.push_buffer(q.dados);
     a.pausar(true);
     while fila.try_recv().is_ok() {}
     while let Ok(q) = fila.recv_async().await {
-        enviados.fetch_add(q.dados.size() as u64, Relaxed);
         if entrada.push_buffer(q.dados).is_err() {
             return;
         }
@@ -310,6 +318,18 @@ async fn tocar(a: Assinatura, entrada: gst_app::AppSrc, mut estado: watch::Recei
         if entrada.push_buffer(q.dados).is_err() {
             return;
         }
+    }
+}
+
+/// O padrão guarda 500 pacotes para reenvio. Com a rede entupida, isso são segundos de imagem que
+/// ninguém vai usar, disputando espaço com a nova.
+fn esquecer_o_velho(webrtc: &gst::Element) {
+    if let Some(b) = webrtc.downcast_ref::<gst::Bin>() {
+        b.connect_deep_element_added(|_, _, e| {
+            if e.factory().is_some_and(|f| f.name() == "rtprtxsend") {
+                e.set_property("max-size-time", REENVIO_MS);
+            }
+        });
     }
 }
 
