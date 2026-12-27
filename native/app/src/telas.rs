@@ -728,7 +728,7 @@ impl Janela {
             .shadow(sombra(&c))
             .child({
                 let mic = self.g.mic_ao_entrar;
-                linha().justify_between().gap(px(10.)).child(titulo("Entrar em uma sala")).child(
+                linha().flex_wrap().justify_between().gap(px(10.)).child(titulo("Entrar em uma sala")).child(
                     linha()
                         .id("mic-entrar")
                         .h(px(38.))
@@ -741,7 +741,7 @@ impl Janela {
                         .bg(if mic { c.destaque_leve } else { c.ficha })
                         .text_color(if mic { c.destaque_texto } else { c.suave })
                         .child(icone(if mic { "mic" } else { "mic-mudo" }, if mic { c.destaque_texto } else { c.suave }))
-                        .child(if mic { "Entrar com o microfone ligado" } else { "Entrar com o microfone desligado" })
+                        .child(if mic { "Microfone ligado" } else { "Microfone desligado" })
                         .on_click(cx.listener(|j, _, _, cx| j.trocar_mic_ao_entrar(cx))),
                 )
             })
