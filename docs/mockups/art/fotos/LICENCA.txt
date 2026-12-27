@@ -1,0 +1,20 @@
+Fotos do Unsplash, usadas so no mockup (nao vao no app).
+Licenca: https://unsplash.com/license - uso gratuito, inclusive comercial; credito nao obrigatorio.
+Os nomes no mockup sao ficticios e nao identificam quem aparece nas fotos.
+
+lia.jpg  https://images.unsplash.com/photo-1494790108377-be9c29b29330
+caio.jpg  https://images.unsplash.com/photo-1500648767791-00dcc994a43e
+rafa.jpg  https://images.unsplash.com/photo-1539571696357-5a69c17a67c6
+marina.jpg  https://images.unsplash.com/photo-1531123897727-8f129e1688ce
+teo.jpg  https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d
+nina.jpg  https://images.unsplash.com/photo-1438761681033-6461ffad8d80
+ze.jpg  https://images.unsplash.com/photo-1543466835-00a7907e9de1
+eu.jpg  https://images.unsplash.com/photo-1492562080023-ab3db95bfbce
+x1.jpg  https://images.unsplash.com/photo-1544005313-94ddf0286df2
+x2.jpg  https://images.unsplash.com/photo-1514888286974-6c03e2ca1dba
+x3.jpg  https://images.unsplash.com/photo-1534528741775-53994a69daeb
+x4.jpg  https://images.unsplash.com/photo-1506905925346-21bda4d32df4
+x5.jpg  https://images.unsplash.com/photo-1517841905240-472988babdf9
+x6.jpg  https://images.unsplash.com/photo-1472099645785-5658abf4ff4e
+x7.jpg  https://images.unsplash.com/photo-1524504388940-b1c1722653e1
+x8.jpg  https://images.unsplash.com/photo-1552058544-f2b08422138a
