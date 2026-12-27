@@ -1,6 +1,11 @@
 [workspace]
 members = ["app", "captcha", "motor"]
 resolver = "3"
+exclude = ["terceiros"]
 
 [profile.release]
 debug = 1
+
+# Quando o driver de vídeo reinicia no Windows, o original fecha o programa. Ver terceiros/gpui_renderer_d3d11/LEIAME.md.
+[patch.crates-io]
+gpui_renderer_d3d11 = { path = "terceiros/gpui_renderer_d3d11" }

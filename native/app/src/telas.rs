@@ -4,19 +4,21 @@ use crate::{
     arte::{bicho, fundo},
     campo::Campo,
     cores::{self, Cores, degrade},
-    guardado::{Envio, PRONTAS, Recente, SomDaTela},
+    atualizar::Versao,
+    guardado::{self, Envio, PRONTAS, Recente, SomDaTela},
     janela::{Chamada, Dialogo, Janela, ORIGINAL, Pagina, SITE, Salas, Video, agora},
+    perfil::Editando,
     sala::{Conexao, EU, PAUSA, Pausa, Pedido},
     sons::Som,
 };
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, BoxShadow, ClickEvent, Context, Decorations, Div, Entity, FontWeight,
-    Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ObjectFit, ParentElement, Render, ResizeEdge,
+    Animation, AnimationExt, AnyElement, App, Bounds, BoxShadow, ClickEvent, Context, Decorations, Div, Entity, FontWeight,
+    Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement, Pixels, Render, RenderImage, ResizeEdge,
     SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage, Window, canvas, div, hsla,
     img, point, prelude::FluentBuilder, px, relative, svg,
 };
 use motor::{links, proto::Pessoa};
-use std::{collections::HashSet, time::Duration};
+use std::{cell::Cell, collections::HashSet, rc::Rc, sync::Arc, time::Duration};
 
 const LATERAL: f32 = 248.;
 const COLUNA: f32 = 236.;
@@ -127,6 +129,49 @@ fn retrato(nome: &str, lado: f32, c: &Cores) -> Div {
         .rounded(px(lado * 0.33))
         .bg([c.destaque_leve, c.mata.opacity(0.26), c.noite.opacity(0.24)][fundo(nome)])
         .child(img(bicho(nome)).size_full().object_fit(ObjectFit::Contain))
+}
+
+/// A foto da pessoa; sem ela, o bicho do nome.
+fn rosto(foto: Option<Arc<RenderImage>>, nome: &str, lado: f32, c: &Cores) -> Div {
+    let Some(f) = foto else { return retrato(nome, lado, c) };
+    let canto = px(lado * 0.33);
+    div()
+        .size(px(lado))
+        .flex_none()
+        .rounded(canto)
+        .overflow_hidden()
+        .bg(c.ficha)
+        .child(img(f).size_full().rounded(canto).object_fit(ObjectFit::Cover))
+}
+
+/// Uma régua de arrastar, de 0 a 1.
+fn regua(id: SharedString, v: f32, c: &Cores, cx: &mut Cx, muda: impl Fn(&mut Janela, f32, &mut Cx) + 'static) -> Stateful<Div> {
+    let onde: Rc<Cell<Bounds<Pixels>>> = Rc::default();
+    let (muda, mede) = (Rc::new(muda), onde.clone());
+    let em = move |x: Pixels, onde: Bounds<Pixels>| ((x - onde.left()) / onde.size.width.max(px(1.))).clamp(0., 1.);
+    let (m1, o1, m2, o2) = (muda.clone(), onde.clone(), muda, onde);
+    linha()
+        .id(id)
+        .relative()
+        .flex_1()
+        .min_w_0()
+        .h(px(28.))
+        .cursor_pointer()
+        .child(canvas(move |b, _, _| mede.set(b), |_, _, _, _| {}).absolute().size_full())
+        .child(
+            div()
+                .w_full()
+                .h(px(8.))
+                .rounded_full()
+                .bg(c.borda)
+                .child(div().h_full().w(relative(v.clamp(0., 1.))).rounded_full().bg(c.destaque)),
+        )
+        .on_mouse_down(MouseButton::Left, cx.listener(move |j, e: &MouseDownEvent, _, cx| m1(j, em(e.position.x, o1.get()), cx)))
+        .on_mouse_move(cx.listener(move |j, e: &MouseMoveEvent, _, cx| {
+            if e.pressed_button == Some(MouseButton::Left) {
+                m2(j, em(e.position.x, o2.get()), cx)
+            }
+        }))
 }
 
 fn caixa(campo: &Entity<Campo>, c: &Cores) -> Div {
@@ -434,7 +479,41 @@ impl Janela {
                         recentes.into_iter().enumerate().map(|(i, r)| self.atalho(("rec", i), r.sala, false, cx)),
                     ),
             )
+            .children(self.cartao_da_versao(cx))
             .child(self.cartao_da_pessoa(cx))
+    }
+
+    /// Só aparece com uma versão nova pronta.
+    fn cartao_da_versao(&self, cx: &mut Cx) -> Option<impl IntoElement + use<>> {
+        let c = self.cores;
+        let (v, acao) = match &self.versao {
+            Versao::Pronta(v) => (v, "Reiniciar agora"),
+            Versao::AMao(v) => (v, "Baixar"),
+            _ => return None,
+        };
+        let a_mao = matches!(self.versao, Versao::AMao(_));
+        Some(
+            linha()
+                .id("versao-nova")
+                .p(px(10.))
+                .gap(px(10.))
+                .mt(px(8.))
+                .flex_none()
+                .rounded(px(16.))
+                .bg(c.destaque_leve)
+                .cursor_pointer()
+                .child(icone("baixar", c.destaque_texto))
+                .child(
+                    coluna()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().truncate().font_weight(FontWeight::SEMIBOLD).child(format!("Versão {v}")))
+                        .child(div().text_size(px(12.)).text_color(c.destaque_texto).child(acao)),
+                )
+                .on_click(cx.listener(move |j, _, _, cx| {
+                    if a_mao { crate::pacote::abrir(motor::atualiza::PAGINA, cx) } else { j.reiniciar(cx) }
+                })),
+        )
     }
 
     fn atalho(&self, id: (&'static str, usize), sala: String, fav: bool, cx: &mut Cx) -> impl IntoElement + use<> {
@@ -486,7 +565,7 @@ impl Janela {
             .flex_none()
             .rounded(px(16.))
             .bg(c.ficha)
-            .child(retrato(&nome, 36., &c))
+            .child(rosto(self.minha_foto(), &nome, 36., &c))
             .child(
                 coluna()
                     .id("eu")
@@ -819,13 +898,17 @@ impl Janela {
         let conta = match &self.conta {
             Some(conta) => linha()
                 .gap(px(12.))
-                .child(retrato(&conta.nome, 42., &c))
+                .child(rosto(self.minha_foto(), &conta.nome, 42., &c))
                 .child(
                     coluna()
                         .flex_1()
                         .min_w_0()
                         .child(div().truncate().font_weight(FontWeight::SEMIBOLD).child(conta.nome.clone()))
                         .child(div().text_size(px(13.)).text_color(c.fraca).child("Seu nome nas salas vem da conta.")),
+                )
+                .child(
+                    botao("editar-perfil", "Editar perfil", true, &c)
+                        .on_click(cx.listener(|j, _, _, cx| j.editar_perfil(cx))),
                 )
                 .child(
                     botao("sair-conta", "Sair da conta", false, &c)
@@ -904,8 +987,34 @@ impl Janela {
                                 div()
                                     .text_color(c.fraca)
                                     .child(concat!("Versão ", env!("CARGO_PKG_VERSION"))),
-                            ),
-                    ),
+                            )
+                            .child(div().flex_1())
+                            .when(self.jeito.is_some(), |d| {
+                                let (texto, botao_) = match &self.versao {
+                                    Versao::Atual => (String::new(), Some("Procurar versão nova")),
+                                    Versao::Procurando => ("Procurando".into(), None),
+                                    Versao::Baixando(v) => (format!("Baixando a versão {v}"), None),
+                                    Versao::Pronta(v) => (format!("Versão {v} pronta"), Some("Reiniciar agora")),
+                                    Versao::AMao(v) => (format!("Saiu a versão {v}"), Some("Baixar")),
+                                    Versao::Falhou => ("Não consegui procurar agora".into(), Some("Tentar de novo")),
+                                };
+                                d.child(div().text_color(c.fraca).child(texto)).children(botao_.map(|b| {
+                                    botao("versao", b, false, &c).on_click(cx.listener(|j, _, _, cx| match j.versao {
+                                        Versao::Pronta(_) => j.reiniciar(cx),
+                                        Versao::AMao(_) => crate::pacote::abrir(motor::atualiza::PAGINA, cx),
+                                        _ => j.procurar_versao(cx),
+                                    }))
+                                }))
+                            }),
+                    )
+                    .when(self.jeito.is_some(), |d| {
+                        d.child(opcao(
+                            "Atualizar sozinho",
+                            "Baixa a versão nova fora das chamadas e troca quando você fecha o app.",
+                            chave("ch-atualizar", self.g.atualizar, &c)
+                                .on_click(cx.listener(|j, _, _, cx| j.trocar_atualizar(cx))),
+                        ))
+                    }),
             )
             .into_any_element()
     }
@@ -989,6 +1098,7 @@ struct Lugar {
     id: String,
     canal: &'static str,
     nome: String,
+    foto: Option<String>,
     mic: bool,
     fala: bool,
     eu: bool,
@@ -998,6 +1108,51 @@ impl Lugar {
     fn imagem(&self) -> bool {
         self.canal != "mic"
     }
+
+    /// Mostra a pessoa, e não algo que ela está passando.
+    fn rosto(&self) -> bool {
+        matches!(self.canal, "mic" | "camera")
+    }
+
+    /// De qual canal vem o som deste quadro. Câmera extra não tem som.
+    fn som(&self) -> Option<&'static str> {
+        match self.canal {
+            "mic" | "camera" => Some("mic"),
+            c if c.starts_with("camera") => None,
+            c => Some(c),
+        }
+    }
+
+    fn rotulo(&self) -> String {
+        if self.eu {
+            return if self.canal == "screen" { "Sua tela" } else { "Você" }.into();
+        }
+        match nome_do_canal(self.canal) {
+            Some(n) => format!("{n} de {}", self.nome),
+            None => self.nome.clone(),
+        }
+    }
+}
+
+/// "Tela 2", "Câmera 3", "Arquivo". Vazio para a própria pessoa.
+fn nome_do_canal(canal: &str) -> Option<String> {
+    let n = canal.trim_start_matches(|c: char| c.is_ascii_alphabetic());
+    let nome = match canal.trim_end_matches(|c: char| c.is_ascii_digit()) {
+        "screen" => "Tela",
+        "camera" if !n.is_empty() => "Câmera",
+        "file" => "Arquivo",
+        _ => return None,
+    };
+    Some(if n.is_empty() || canal == "file1" { nome.into() } else { format!("{nome} {n}") })
+}
+
+/// Quantas colunas deixam os quadros maiores nesta área.
+fn colunas_para(n: usize, largura: f32, altura: f32) -> usize {
+    let lado = |cols: usize| {
+        let linhas = n.div_ceil(cols) as f32;
+        (largura / cols as f32 / 16.).min(altura / linhas / 9.)
+    };
+    (1..=n.clamp(1, 6)).max_by(|a, b| lado(*a).total_cmp(&lado(*b)).then(b.cmp(a))).unwrap_or(1)
 }
 
 fn lugares(ch: &Chamada, eu: &str, previa: bool) -> Vec<Lugar> {
@@ -1006,12 +1161,13 @@ fn lugares(ch: &Chamada, eu: &str, previa: bool) -> Vec<Lugar> {
         id: p.id.clone(),
         canal,
         nome: p.name.clone(),
+        foto: p.foto.clone(),
         mic: p.mic,
-        fala: canal != "screen" && ch.falando.contains(&p.id),
+        fala: matches!(canal, "mic" | "camera") && ch.falando.contains(&p.id),
         eu: false,
     };
     // Quem mostra a tela se vê no começo, sem rolar: a própria tela ou, escondida, o quadro que a traz de volta.
-    let eu = |id: String, canal, mic| Lugar { id, canal, nome: eu.into(), mic, fala: false, eu: true };
+    let eu = |id: String, canal, mic| Lugar { id, canal, nome: eu.into(), foto: None, mic, fala: false, eu: true };
     let meu = eu(ch.eu.clone(), "mic", ch.mic);
     let (antes, depois) = match (ch.tela, previa) {
         (true, true) => (Some(eu(EU.into(), "screen", false)), Some(meu)),
@@ -1020,6 +1176,7 @@ fn lugares(ch: &Chamada, eu: &str, previa: bool) -> Vec<Lugar> {
     };
     l.extend(antes);
     l.extend(ch.pessoas.iter().filter(|p| p.screen).map(|p| de(p, "screen")));
+    l.extend(ch.extras.iter().filter_map(|(id, canal)| Some(de(ch.pessoas.iter().find(|p| p.id == *id)?, canal))));
     l.extend(ch.pessoas.iter().map(|p| de(p, if p.camera { "camera" } else { "mic" })));
     l.extend(depois);
     l
@@ -1031,12 +1188,18 @@ impl Janela {
         let nome = self.nome();
         let Some(ch) = &self.ch else { return div().into_any_element() };
         let entrou = !ch.eu.is_empty();
-        let todos = lugares(ch, &nome, self.g.previa);
+        let mut todos = lugares(ch, &nome, self.g.previa);
+        let ha_imagem = todos.iter().any(Lugar::imagem);
+        let ouvintes: Vec<Lugar> = if self.g.so_transmissoes && ha_imagem {
+            todos.extract_if(.., |l| !l.imagem()).collect()
+        } else {
+            vec![]
+        };
         let grande = ch
             .foco
             .as_ref()
             .and_then(|(id, canal)| todos.iter().position(|l| l.id == *id && l.canal == *canal))
-            .or_else(|| todos.iter().position(|l| l.canal == "screen" && (!l.eu || ch.pessoas.is_empty())).filter(|_| !ch.grade));
+            .or_else(|| todos.iter().position(|l| l.imagem() && !l.rosto() && (!l.eu || ch.pessoas.is_empty())).filter(|_| !ch.grade));
         let visiveis: HashSet<_> = todos
             .iter()
             .enumerate()
@@ -1069,8 +1232,41 @@ impl Janela {
                     .child(div().flex_1().min_w_0().h_full().child(palco))
                     .when(conversa, |d| d.child(self.conversa(cx))),
             )
-            .child(self.controles(&c, cx))
+            .when(!ouvintes.is_empty(), |d| d.child(self.faixa(ouvintes, cx)))
+            .child(self.controles(&c, ha_imagem, cx))
             .into_any_element()
+    }
+
+    /// Quem não está mostrando nada, em uma linha, quando a grade é só das transmissões.
+    fn faixa(&self, quem: Vec<Lugar>, cx: &mut Cx) -> impl IntoElement {
+        let c = self.cores;
+        linha().id("faixa").h(px(40.)).flex_none().gap(px(8.)).overflow_x_scroll().children(quem.into_iter().map(|l| {
+            let passa = c.destaque_leve;
+            let mudo = !l.eu && self.som_de(&l.id, "mic").vale() == 0.;
+            let foto = if l.eu { self.minha_foto() } else { self.foto(l.foto.as_deref()) };
+            let id = l.id.clone();
+            linha()
+                .id(SharedString::from(format!("f-{}", l.id)))
+                .h(px(38.))
+                .pl(px(5.))
+                .pr(px(12.))
+                .gap(px(8.))
+                .flex_none()
+                .rounded(px(12.))
+                .bg(c.ficha)
+                .border_2()
+                .border_color(if l.fala { hsla(0.4, 0.7, 0.45, 1.) } else { gpui::transparent_black() })
+                .child(rosto(foto, &l.nome, 28., &c))
+                .child(div().max_w(px(130.)).truncate().child(l.rotulo()))
+                .when(!l.mic, |d| d.child(icone("mic-mudo", c.fraca).size(px(14.))))
+                .when(mudo, |d| d.child(icone("surdo", c.perigo).size(px(14.))))
+                .when(!l.eu, |d| {
+                    d.cursor_pointer().hover(move |s| s.bg(passa)).on_click(cx.listener(move |j, _, _, cx| {
+                        j.dialogo = Some(Dialogo::Volume(id.clone()));
+                        cx.notify();
+                    }))
+                })
+        }))
     }
 
     fn topo(&self, cx: &mut Cx) -> impl IntoElement {
@@ -1171,14 +1367,15 @@ impl Janela {
 
     fn em_grade(&self, todos: Vec<Lugar>, window: &mut Window, cx: &mut Cx) -> AnyElement {
         let n = todos.len();
-        if n == 1 {
+        if n == 1 && !todos[0].imagem() {
             return self.sozinho(cx).into_any_element();
         }
-        let colunas = match n {
-            0..=4 => 2,
-            5..=9 => 3,
-            _ => 4,
-        };
+        // O que sobra da janela depois da lateral, da conversa, do topo e dos controles.
+        let janela = window.viewport_size();
+        let conversa = self.ch.as_ref().is_some_and(|c| c.conversa_aberta);
+        let largura = f32::from(janela.width) - if self.cheia { 0. } else { LATERAL + 80. + if conversa { 276. } else { 0. } };
+        let altura = f32::from(janela.height) - if self.cheia { 0. } else { 280. };
+        let colunas = colunas_para(n, largura.max(1.), altura.max(1.));
         let linhas: Vec<Vec<Lugar>> = todos.chunks(colunas).map(<[_]>::to_vec).collect();
         coluna()
             .id("grade")
@@ -1205,7 +1402,7 @@ impl Janela {
             .gap(px(10.))
             .rounded(px(14.))
             .bg(c.mata.opacity(0.16))
-            .child(retrato(&self.nome(), 120., &c))
+            .child(rosto(self.minha_foto(), &self.nome(), 120., &c))
             .child(titulo("Só você por aqui").mt(px(8.)))
             .when(ch.tela, |d| {
                 d.child(
@@ -1231,13 +1428,10 @@ impl Janela {
         let video = self.videos.get(&(l.id.clone(), l.canal.to_owned())).cloned();
         let tom = [c.destaque, c.mata, c.noite][fundo(&l.nome)];
         let atras = if l.imagem() { gpui::black() } else { tom.opacity(0.22) };
-        let rotulo = match l.canal {
-            "screen" if l.eu => "Sua tela".into(),
-            "screen" => format!("Tela de {}", l.nome),
-            _ if l.eu => "Você".into(),
-            _ => l.nome.clone(),
-        };
-        let volume = ch.volumes.get(&l.id).copied().unwrap_or(1.);
+        let rotulo = l.rotulo();
+        let foto = if l.eu { self.minha_foto() } else { self.foto(l.foto.as_deref()) };
+        let som = l.som().filter(|_| !l.eu).map(|canal| (canal, self.som_de(&l.id, canal)));
+        let (id3, id4) = (l.id.clone(), l.id.clone());
         let (id, canal, id2) = (l.id.clone(), l.canal, l.id.clone());
         let chave = SharedString::from(format!("q-{}-{}", l.id, l.canal));
         let pede = self.canal();
@@ -1296,7 +1490,7 @@ impl Janela {
                     }))
             })
             .when(!l.imagem(), |d| {
-                d.child(retrato(&l.nome, if grande { 160. } else { 84. }, &c)).when(ch.tela && l.eu && !self.g.previa, |d| {
+                d.child(rosto(foto, &l.nome, if grande { 160. } else { 84. }, &c)).when(ch.tela && l.eu && !self.g.previa, |d| {
                     d.child(
                         div()
                             .id("previa-volta")
@@ -1320,7 +1514,7 @@ impl Janela {
                     .absolute()
                     .left(px(8.))
                     .bottom(px(8.))
-                    .max_w(relative(0.9))
+                    .max_w(relative(0.72))
                     .h(px(26.))
                     .px(px(10.))
                     .gap(px(6.))
@@ -1328,7 +1522,7 @@ impl Janela {
                     .bg(hsla(0., 0., 0., 0.68))
                     .text_color(gpui::white())
                     .text_size(px(13.))
-                    .when(l.canal != "screen", |d| {
+                    .when(l.rosto(), |d| {
                         d.child(
                             icone(if l.mic { "mic" } else { "mic-mudo" }, if l.mic { gpui::white() } else { hsla(0.02, 1., 0.75, 1.) })
                                 .size(px(14.)),
@@ -1343,9 +1537,9 @@ impl Janela {
                             }),
                         ))
                     })
-                    .when(!l.eu && (volume - 1.).abs() > 0.01, |d| {
-                        d.child(div().opacity(0.8).child(format!("{:.0}%", volume * 100.)))
-                    })
+                    .children(som.filter(|(_, s)| !s.mudo && (s.volume - 1.).abs() > 0.01).map(|(_, s)| {
+                        div().opacity(0.8).child(format!("{:.0}%", s.volume * 100.))
+                    }))
                     .when(!l.eu, |d| {
                         d.cursor_pointer().on_click(cx.listener(move |j, _, _, cx| {
                             cx.stop_propagation();
@@ -1354,12 +1548,42 @@ impl Janela {
                         }))
                     }),
             )
+            // O som deste quadro: um toque cala só ele, o outro botão do mouse abre o volume.
+            .children(som.map(|(canal, s)| {
+                let mudo = s.vale() == 0.;
+                linha()
+                    .id(SharedString::from(format!("{chave}-som")))
+                    .absolute()
+                    .right(px(8.))
+                    .bottom(px(8.))
+                    .h(px(26.))
+                    .px(px(7.))
+                    .gap(px(6.))
+                    .rounded(px(8.))
+                    .bg(if mudo { hsla(0.02, 0.75, 0.42, 0.95) } else { hsla(0., 0., 0., 0.68) })
+                    .text_color(gpui::white())
+                    .text_size(px(13.))
+                    .cursor_pointer()
+                    .hover(|s| s.opacity(0.85))
+                    .child(icone(if mudo { "surdo" } else { "som" }, gpui::white()).size(px(15.)))
+                    .when(mudo && grande, |d| d.child("Mudo para você"))
+                    .on_click(cx.listener(move |j, _, _, cx| {
+                        cx.stop_propagation();
+                        j.trocar_mudo(&id3, canal, cx)
+                    }))
+            }))
+            .when(!l.eu, |d| {
+                d.on_mouse_down(MouseButton::Right, cx.listener(move |j, _, _, cx| {
+                    j.dialogo = Some(Dialogo::Volume(id4.clone()));
+                    cx.notify();
+                }))
+            })
             .when(l.fala, |d| {
                 d.child(div().absolute().inset_0().rounded(px(14.)).border_2().border_color(hsla(0.4, 0.7, 0.45, 1.)))
             })
     }
 
-    fn controles(&self, c: &Cores, cx: &mut Cx) -> impl IntoElement {
+    fn controles(&self, c: &Cores, ha_imagem: bool, cx: &mut Cx) -> impl IntoElement {
         let ch = self.ch.as_ref().expect("em chamada");
         let (ficha, cheio) = (c.ficha, c.destaque.opacity(0.88));
         let b = |id: &'static str, icon: &'static str, nome: &'static str, cor: Hsla| {
@@ -1440,6 +1664,13 @@ impl Janela {
                     cx.notify();
                 },
             )))
+            .when(ha_imagem || self.g.so_transmissoes, |d| {
+                let so = self.g.so_transmissoes;
+                d.child(
+                    b("b-so", "so-telas", if so { "Ver todos" } else { "Só telas" }, if so { c.destaque_texto } else { c.suave })
+                        .on_click(cx.listener(|j, _, _, cx| j.trocar_so_transmissoes(cx))),
+                )
+            })
             .child(
                 b("b-conv", "conversa", "Conversa", if ch.conversa_aberta { c.destaque_texto } else { c.suave })
                     .relative()
@@ -1772,51 +2003,238 @@ impl Janela {
                         )
                     })),
             ),
-            Dialogo::Volume(id) => {
-                let ch = self.ch.as_ref()?;
-                let p = ch.pessoas.iter().find(|p| p.id == *id)?;
-                let v = ch.volumes.get(id).copied().unwrap_or(1.);
-                let passo = |nome: &'static str, icon, novo: f64, cx: &mut Cx| {
-                    let id = id.clone();
-                    botao_icone(nome, icon, c.tinta, &c)
-                        .bg(c.ficha)
-                        .on_click(cx.listener(move |j, _, _, cx| j.volume(&id, novo, cx)))
-                };
-                let id2 = id.clone();
+            Dialogo::Volume(id) => ("d-volume", self.volumes(id, cx)?),
+            Dialogo::Perfil(e) => ("d-perfil", self.perfil_aberto(e.as_ref(), window, cx)),
+            Dialogo::Queda { relato, sala } => {
+                let sala = sala.clone();
                 (
-                    "d-volume",
-                    base(&p.name)
-                        .child(texto("O volume muda só para você."))
+                    "d-queda",
+                    base("O app fechou sozinho da outra vez")
+                        .w(px(560.))
+                        .child(texto(
+                            "Isto ficou anotado neste computador e não foi enviado a ninguém. Se quiser ajudar a corrigir, copie e mande para quem cuida do app.",
+                        ))
                         .child(
-                            linha()
-                                .gap(px(14.))
-                                .child(passo("v-menos", "menos", v - 0.1, cx))
-                                .child(
-                                    div().flex_1().h(px(8.)).rounded_full().bg(c.borda).child(
-                                        div()
-                                            .h_full()
-                                            .w(relative((v / 2.) as f32))
-                                            .rounded_full()
-                                            .bg(c.destaque),
-                                    ),
-                                )
-                                .child(passo("v-mais", "mais", v + 0.1, cx))
-                                .child(div().w(px(48.)).text_right().child(format!("{:.0}%", v * 100.))),
+                            div()
+                                .id("relato")
+                                .max_h(px(200.))
+                                .p(px(12.))
+                                .rounded(px(12.))
+                                .bg(c.ficha)
+                                .overflow_y_scroll()
+                                .text_size(px(12.))
+                                .text_color(c.suave)
+                                .child(relato.clone()),
                         )
                         .child(
-                            pe().child(botao("v-mudo", if v > 0. { "Silenciar" } else { "Voltar a ouvir" }, false, &c).on_click(
-                                cx.listener(move |j, _, _, cx| j.volume(&id2, if v > 0. { 0. } else { 1. }, cx)),
-                            ))
+                            pe().child(
+                                botao("q-copiar", "Copiar relatório", false, &c)
+                                    .on_click(cx.listener(|j, _, _, cx| j.copiar_queda(cx))),
+                            )
+                            .child(div().flex_1())
                             .child(
-                                botao("v-ok", "Pronto", true, &c)
+                                botao("q-fechar", "Fechar", sala.is_none(), &c)
                                     .on_click(cx.listener(|j, _, w, cx| j.fechar(w, cx))),
-                            ),
+                            )
+                            .children(sala.map(|s| {
+                                botao("q-voltar", "Voltar para a sala", true, &c)
+                                    .on_click(cx.listener(move |j, _, _, cx| j.entrar(s.clone(), false, cx)))
+                            })),
                         ),
                 )
             }
             Dialogo::Mostrar => ("d-mostrar", self.mostrar_tela(window, cx)),
         };
         Some(self.sobre(id, dentro))
+    }
+
+    /// Voz, tela e arquivos de uma pessoa, cada um com o seu som.
+    fn volumes(&self, id: &str, cx: &mut Cx) -> Option<Div> {
+        const MAIOR: f64 = 3.;
+        let c = self.cores;
+        let ch = self.ch.as_ref()?;
+        let p = ch.pessoas.iter().find(|p| p.id == id)?;
+        let extras = ch.extras.iter().filter(|(de, c)| de == id && !c.starts_with("camera")).map(|(_, c)| *c);
+        let canais: Vec<&'static str> = ["mic"].into_iter().chain(p.screen.then_some("screen")).chain(extras).collect();
+        let linhas = canais.into_iter().map(|canal| {
+            let s = self.som_de(id, canal);
+            let (i1, i2) = (id.to_owned(), id.to_owned());
+            let mudo = s.vale() == 0.;
+            coluna()
+                .gap(px(2.))
+                .child(div().font_weight(FontWeight::MEDIUM).child(nome_do_canal(canal).unwrap_or_else(|| "Voz".into())))
+                .child(
+                    linha()
+                        .gap(px(12.))
+                        .child(
+                            botao_icone(
+                                SharedString::from(format!("v-mudo-{canal}")),
+                                if mudo { "surdo" } else { "som" },
+                                if mudo { c.perigo } else { c.tinta },
+                                &c,
+                            )
+                            .bg(c.ficha)
+                            .on_click(cx.listener(move |j, _, _, cx| j.trocar_mudo(&i1, canal, cx))),
+                        )
+                        .child(regua(
+                            format!("v-{canal}").into(),
+                            if mudo { 0. } else { (s.volume / MAIOR) as f32 },
+                            &c,
+                            cx,
+                            move |j, v, cx| {
+                                // De 5 em 5: perto do normal, para nele.
+                                let volume = (f64::from(v) * MAIOR * 20.).round() / 20.;
+                                let volume = if (volume - 1.).abs() < 0.06 { 1. } else { volume };
+                                j.mudar_som(&i2, canal, guardado::Som { volume, mudo: false }, cx)
+                            },
+                        ))
+                        .child(div().w(px(52.)).text_right().child(if mudo {
+                            "Mudo".to_owned()
+                        } else {
+                            format!("{:.0}%", s.volume * 100.)
+                        })),
+                )
+        });
+        Some(
+            coluna()
+                .w(px(440.))
+                .gap(px(14.))
+                .child(
+                    linha()
+                        .gap(px(12.))
+                        .child(rosto(self.foto(p.foto.as_deref()), &p.name, 42., &c))
+                        .child(titulo(p.name.clone()).min_w_0().truncate()),
+                )
+                .child(div().text_color(c.fraca).child(if p.conta.is_some() {
+                    "Muda só para você, e fica assim nas próximas chamadas."
+                } else {
+                    "Muda só para você."
+                }))
+                .children(linhas.collect::<Vec<_>>())
+                .child(linha().justify_end().child(botao("v-ok", "Pronto", true, &c).on_click(cx.listener(|j, _, w, cx| {
+                    j.gravar();
+                    j.fechar(w, cx)
+                })))),
+        )
+    }
+
+    fn perfil_aberto(&self, e: Option<&Editando>, window: &Window, cx: &mut Cx) -> Div {
+        let c = self.cores;
+        let base = coluna().w(px(560.)).gap(px(14.)).child(titulo("Seu perfil"));
+        let cancela = botao("cancelar", "Cancelar", false, &c).on_click(cx.listener(|j, _, w, cx| j.fechar(w, cx)));
+        let Some(e) = e else {
+            return base
+                .child(div().text_color(c.fraca).child("Buscando seu perfil no Go Live."))
+                .child(linha().justify_end().child(cancela));
+        };
+        let atual = match &e.foto {
+            Some(Some(f)) => e.minha.clone().or_else(|| self.foto(Some(f))),
+            Some(None) => None,
+            None => self.foto(e.antes.foto.as_deref()),
+        };
+        let campo = |nome: &'static str, campo| {
+            coluna()
+                .flex_1()
+                .min_w_0()
+                .gap(px(6.))
+                .child(div().text_size(px(13.)).text_color(c.suave).child(nome))
+                .child(caixa(campo, &c))
+        };
+        let escolhida = e.foto.as_ref().unwrap_or(&e.antes.foto).clone();
+        let fotos: Vec<_> = e
+            .fotos
+            .livres
+            .iter()
+            .chain(&e.fotos.galeria)
+            .enumerate()
+            .map(|(i, url)| {
+                let aqui = escolhida.as_ref() == Some(url);
+                let vai = url.clone();
+                div()
+                    .id(("foto", i))
+                    .p(px(3.))
+                    .rounded(px(20.))
+                    .border_2()
+                    .border_color(if aqui { c.destaque } else { gpui::transparent_black() })
+                    .cursor_pointer()
+                    .child(rosto(self.foto(Some(url)), url, 48., &c))
+                    .on_click(cx.listener(move |j, _, _, cx| j.escolher_foto(Some(vai.clone()), cx)))
+            })
+            .collect();
+        let altura = (f32::from(window.viewport_size().height) - 560.).clamp(70., 190.);
+        base.child(
+            linha()
+                .gap(px(16.))
+                .child(rosto(atual, &e.antes.nome, 84., &c))
+                .child(
+                    coluna()
+                        .flex_1()
+                        .gap(px(8.))
+                        .child(
+                            linha()
+                                .gap(px(8.))
+                                .when(e.fotos.envia, |d| {
+                                    d.child(
+                                        botao_vazio("foto-minha", false, &c)
+                                            .child(icone("imagem", c.destaque_texto))
+                                            .child("Escolher do computador")
+                                            .on_click(cx.listener(|j, _, _, cx| j.foto_do_computador(cx))),
+                                    )
+                                })
+                                .when(escolhida.is_some(), |d| {
+                                    d.child(
+                                        botao("sem-foto", "Tirar foto", false, &c)
+                                            .on_click(cx.listener(|j, _, _, cx| j.escolher_foto(None, cx))),
+                                    )
+                                }),
+                        )
+                        .when(!e.fotos.envia, |d| {
+                            d.child(
+                                div()
+                                    .text_size(px(13.))
+                                    .text_color(c.fraca)
+                                    .child("Escolha uma das fotos abaixo. Usar uma sua faz parte do Go Live Pro."),
+                            )
+                        }),
+                ),
+        )
+        .when(!fotos.is_empty(), |d| {
+            d.child(
+                div()
+                    .id("fotos")
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(4.))
+                    .max_h(px(altura))
+                    .overflow_y_scroll()
+                    .children(fotos),
+            )
+        })
+        .child(
+            linha()
+                .gap(px(12.))
+                .child(campo("Nome que aparece", &self.campos.apelido))
+                .child(campo("Usuário", &self.campos.usuario)),
+        )
+        .child(campo("Sobre você", &self.campos.bio))
+        .child(
+            div()
+                .text_size(px(13.))
+                .text_color(c.fraca)
+                .child("O usuário é o do seu login e só muda duas vezes por semana."),
+        )
+        .children(e.erro.clone().map(|e| div().text_color(c.perigo).child(e)))
+        .child(
+            linha()
+                .gap(px(8.))
+                .justify_end()
+                .child(cancela)
+                .child(
+                    botao("ok-perfil", if e.salvando { "Salvando" } else { "Salvar" }, true, &c)
+                        .when(e.salvando, |d| d.opacity(0.6))
+                        .on_click(cx.listener(|j, _, _, cx| j.salvar_perfil(cx))),
+                ),
+        )
     }
 
     fn mostrar_tela(&self, window: &Window, cx: &mut Cx) -> Div {
@@ -1826,6 +2244,7 @@ impl Janela {
         let telas = self.lista_de_telas(cx);
         let prontas = PRONTAS.iter().enumerate().map(|(i, p)| {
             let aqui = e.e(p);
+            let falta = p.plano().filter(|r| !self.tem(r)).is_some();
             coluna()
                 .id(("pronta", i))
                 .flex_1()
@@ -1841,12 +2260,12 @@ impl Janela {
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(if aqui { c.destaque_texto } else { c.tinta })
-                        .child(p.nome),
+                        .child(linha().gap(px(6.)).child(p.nome).when(falta, |d| d.child(pro(&c)))),
                 )
                 .child(div().text_size(px(12.)).text_color(c.fraca).child(p.para))
                 .on_click(cx.listener(move |j, _, _, cx| {
                     j.som(Som::Toque);
-                    j.envio(|e| e.usar(&PRONTAS[i]), cx)
+                    if falta { j.e_do_pro(cx) } else { j.envio(|e| e.usar(&PRONTAS[i]), cx) }
                 }))
         });
         let resumo = if PRONTAS.iter().any(|p| e.e(p)) {
@@ -1929,12 +2348,20 @@ impl Janela {
         let ajuste = |nome: &'static str| {
             linha().gap(px(6.)).child(div().w(px(150.)).flex_none().text_color(c.suave).child(nome))
         };
+        let plano = |id: &str, v: u32| match id.as_bytes()[0] {
+            b'a' => guardado::plano_da_altura(v),
+            b'f' => guardado::plano_dos_quadros(v),
+            b't' => guardado::plano_da_taxa(v * 1000),
+            _ => None,
+        };
         let ficha = |id: String, rotulo: String, aqui: bool, cx: &mut Cx, f: fn(&mut Envio, u32), v: u32| {
+            let falta = plano(&id, v).filter(|r| !self.tem(r)).is_some();
             botao(SharedString::from(id), rotulo, aqui, &c)
                 .h(px(32.))
                 .px(px(12.))
                 .text_size(px(13.))
-                .on_click(cx.listener(move |j, _, _, cx| j.envio(|e| f(e, v), cx)))
+                .when(falta, |d| d.child(pro(&c)))
+                .on_click(cx.listener(move |j, _, _, cx| if falta { j.e_do_pro(cx) } else { j.envio(|e| f(e, v), cx) }))
         };
         let alturas = [720, 1080, 1440, 2160].map(|v| {
             let nome = if v == 2160 { "4K".into() } else { format!("{v}p") };
@@ -1946,7 +2373,7 @@ impl Janela {
             .filter(|v| *v <= maior)
             .map(|v| ficha(format!("f{v}"), v.to_string(), e.fps == v, cx, |e, v| e.medida(e.altura, v), v))
             .collect::<Vec<_>>();
-        let taxas = [0, 3, 6, 10, 20].map(|v| {
+        let taxas = [0, 3, 6, 8, 16].map(|v| {
             let nome = if v == 0 { "Automático".into() } else { format!("{v} Mbps") };
             let aqui = e.kbps.unwrap_or(0) == v * 1000;
             ficha(format!("t{v}"), nome, aqui, cx, |e, v| e.kbps = (v > 0).then_some(v * 1000), v)
@@ -1956,7 +2383,21 @@ impl Janela {
         let cursor = [("Aparece", 1), ("Não aparece", 0)]
             .map(|(n, v)| ficha(n.into(), n.into(), e.cursor == (v == 1), cx, |e, v| e.cursor = v == 1, v));
         let no_ar = self.ch.as_ref().is_some_and(|c| c.tela);
-        let (quem, lento) = self.codificador.unwrap_or(("Procurando", false));
+        let (quem, lento) = self.codificador.unwrap_or(("procurando", false));
+        // Um só não é escolha.
+        let opcoes = if self.codificadores.len() > 1 { &self.codificadores[..] } else { &[] };
+        let sozinho = (!opcoes.is_empty()).then_some(("Automático", None));
+        let quem_codifica: Vec<_> = sozinho
+            .into_iter()
+            .chain(opcoes.iter().map(|(n, e)| (*n, Some(*e))))
+            .map(|(nome, e)| {
+                botao(SharedString::from(format!("cod-{nome}")), nome, self.g.codificador.as_deref() == e, &c)
+                    .h(px(32.))
+                    .px(px(12.))
+                    .text_size(px(13.))
+                    .on_click(cx.listener(move |j, _, _, cx| j.usar_codificador(e.map(Into::into), cx)))
+            })
+            .collect();
         coluna()
             .p(px(14.))
             .gap(px(10.))
@@ -1969,11 +2410,13 @@ impl Janela {
             .child(ajuste("Cursor do mouse").children(cursor).when(no_ar && !cfg!(windows), |d| {
                 d.child(div().text_size(px(12.)).text_color(c.fraca).child("Vale ao escolher outra tela."))
             }))
-            .child(ajuste("Codifica com").child(div().flex_1().min_w_0().text_color(c.fraca).child(if lento {
-                "Processador, em H.264. Sem placa compatível, o envio fica em 720p a 30 quadros.".to_owned()
-            } else {
-                format!("{quem}, em H.264")
-            })))
+            .child(ajuste("Codifica com").flex_wrap().children(quem_codifica).child(
+                div().min_w_0().text_size(px(12.)).text_color(c.fraca).child(if lento {
+                    "Sem placa compatível, o envio fica em 720p a 30 quadros.".to_owned()
+                } else {
+                    format!("Agora: {quem}, em H.264")
+                }),
+            ))
     }
 
     /// De onde vem o som da tela.
@@ -2083,10 +2526,46 @@ impl Janela {
     }
 }
 
+/// Marca o que é do plano pago do Go Live.
+fn pro(c: &Cores) -> Div {
+    div()
+        .px(px(5.))
+        .rounded(px(5.))
+        .bg(c.destaque_leve)
+        .text_color(c.destaque_texto)
+        .text_size(px(10.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child("PRO")
+}
+
 /// O quadro de agora, inteiro e sem esticar.
 fn img_do_video(v: &Entity<Video>, window: &mut Window, cx: &mut App) -> AnyElement {
     match v.update(cx, |v, _| v.atual(window)) {
         Some(q) => img(q).size_full().object_fit(ObjectFit::Contain).into_any_element(),
         None => div().into_any_element(),
+    }
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+
+    #[test]
+    fn a_grade_escolhe_os_quadros_maiores() {
+        assert_eq!(colunas_para(1, 900., 500.), 1);
+        assert_eq!(colunas_para(2, 900., 500.), 2);
+        assert_eq!(colunas_para(2, 600., 900.), 1, "em pé, uma tela sobre a outra");
+        assert_eq!(colunas_para(4, 900., 500.), 2);
+        assert_eq!(colunas_para(9, 900., 500.), 3);
+    }
+
+    #[test]
+    fn nome_de_cada_transmissao() {
+        let n = |c| nome_do_canal(c);
+        assert_eq!(n("screen").as_deref(), Some("Tela"));
+        assert_eq!(n("screen10").as_deref(), Some("Tela 10"));
+        assert_eq!(n("camera2").as_deref(), Some("Câmera 2"));
+        assert_eq!((n("file1").as_deref(), n("file2").as_deref()), (Some("Arquivo"), Some("Arquivo 2")));
+        assert_eq!((n("mic"), n("camera")), (None, None));
     }
 }

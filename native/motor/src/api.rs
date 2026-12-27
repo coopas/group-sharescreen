@@ -32,6 +32,55 @@ pub struct Parceiro {
     pub video: Option<String>,
 }
 
+/// O que a conta mostra aos outros, e o que o plano dela libera.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Perfil {
+    pub usuario: String,
+    pub nome: String,
+    pub bio: String,
+    pub foto: Option<String>,
+    pub recursos: Vec<String>,
+}
+
+/// As fotos que a conta pode usar, na forma que o servidor guarda.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Fotos {
+    pub livres: Vec<String>,
+    /// Vazia para quem não tem.
+    pub galeria: Vec<String>,
+    /// Pode mandar uma foto do computador.
+    pub envia: bool,
+}
+
+/// Só o que muda. O resto do perfil fica como está.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Mudanca {
+    pub nome: Option<String>,
+    pub bio: Option<String>,
+    /// Endereço de uma das `Fotos` ou `data:` com a imagem; `Some(None)` tira a foto.
+    pub foto: Option<Option<String>>,
+}
+
+pub const SITE: &str = "https://golive.nemtudo.me";
+
+/// O endereço inteiro de uma foto, sem os enfeites que vêm depois do `#`.
+pub fn endereco_da_foto(url: &str) -> Option<String> {
+    let u = url.split('#').next().filter(|u| !u.is_empty())?;
+    if u.starts_with('/') && !u.starts_with("//") {
+        return Some(format!("{SITE}{u}"));
+    }
+    u.starts_with("https://").then(|| u.to_owned())
+}
+
+fn perfil_de(v: &Value) -> Option<Perfil> {
+    let a = if v["account"].is_object() { &v["account"] } else { v };
+    let t = |c: &str| a[c].as_str().unwrap_or_default().to_owned();
+    let usuario = t("username");
+    let nome = Some(t("displayName")).filter(|n| !n.is_empty()).unwrap_or_else(|| usuario.clone());
+    let recursos = a["features"].as_array().into_iter().flatten().filter_map(|f| f.as_str().map(Into::into)).collect();
+    (!nome.is_empty()).then(|| Perfil { usuario, nome, bio: t("bio"), foto: a["avatarUrl"].as_str().map(Into::into), recursos })
+}
+
 impl Api {
     /// A partir do endereço do WebSocket, como o site.
     pub fn nova(ws: &str) -> Self {
@@ -90,11 +139,52 @@ impl Api {
     }
 
     /// Como a conta aparece para os outros.
-    pub fn nome_da_conta(&self, conta: &str) -> Result<String> {
-        let v = self.ler("/auth/me", Some(conta))?;
-        let a = if v["account"].is_object() { &v["account"] } else { &v };
-        let nome = a["displayName"].as_str().filter(|n| !n.is_empty()).or(a["username"].as_str());
-        Ok(nome.context("o Go Live não disse o nome da conta")?.into())
+    pub fn perfil(&self, conta: &str) -> Result<Perfil> {
+        perfil_de(&self.ler("/auth/me", Some(conta))?).context("o Go Live não disse o nome da conta")
+    }
+
+    pub fn fotos(&self, conta: &str) -> Result<Fotos> {
+        let v = self.ler("/account/avatars", Some(conta))?;
+        let l = |c: &str| v[c].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(Into::into)).collect();
+        let sim = |a: &str, b: &str| v[a] == true || v[b] == true;
+        Ok(Fotos {
+            livres: l("defaults"),
+            galeria: if sim("canUseGallery", "freeGallery") { l("gallery") } else { vec![] },
+            envia: sim("canUpload", "freeUpload"),
+        })
+    }
+
+    fn remendar(&self, caminho: &str, conta: &str, corpo: Value) -> Result<Value> {
+        let p = self.agente.patch(format!("{}{caminho}", self.base)).header("Authorization", format!("Bearer {conta}"));
+        let mut r = p.send_json(corpo).context("sem conexão com o Go Live")?;
+        let v: Value = r.body_mut().read_json().unwrap_or_default();
+        if r.status().is_success() {
+            return Ok(v);
+        }
+        match v["error"].as_str().filter(|e| !e.is_empty()) {
+            Some(e) => bail!("{e}"),
+            None => bail!("o Go Live respondeu {}", r.status().as_u16()),
+        }
+    }
+
+    pub fn mudar_perfil(&self, conta: &str, m: &Mudanca) -> Result<Perfil> {
+        let mut c = serde_json::Map::new();
+        if let Some(n) = &m.nome {
+            c.insert("displayName".into(), n.as_str().into());
+        }
+        if let Some(b) = &m.bio {
+            c.insert("bio".into(), if b.is_empty() { Value::Null } else { b.as_str().into() });
+        }
+        if let Some(f) = &m.foto {
+            c.insert("avatar".into(), f.as_deref().map_or(Value::Null, Into::into));
+        }
+        perfil_de(&self.remendar("/account/profile", conta, c.into())?).context("o Go Live não devolveu o perfil")
+    }
+
+    /// Troca o nome de usuário. A sessão antiga deixa de valer: guarde a que volta.
+    pub fn mudar_usuario(&self, conta: &str, usuario: &str) -> Result<String> {
+        let v = self.remendar("/account/username", conta, serde_json::json!({ "username": usuario }))?;
+        Ok(v["token"].as_str().context("o Go Live não devolveu a sessão nova")?.into())
     }
 
     /// Troca a sessão por uma nova. `None` quando o Go Live diz que ela acabou; erro de rede não encerra nada.
@@ -241,5 +331,38 @@ mod testes {
             ("", Some("https://x/v.mp4"))
         );
         assert_eq!(parceiro_de(&Value::Null), None);
+    }
+
+    #[test]
+    fn o_perfil_manda_so_o_que_mudou() {
+        let (viu, pedidos) = std::sync::mpsc::channel();
+        let eu = crate::de_mentira::servidor(move |_, p| {
+            viu.send(p.to_owned()).unwrap();
+            if p.starts_with("PATCH /account/username") {
+                return if p.contains("\"ocupado\"") {
+                    (409, r#"{"error":"Esse nome já existe"}"#.into())
+                } else {
+                    (200, br#"{"account":{},"token":"novo"}"#.to_vec())
+                };
+            }
+            (200, br##"{"account":{"username":"ana","displayName":"","bio":null,"avatarUrl":"/a.png#shape=square","features":["fps_120"]}}"##.to_vec())
+        });
+        let api = Api::nova(&eu.replacen("http", "ws", 1));
+        let p = api.mudar_perfil("t1", &Mudanca { bio: Some("".into()), foto: Some(None), ..Default::default() }).unwrap();
+        assert_eq!((p.nome.as_str(), p.usuario.as_str(), p.recursos.len()), ("ana", "ana", 1), "sem nome, aparece o usuário");
+        let pedido = pedidos.recv().unwrap();
+        assert!(pedido.to_lowercase().contains("authorization: bearer t1"));
+        let corpo: Value = serde_json::from_str(pedido.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(corpo, json!({"bio": null, "avatar": null}), "o nome não foi tocado");
+        assert_eq!(api.mudar_usuario("t1", "bia").unwrap(), "novo");
+        assert_eq!(api.mudar_usuario("t1", "ocupado").unwrap_err().to_string(), "Esse nome já existe");
+    }
+
+    #[test]
+    fn foto_so_da_web_e_sem_enfeite() {
+        let e = |u| endereco_da_foto(u);
+        assert_eq!(e("/assets/default_avatars/01.png#deco=x").as_deref(), Some("https://golive.nemtudo.me/assets/default_avatars/01.png"));
+        assert_eq!(e("https://cdn.x/a.webp#shape=square").as_deref(), Some("https://cdn.x/a.webp"));
+        assert_eq!((e("//mau.com/a"), e("file:///etc/passwd"), e("http://x/a"), e("#none=1")), (None, None, None, None));
     }
 }

@@ -50,13 +50,13 @@ pub fn limpar(c: &mut std::process::Command) {
 /// Abre no navegador da pessoa. Parte dos endereços vem do servidor: só páginas passam.
 pub fn abrir(url: &str, cx: &gpui::App) {
     if !url.starts_with("https://") {
-        return eprintln!("endereço que não é de página, ignorado");
+        return motor::anota!("endereço que não é de página, ignorado");
     }
     #[cfg(target_os = "linux")]
     if std::env::var_os(NOSSAS[0]).is_some() {
         let mut c = std::process::Command::new("xdg-open");
         limpar(c.arg(url));
-        std::thread::spawn(move || c.status().inspect_err(|e| eprintln!("xdg-open: {e}")));
+        std::thread::spawn(move || c.status().inspect_err(|e| motor::anota!("xdg-open: {e}")));
         return;
     }
     cx.open_url(url);

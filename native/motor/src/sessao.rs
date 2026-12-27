@@ -110,7 +110,10 @@ pub enum Evento {
     Nome {
         id: String,
         nome: String,
+        foto: Option<String>,
     },
+    /// O servidor não aceitou o nome novo.
+    NomeRecusado(String),
     /// Pausa de anúncio: a imagem que enviamos para até o servidor liberar.
     Anuncio(bool),
     /// O servidor mandou parar: acabou o tempo de convidado.
@@ -132,6 +135,7 @@ enum Comando {
     Enviar { para: String, dado: Midia },
     Mostrar { canal: String, sim: bool },
     Dizer(ParaServidor),
+    Registrar { nome: String, conta: Option<String> },
     Sair(oneshot::Sender<()>),
 }
 
@@ -171,6 +175,11 @@ impl Sessao {
     /// Fora da sala, a mensagem se perde.
     pub fn dizer(&self, m: ParaServidor) {
         let _ = self.0.send(Comando::Dizer(m));
+    }
+
+    /// Outro nome ou outra conta, sem sair da sala.
+    pub fn registrar(&self, nome: String, conta: Option<String>) {
+        let _ = self.0.send(Comando::Registrar { nome, conta });
     }
 
     /// Diz à sala que este canal começou ou parou. É refeito sozinho depois de uma queda.
@@ -272,6 +281,7 @@ impl Ator {
                         Some(Comando::Mostrar { canal, sim }) => drop(self.mostrar(&canal, sim)),
                         // Sinal de mídia antigo não serve depois de reconectar.
                         Some(Comando::Enviar { .. } | Comando::Dizer(_)) => {}
+                        Some(Comando::Registrar { nome, conta }) => self.trocar_nome(nome, conta),
                         Some(Comando::Sair(pronto)) => {
                             let _ = pronto.send(());
                             return;
@@ -391,6 +401,10 @@ impl Ator {
                             manda!(m);
                         }
                     }
+                    Some(Comando::Registrar { nome, conta }) => {
+                        self.trocar_nome(nome, conta);
+                        manda!(self.registro());
+                    }
                     Some(Comando::Mostrar { canal, sim }) => {
                         let aviso = self.mostrar(&canal, sim);
                         if *dentro {
@@ -457,6 +471,8 @@ impl Ator {
                             }
                             entrar!(pedido);
                         }
+                        // O nome novo não serviu; a pessoa continua na sala com o antigo.
+                        DoServidor::RegisterError { message, .. } if *dentro => avisa!(Evento::NomeRecusado(message)),
                         DoServidor::RegisterError { retryable: true, .. } => return Fim::Reconectar,
                         DoServidor::RegisterError { .. } => return Fim::Recusado("nome".into()),
                         DoServidor::JoinError { reason } => return Fim::Recusado(reason),
@@ -466,7 +482,7 @@ impl Ator {
                         DoServidor::Signal { from, data } => avisa!(Evento::Midia { de: from, dado: data }),
                         DoServidor::PeerSharing { id, ligado, anuncio } => avisa!(Evento::Mostra { id, ligado, anuncio }),
                         DoServidor::PeerMic { id, mic } => avisa!(Evento::Mic { id, mic }),
-                        DoServidor::PeerNome { id, nome } => avisa!(Evento::Nome { id, nome }),
+                        DoServidor::PeerNome { id, nome, foto } => avisa!(Evento::Nome { id, nome, foto }),
                         DoServidor::Chat(m) => avisa!(Evento::Mensagem(m)),
                         DoServidor::ChatApagada { id } => avisa!(Evento::MensagemApagada(id)),
                         DoServidor::ChatRecusada { motivo } => avisa!(Evento::MensagemRecusada(motivo)),
@@ -484,6 +500,11 @@ impl Ator {
                 }
             }
         }
+    }
+
+    fn trocar_nome(&mut self, nome: String, conta: Option<String>) {
+        self.nome.clone_from(&nome);
+        (self.c.nome, self.c.conta) = (nome, conta);
     }
 
     fn mostrar(&mut self, canal: &str, sim: bool) -> ParaServidor {

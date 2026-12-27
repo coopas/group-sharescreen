@@ -117,6 +117,7 @@ pub enum DoServidor {
     PeerNome {
         id: String,
         nome: String,
+        foto: Option<String>,
     },
     Chat(Mensagem),
     ChatApagada {
@@ -164,6 +165,10 @@ pub struct Pessoa {
     pub screen: bool,
     pub camera: bool,
     pub mic: bool,
+    /// A mesma em toda sala e depois de cair, diferente de `id`.
+    pub conta: Option<String>,
+    /// Endereço da foto, como o servidor mandou.
+    pub foto: Option<String>,
 }
 
 impl Pessoa {
@@ -333,6 +338,8 @@ fn pessoa(v: &Value) -> Option<Pessoa> {
         screen: v["screen"] == true,
         camera: v["camera"] == true,
         mic: v["mic"] == true,
+        conta: texto(&v["userId"]),
+        foto: texto(&v["avatarUrl"]),
     })
 }
 
@@ -391,6 +398,7 @@ pub fn ler(entrada: &str) -> Option<DoServidor> {
         "peer-renamed" => DoServidor::PeerNome {
             id: texto(&v["id"])?,
             nome: texto(&v["name"])?,
+            foto: texto(&v["avatarUrl"]),
         },
         "chat-message" => DoServidor::Chat(mensagem(&v)?),
         "chat-deleted" => DoServidor::ChatApagada {
@@ -645,6 +653,8 @@ mod tests {
             screen: true,
             camera: false,
             mic: true,
+            conta: None,
+            foto: None,
         };
         let campos =
             r#""id":"p1","name":"Ana","role":"moderator","screen":true,"camera":null,"mic":true"#;
@@ -732,14 +742,15 @@ mod tests {
             ler(r#"{"type":"peer-mic","id":"p1","mic":true}"#),
             Some(DoServidor::PeerMic {
                 id: "p1".into(),
-                mic: true
+                mic: true,
             })
         );
         assert_eq!(
-            ler(r#"{"type":"peer-renamed","id":"p1","name":"Bia"}"#),
+            ler(r#"{"type":"peer-renamed","id":"p1","name":"Bia","avatarUrl":"/a.png"}"#),
             Some(DoServidor::PeerNome {
                 id: "p1".into(),
-                nome: "Bia".into()
+                nome: "Bia".into(),
+                foto: Some("/a.png".into()),
             })
         );
         assert_eq!(
@@ -795,6 +806,8 @@ mod tests {
             screen: false,
             camera: false,
             mic: false,
+            conta: None,
+            foto: None,
         };
         assert!(p(None).aparece());
         assert!(p(Some("obs")).aparece());

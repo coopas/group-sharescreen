@@ -1,6 +1,7 @@
 //! Entrega cada quadro já codificado a todos que assistem naquele nível.
 //! É o que permite codificar uma vez só, com qualquer número de pessoas.
 
+use crate::Trancar;
 use gstreamer as gst;
 use std::{
     sync::{Arc, Mutex, MutexGuard},
@@ -96,7 +97,7 @@ impl Hub {
     }
 
     fn tranca(&self) -> MutexGuard<'_, Dentro> {
-        self.0.lock().unwrap()
+        self.0.trancar()
     }
 
     pub fn ao_pedir_chave(&self, f: Box<dyn Fn(usize) + Send + Sync>) {
@@ -194,11 +195,7 @@ impl Assinatura {
     fn alterar(&self, f: impl FnOnce(&mut Pessoa)) {
         let falta = {
             let mut d = self.hub.tranca();
-            let p = d
-                .pessoas
-                .iter_mut()
-                .find(|p| p.id == self.id)
-                .expect("assinatura viva está na lista");
+            let Some(p) = d.pessoas.iter_mut().find(|p| p.id == self.id) else { return };
             f(p);
             p.falta()
         };

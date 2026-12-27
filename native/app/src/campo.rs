@@ -227,6 +227,8 @@ impl Campo {
     }
 
     fn move_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
+        // O desenho na tela pode ser de um texto mais longo, que acabou de ser apagado.
+        let offset = self.content.floor_char_boundary(offset);
         self.selected_range = offset..offset;
         self.selection_reversed = false;
         window.notify_text_selection_changed(&self.focus_handle);
@@ -260,6 +262,7 @@ impl Campo {
     }
 
     fn select_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
+        let offset = self.content.floor_char_boundary(offset);
         if self.selection_reversed {
             self.selected_range.start = offset
         } else {

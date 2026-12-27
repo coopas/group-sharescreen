@@ -133,7 +133,9 @@ async fn entra_e_recebe_a_lista_de_pessoas() {
             role: None,
             screen: false,
             camera: false,
-            mic: false
+            mic: false,
+            conta: None,
+            foto: None,
         })
     );
     assert_eq!(c.captchas(), 2, "um por pessoa");

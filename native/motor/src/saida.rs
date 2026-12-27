@@ -1,6 +1,7 @@
 //! A mesa de som: tudo que a sala fala passa por aqui antes da caixa de som. É o que ela mostra ao
 //! cancelador de eco do microfone como "isto fomos nós que tocamos".
 
+use crate::Trancar;
 use crate::encoder::{acertar_relogio, vigiar};
 use anyhow::{Context, Result};
 use gst::prelude::*;
@@ -62,7 +63,7 @@ impl Saida {
         ajustar_sonda(&pipeline.by_name(SONDA).context("sonda")?)?;
         sonda.add_probe(gst::PadProbeType::BUFFER, move |_, i| {
             if let Some(m) = i.buffer().and_then(|b| b.map_readable().ok()) {
-                *soma.lock().unwrap() += energia_de(&m);
+                *soma.trancar() += energia_de(&m);
             }
             gst::PadProbeReturn::Ok
         });
@@ -86,7 +87,7 @@ impl Saida {
 
     /// Soma da energia de tudo que passou.
     pub fn energia(&self) -> f64 {
-        *self.energia.lock().unwrap()
+        *self.energia.trancar()
     }
 }
 

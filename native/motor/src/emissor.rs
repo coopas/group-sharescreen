@@ -1,5 +1,6 @@
 //! Uma conexão de envio: um canal para uma pessoa.
 
+use crate::Trancar;
 use crate::{
     conexao::{Conexao, Estado, Ice},
     espaco::Espaco,
@@ -269,8 +270,7 @@ fn espacar(entrada: &gst_app::AppSrc, banda: Arc<AtomicU32>) -> Result<()> {
             if let Some(b) = i.buffer() {
                 let falta =
                     espaco
-                        .lock()
-                        .unwrap()
+                        .trancar()
                         .espera(Instant::now(), b.size(), banda.load(Relaxed));
                 if !falta.is_zero() {
                     std::thread::sleep(falta);
@@ -351,7 +351,7 @@ fn medir_banda(webrtc: &gst::Element) -> Arc<AtomicU32> {
             .property("max-bitrate", BANDA_MAX * 1000)
             .build();
         let gcc = gcc
-            .inspect_err(|e| eprintln!("envio: sem estimador de banda: {e}"))
+            .inspect_err(|e| crate::anota!("envio: sem estimador de banda: {e}"))
             .ok()?;
         let guarda = guarda.clone();
         gcc.connect_notify(Some("estimated-bitrate"), move |g, _| {
@@ -378,7 +378,7 @@ fn oferecer_uma_vez(webrtc: &gst::Element, canal: &str, para: &str, s: &Sessao) 
                 .flatten()
                 .and_then(|r| r.get::<gst_webrtc::WebRTCSessionDescription>("offer").ok());
             let (Some(o), Some(w)) = (oferta, fraco.upgrade()) else {
-                return eprintln!("envio: sem oferta");
+                return crate::anota!("envio: sem oferta");
             };
             let Ok(sdp) = o.sdp().as_text() else { return };
             let sdp = Sdp {

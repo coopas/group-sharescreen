@@ -11,6 +11,7 @@ use std::{
 };
 
 const RECENTES: usize = 12;
+const VOLUMES: usize = 100;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -20,13 +21,23 @@ pub struct Guardado {
     pub escuro: Option<bool>,
     pub clara: usize,
     pub escura: usize,
+    /// A versão que abriu por último, para contar quando ela muda.
+    pub versao: String,
     pub sons: bool,
     pub mic_ao_entrar: bool,
     /// Começar salas públicas, que aparecem na lista do Go Live.
     pub publica: bool,
     /// Ver a própria tela na chamada.
     pub previa: bool,
+    /// Na grade, só telas, câmeras e arquivos: quem está só ouvindo vai para uma faixa.
+    pub so_transmissoes: bool,
+    /// Buscar e instalar versões novas sozinho.
+    pub atualizar: bool,
+    /// O som que a pessoa escolheu para cada transmissão de cada um.
+    pub volumes: Vec<Volume>,
     pub envio: Envio,
+    /// Quem codifica a tela. Vazio deixa o app escolher.
+    pub codificador: Option<String>,
     pub favoritas: Vec<String>,
     pub recentes: Vec<Recente>,
 }
@@ -78,7 +89,53 @@ pub const PRONTAS: [Pronta; 5] = [
     Pronta { nome: "Máxima", para: "1440p a 60 quadros", altura: 1440, fps: 60, texto: false },
 ];
 
+/// O que faz parte do Go Live Pro, com o nome que o servidor dá.
+pub const PRO_1440: &str = "quality_1440p";
+pub const PRO_4K: &str = "quality_2160p";
+pub const PRO_120: &str = "fps_120";
+pub const PRO_TAXA: &str = "bitrate_maximo";
+/// Até aqui a taxa é de todos.
+const TAXA_LIVRE: u32 = 8000;
+
+pub fn plano_da_altura(altura: u32) -> Option<&'static str> {
+    match altura {
+        0..=1080 => None,
+        1081..=1440 => Some(PRO_1440),
+        _ => Some(PRO_4K),
+    }
+}
+
+pub fn plano_dos_quadros(fps: u32) -> Option<&'static str> {
+    (fps > 60).then_some(PRO_120)
+}
+
+pub fn plano_da_taxa(kbps: u32) -> Option<&'static str> {
+    (kbps > TAXA_LIVRE).then_some(PRO_TAXA)
+}
+
+impl Pronta {
+    pub fn plano(&self) -> Option<&'static str> {
+        plano_da_altura(self.altura).or(plano_dos_quadros(self.fps))
+    }
+}
+
 impl Envio {
+    /// O que o plano da conta permite. O resto desce para o maior que é de todos.
+    pub fn no_plano(&self, tem: impl Fn(&str) -> bool) -> Self {
+        let livre = |p: Option<&str>| p.is_none_or(&tem);
+        let mut e = self.clone();
+        if !livre(plano_da_altura(e.altura)) {
+            e.altura = if tem(PRO_1440) { 1440 } else { 1080 };
+        }
+        if !livre(plano_dos_quadros(e.fps)) {
+            e.fps = 60;
+        }
+        if e.kbps.is_some_and(|k| !livre(plano_da_taxa(k))) {
+            e.kbps = Some(TAXA_LIVRE);
+        }
+        e
+    }
+
     pub fn nivel(&self) -> String {
         format!("{}p{}", self.altura, self.fps)
     }
@@ -106,6 +163,33 @@ impl Envio {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Volume {
+    /// A conta de quem transmite, que não muda de uma sala para outra.
+    pub de: String,
+    pub canal: String,
+    pub som: Som,
+}
+
+/// O volume volta ao que era quando o mudo sai.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Som {
+    pub volume: f64,
+    pub mudo: bool,
+}
+
+impl Default for Som {
+    fn default() -> Self {
+        Self { volume: 1., mudo: false }
+    }
+}
+
+impl Som {
+    pub fn vale(self) -> f64 {
+        if self.mudo { 0. } else { self.volume.clamp(0., 3.) }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Recente {
     pub sala: String,
     /// Segundos desde 1970.
@@ -125,11 +209,16 @@ impl Default for Guardado {
             escuro: None,
             clara: 0,
             escura: 0,
+            versao: String::new(),
             sons: true,
             mic_ao_entrar: true,
             publica: false,
             previa: true,
+            so_transmissoes: false,
+            atualizar: true,
+            volumes: vec![],
             envio: Envio::default(),
+            codificador: None,
             favoritas: vec![],
             recentes: vec![],
         }
@@ -141,6 +230,19 @@ impl Guardado {
         self.recentes.retain(|r| r.sala != sala);
         self.recentes.insert(0, Recente { sala: sala.into(), quando });
         self.recentes.truncate(RECENTES);
+    }
+
+    pub fn som_de(&self, de: &str, canal: &str) -> Som {
+        self.volumes.iter().find(|v| v.de == de && v.canal == canal).map(|v| v.som).unwrap_or_default()
+    }
+
+    /// O normal não precisa ser lembrado.
+    pub fn lembrar_som(&mut self, de: &str, canal: &str, som: Som) {
+        self.volumes.retain(|v| v.de != de || v.canal != canal);
+        if som != Som::default() {
+            self.volumes.insert(0, Volume { de: de.into(), canal: canal.into(), som });
+            self.volumes.truncate(VOLUMES);
+        }
     }
 
     pub fn favoritar(&mut self, sala: &str) {
@@ -212,6 +314,32 @@ mod testes {
                 assert!(motor::niveis::por_nome(&e.nivel()).is_some(), "{}", e.nivel());
             }
         }
+    }
+
+    #[test]
+    fn o_que_e_do_pro_so_vai_com_o_pro() {
+        let e = Envio { altura: 2160, fps: 120, kbps: Some(16_000), ..Envio::default() };
+        let livre = e.no_plano(|_| false);
+        assert_eq!((livre.nivel().as_str(), livre.kbps), ("1080p60", Some(8000)));
+        assert_eq!(e.no_plano(|p| p == PRO_1440).nivel(), "1440p60");
+        assert_eq!(e.no_plano(|_| true), e);
+        let comum = Envio::default();
+        assert_eq!(comum.no_plano(|_| false), comum);
+        assert_eq!(PRONTAS.iter().filter(|p| p.plano().is_some()).map(|p| p.nome).collect::<Vec<_>>(), ["Máxima"]);
+    }
+
+    #[test]
+    fn o_som_de_cada_transmissao_e_lembrado() {
+        let mut g = Guardado::default();
+        assert_eq!(g.som_de("u1", "screen").vale(), 1.);
+        g.lembrar_som("u1", "screen", Som { volume: 1.5, mudo: true });
+        assert_eq!((g.som_de("u1", "screen").vale(), g.som_de("u1", "mic").vale()), (0., 1.), "a voz não muda junto");
+        g.lembrar_som("u1", "screen", Som { volume: 1.5, mudo: false });
+        assert_eq!((g.som_de("u1", "screen").vale(), g.volumes.len()), (1.5, 1), "volta ao volume de antes");
+        g.lembrar_som("u1", "screen", Som::default());
+        assert!(g.volumes.is_empty());
+        (0..300).for_each(|i| g.lembrar_som(&i.to_string(), "mic", Som { volume: 0.5, mudo: false }));
+        assert_eq!((g.volumes.len(), g.som_de("299", "mic").volume), (VOLUMES, 0.5));
     }
 
     #[test]

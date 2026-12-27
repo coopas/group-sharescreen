@@ -1,6 +1,7 @@
 //! O som que os outros programas tocam, sem o que este aqui toca: quem está na chamada não pode se
 //! ouvir de volta. A pessoa escolhe se vai tudo ou só alguns programas, e pode trocar no meio.
 
+use crate::Trancar;
 use crate::{
     encoder::{acertar_relogio, agora},
     saida::Entrada,
@@ -75,7 +76,7 @@ impl Mesa {
             }
             match Programa::novo(&mesa, endereco) {
                 Ok(p) => drop(self.tocando.insert(no, p)),
-                Err(e) => eprintln!("som do computador: {e:#}"),
+                Err(e) => crate::anota!("som do computador: {e:#}"),
             }
         }
     }
@@ -107,14 +108,14 @@ impl Ouvinte {
             abertos: BTreeMap::new(),
             tocando: BTreeMap::new(),
         }));
-        mesa.lock().unwrap().acertar();
+        mesa.trancar().acertar();
         let vigia = vigiar(Arc::downgrade(&mesa))?;
         Ok(Self { mesa, _vigia: vigia })
     }
 
     /// Troca de quem vai o som, sem parar a transmissão.
     pub fn escolher(&self, e: Escolha) {
-        let mut m = self.mesa.lock().unwrap();
+        let mut m = self.mesa.trancar();
         m.escolha = e;
         m.acertar();
     }
@@ -123,7 +124,7 @@ impl Ouvinte {
 /// Falso quando a mesa já fechou.
 fn mudou(mesa: &Weak<Mutex<Mesa>>, f: impl FnOnce(&mut BTreeMap<u64, Aberto>)) -> bool {
     let Some(m) = mesa.upgrade() else { return false };
-    let mut m = m.lock().unwrap();
+    let mut m = m.trancar();
     f(&mut m.abertos);
     m.acertar();
     true
@@ -181,7 +182,7 @@ impl Programa {
                     agora().nseconds(),
                     b.size() as u64 / 4 * 1_000_000_000 / 48_000,
                 );
-                let quando = fila.lock().unwrap().hora(chegou, dura);
+                let quando = fila.trancar().hora(chegou, dura);
                 let m = b.make_mut();
                 m.set_pts(gst::ClockTime::from_nseconds(quando));
                 m.set_duration(gst::ClockTime::from_nseconds(dura));

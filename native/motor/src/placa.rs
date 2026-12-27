@@ -1,11 +1,16 @@
 //! Escolhe quem codifica e quem decodifica neste computador. Estar instalado não basta: cada
 //! candidato codifica alguns quadros antes de ser aceito, porque um driver quebrado também se registra.
 
-use crate::niveis::Nivel;
+use crate::{Trancar, niveis::Nivel};
 use anyhow::{Context, Result};
 use gst::prelude::*;
 use gstreamer as gst;
-use std::sync::OnceLock;
+use std::{
+    path::PathBuf,
+    process::{Command, Stdio},
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
+};
 
 /// Onde a imagem fica entre a captura e o codificador.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,25 +228,110 @@ impl Placa {
     }
 }
 
+/// Programa que prova os codificadores no lugar deste. Vazio prova aqui mesmo.
+static PROVADOR: OnceLock<PathBuf> = OnceLock::new();
+/// O escolhido, e para qual pedido.
+static ESCOLHIDA: Mutex<Option<(Option<String>, Option<&'static Placa>)>> = Mutex::new(None);
+static PEDIDA: Mutex<Option<String>> = Mutex::new(None);
+const PROVAR: &str = "--provar-codificador";
+
+/// Um driver quebrado pode fechar o programa que o testa. Com isto, quem fecha é um filho, não o app.
+pub fn provar_fora(exe: PathBuf) {
+    let _ = PROVADOR.set(exe);
+}
+
+/// Se este processo é o filho da prova, prova e devolve o código de saída. Chame no começo do programa.
+pub fn sou_a_prova(mut args: impl Iterator<Item = String>) -> Option<u8> {
+    if args.next()? != PROVAR {
+        return None;
+    }
+    let nome = args.next()?;
+    let r = gst::init().map_err(Into::into).and_then(|()| {
+        CANDIDATAS.iter().find(|p| p.codificador == nome).context("não conheço")?.funciona()
+    });
+    if let Err(e) = &r {
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("{e:#}").as_bytes());
+    }
+    Some(r.is_err().into())
+}
+
+fn provar(p: &Placa) -> Result<()> {
+    gst::ElementFactory::find(p.codificador).context("não há")?;
+    let Some(exe) = PROVADOR.get() else { return p.funciona() };
+    let mut f = Command::new(exe)
+        .args([PROVAR, p.codificador])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let ate = Instant::now() + Duration::from_secs(15);
+    let fim = loop {
+        match f.try_wait()? {
+            Some(s) => break s,
+            None if Instant::now() > ate => {
+                let _ = f.kill();
+                let _ = f.wait();
+                anyhow::bail!("não respondeu");
+            }
+            None => std::thread::sleep(Duration::from_millis(15)),
+        }
+    };
+    let mut dito = String::new();
+    if let Some(mut e) = f.stderr.take() {
+        let _ = std::io::Read::read_to_string(&mut e, &mut dito);
+    }
+    match fim.code() {
+        Some(0) => Ok(()),
+        Some(1) => anyhow::bail!("{}", dito.lines().last().unwrap_or("não funciona")),
+        c => anyhow::bail!("fechou o programa que o testava ({c:x?})"),
+    }
+}
+
+/// O codificador que a pessoa quer. Vazio deixa o app escolher.
+pub fn preferir(codificador: Option<String>) {
+    *PEDIDA.trancar() = codificador;
+}
+
+/// Os que podem ser escolhidos aqui: nome para mostrar e nome do codificador.
+pub fn opcoes() -> Vec<(&'static str, &'static str)> {
+    if gst::init().is_err() {
+        return vec![];
+    }
+    let mut o: Vec<(&str, &str)> = vec![];
+    for p in CANDIDATAS {
+        if o.iter().all(|(n, _)| *n != p.nome) && gst::ElementFactory::find(p.codificador).is_some() {
+            o.push((p.nome, p.codificador));
+        }
+    }
+    o
+}
+
 /// `GOLIVE_CODIFICADOR=openh264enc` força um deles, para testar o caminho de quem não tem placa.
 pub fn placa() -> Result<&'static Placa> {
-    static ESCOLHIDA: OnceLock<Option<&'static Placa>> = OnceLock::new();
-    ESCOLHIDA
-        .get_or_init(|| {
-            gst::init().ok()?;
-            let pedida = std::env::var("GOLIVE_CODIFICADOR").ok();
-            CANDIDATAS
-                .iter()
-                .filter(|p| pedida.as_deref().is_none_or(|q| q == p.codificador))
-                .find(|p| match p.funciona() {
-                    Ok(()) => true,
-                    Err(e) => {
-                        eprintln!("codificador {}: {e:#}", p.codificador);
-                        false
-                    }
-                })
-        })
-        .context("nenhum codificador de vídeo H.264 funciona neste computador")
+    let forcada = std::env::var("GOLIVE_CODIFICADOR").ok();
+    let pedida = forcada.clone().or_else(|| PEDIDA.trancar().clone());
+    let mut e = ESCOLHIDA.trancar();
+    if e.as_ref().is_none_or(|(p, _)| *p != pedida) {
+        gst::init()?;
+        let serve = |p: &&Placa| match provar(p) {
+            Ok(()) => true,
+            Err(e) => {
+                crate::anota!("codificador {}: {e:#}", p.codificador);
+                false
+            }
+        };
+        let quer = |p: &&Placa| pedida.as_deref() == Some(p.codificador);
+        let mut achada = CANDIDATAS.iter().filter(quer).find(serve);
+        // Escolhido que parou de funcionar não impede ninguém de mostrar a tela.
+        if achada.is_none() && forcada.is_none() {
+            achada = CANDIDATAS.iter().filter(|p| !quer(p)).find(serve);
+        }
+        if let Some(p) = achada {
+            crate::anota!("codifica com {}", p.codificador);
+        }
+        *e = Some((pedida, achada));
+    }
+    e.as_ref().and_then(|(_, p)| *p).context("nenhum codificador de vídeo H.264 funciona neste computador")
 }
 
 /// Quem decodifica, e como a imagem dele chega à memória comum no tamanho pedido.
@@ -314,6 +404,15 @@ mod testes {
     fn o_processador_sempre_serve() {
         gst::init().unwrap();
         CANDIDATAS.last().unwrap().funciona().unwrap();
+    }
+
+    #[test]
+    fn a_prova_acontece_so_quando_pedida() {
+        let com = |a: &[&str]| sou_a_prova(a.iter().map(|s| s.to_string()));
+        assert_eq!(com(&[]), None);
+        assert_eq!(com(&["uma-sala"]), None);
+        assert_eq!(com(&[PROVAR, "openh264enc"]), Some(0));
+        assert_eq!(com(&[PROVAR, "nao-existe"]), Some(1));
     }
 
     #[test]

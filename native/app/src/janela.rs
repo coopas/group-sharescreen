@@ -1,6 +1,7 @@
 //! O estado da janela e o que cada ação faz. O desenho fica em `telas`.
 
 use crate::{
+    atualizar::Versao,
     campo::{Campo, Enviou},
     cores::{self, Cores},
     guardado::{self, Conta, Envio, Guardado, SomDaTela},
@@ -10,7 +11,9 @@ use crate::{
 use flume::{Receiver, Sender};
 use gpui::{AppContext, AsyncApp, ClipboardItem, Context, Entity, FocusHandle, Focusable, Image, ImageFormat, RenderImage, SharedString, Subscription, WeakEntity, Window, WindowAppearance, ScrollHandle, px};
 use motor::{
-    api::{Api, Parceiro, Sala},
+    api::{Api, Parceiro, Perfil, Sala},
+    atualiza::{self, Jeito},
+    diario::Queda,
     links,
     proto::{Mensagem, Pessoa},
     receptor::Imagem,
@@ -49,8 +52,15 @@ pub enum Dialogo {
         esperando: Option<crate::captcha::Fio>, erro: Option<String> },
     Mostrar,
     OutroAparelho(String),
+    /// O app caiu da outra vez.
+    Queda {
+        relato: String,
+        sala: Option<String>,
+    },
     Aviso { titulo: String, texto: String },
     Volume(String),
+    /// Vazio enquanto o perfil não chega.
+    Perfil(Option<crate::perfil::Editando>),
 }
 
 pub enum Salas {
@@ -80,7 +90,9 @@ pub struct Chamada {
     /// O quadro grande. Vazio: a primeira tela, ou a grade.
     pub foco: Option<(String, &'static str)>,
     pub grade: bool,
-    pub volumes: HashMap<String, f64>,
+    /// O som de quem não tem identidade fixa: vale só nesta chamada.
+    sons: HashMap<(String, &'static str), guardado::Som>,
+    pub extras: BTreeSet<(String, &'static str)>,
     pub pausa: Option<Pausa>,
     entrada: Option<SystemTime>,
 }
@@ -141,6 +153,15 @@ pub struct Campos {
     pub nome: Entity<Campo>,
     pub sala: Entity<Campo>,
     pub mensagem: Entity<Campo>,
+    pub apelido: Entity<Campo>,
+    pub usuario: Entity<Campo>,
+    pub bio: Entity<Campo>,
+}
+
+impl Campos {
+    fn todos(&self) -> [&Entity<Campo>; 7] {
+        [&self.busca, &self.nome, &self.sala, &self.mensagem, &self.apelido, &self.usuario, &self.bio]
+    }
 }
 
 pub struct Janela {
@@ -156,6 +177,12 @@ pub struct Janela {
     pub parceiro: Option<(Parceiro, Option<Arc<Image>>, bool)>,
     pub campos: Campos,
     pub videos: HashMap<(String, String), Entity<Video>>,
+    /// Pelo endereço. Vazia: pedida e ainda sem resposta.
+    pub fotos: HashMap<String, Option<Arc<RenderImage>>>,
+    pub perfil: Option<Perfil>,
+    /// Como este app se atualiza. Vazio quando foi compilado da fonte.
+    pub jeito: Option<Jeito>,
+    pub versao: Versao,
     pub foco: FocusHandle,
     pub cheia: bool,
     /// Os ajustes técnicos do envio estão abertos.
@@ -164,11 +191,13 @@ pub struct Janela {
     pub apps: Vec<String>,
     /// Quem codifica a tela neste computador, e se é lento.
     pub codificador: Option<(&'static str, bool)>,
+    /// Os que funcionam aqui: nome para a pessoa e nome no GStreamer.
+    pub codificadores: Vec<(&'static str, &'static str)>,
     /// Abrir a escolha da tela assim que entrar: veio do botão "Mostrar minha tela".
     mostrar_ao_entrar: bool,
     vistos: HashSet<(String, &'static str)>,
     pede: Sender<Pedido>,
-    api: Api,
+    pub api: Api,
     pasta: PathBuf,
     /// Cada recado e cada cartão somem no seu tempo; o número diz de qual relógio é.
     vez: usize,
@@ -191,6 +220,8 @@ pub struct Ligacoes {
     pub pasta: PathBuf,
     /// Sala do link com que o app foi aberto.
     pub sala: Option<String>,
+    /// A abertura anterior terminou mal.
+    pub queda: Option<Queda>,
 }
 
 impl Focusable for Janela {
@@ -200,6 +231,35 @@ impl Focusable for Janela {
 }
 
 impl Janela {
+    /// Mostra o que ficou anotado da queda. Quem decide mandar para alguém é a pessoa.
+    fn contar_queda(&mut self, q: Queda, cx: &mut Context<Self>) {
+        let sala = self.g.recentes.first().filter(|_| q.na_sala).map(|r| r.sala.clone());
+        self.dialogo = Some(Dialogo::Queda { relato: q.relato, sala });
+        #[cfg(windows)]
+        {
+            let busca = cx.background_spawn(async { motor::diario::do_windows() });
+            cx.spawn(async move |j: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let Some(mais) = busca.await else { return };
+                let _ = j.update(cx, |j, cx| {
+                    motor::anota!("da outra vez: {mais}");
+                    if let Some(Dialogo::Queda { relato, .. }) = &mut j.dialogo {
+                        *relato += &format!("\n{mais}");
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    pub fn copiar_queda(&mut self, cx: &mut Context<Self>) {
+        if let Some(Dialogo::Queda { relato, .. }) = &self.dialogo {
+            cx.write_to_clipboard(ClipboardItem::new_string(relato.clone()));
+            self.recado("Relatório copiado.", cx);
+        }
+    }
+
     pub fn nova(l: Ligacoes, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let g: Guardado = guardado::ler(&l.pasta, "preferencias.json").unwrap_or_default();
         let conta: Option<Conta> = guardado::ler(&l.pasta, "conta.json");
@@ -211,6 +271,9 @@ impl Janela {
             nome: campo("Como você quer aparecer", 40, cx),
             sala: campo("Dê um nome à sua sala", 32, cx),
             mensagem: campo("Mensagem para a sala", 2000, cx),
+            apelido: campo("Seu nome", crate::perfil::NOME_MAX, cx),
+            usuario: campo("usuario", crate::perfil::USUARIO_MAX, cx),
+            bio: campo("Uma frase sobre você", crate::perfil::BIO_MAX, cx),
         };
         campos.nome.update(cx, |c, cx| c.por(&g.nome, cx));
         let ouvintes = vec![
@@ -227,7 +290,7 @@ impl Janela {
                 }
             }),
         ];
-        let j = Self {
+        let mut j = Self {
             conta,
             cores,
             escuro,
@@ -239,11 +302,16 @@ impl Janela {
             parceiro: None,
             campos,
             videos: HashMap::new(),
+            fotos: HashMap::new(),
+            perfil: None,
+            jeito: atualiza::jeito(),
+            versao: Versao::Atual,
             foco: cx.focus_handle(),
             cheia: false,
             tecnico: false,
             apps: vec![],
             codificador: None,
+            codificadores: vec![],
             mostrar_ao_entrar: false,
             vistos: HashSet::new(),
             pede: l.pede,
@@ -261,6 +329,18 @@ impl Janela {
         j.ouvir(l.avisos, l.quadros, l.toque, cx);
         j.acompanhar_salas(cx);
         j.renovar_conta(cx);
+        j.acompanhar_versoes(cx);
+        let esta = env!("CARGO_PKG_VERSION");
+        if j.g.versao != esta {
+            if !std::mem::replace(&mut j.g.versao, esta.into()).is_empty() {
+                j.recado(format!("Go Live Rust atualizado para a versão {esta}."), cx);
+            }
+            j.gravar();
+        }
+        motor::placa::preferir(j.g.codificador.clone());
+        if let Some(q) = l.queda.filter(Queda::importa) {
+            j.contar_queda(q, cx);
+        }
         if let Some(sala) = l.sala {
             cx.spawn(async move |j: WeakEntity<Self>, cx: &mut AsyncApp| {
                 let _ = j.update(cx, |j, cx| j.entrar_por(&sala, cx));
@@ -327,17 +407,34 @@ impl Janela {
                             Some(token) => {
                                 let nome = j.conta.take().map(|c| c.nome).unwrap_or_default();
                                 j.guardar_conta(Some(Conta { nome, token }), cx);
+                                j.buscar_perfil(cx);
                             }
                             None => {
                                 j.guardar_conta(None, cx);
                                 j.recado("Sua conta saiu. Entre de novo quando quiser.", cx);
                             }
                         },
-                        _ => {}
+                        _ => j.buscar_perfil(cx),
                     });
                 }
                 cx.background_executor().timer(RENOVAR_CONTA).await;
             }
+        })
+        .detach();
+    }
+
+    /// Nome, foto e plano de quem está na conta.
+    pub fn buscar_perfil(&self, cx: &mut Context<Self>) {
+        let Some(token) = self.conta.as_ref().map(|c| c.token.clone()) else { return };
+        let (api, t) = (self.api.clone(), token.clone());
+        let vai = cx.background_spawn(async move { api.perfil(&t) });
+        cx.spawn(async move |j: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let Ok(p) = vai.await else { return };
+            let _ = j.update(cx, |j, cx| {
+                if j.conta.as_ref().is_some_and(|c| c.token == token) {
+                    j.chegou_perfil(p, cx);
+                }
+            });
         })
         .detach();
     }
@@ -355,6 +452,7 @@ impl Janela {
                 ch.entrada.get_or_insert(SystemTime::now());
                 if primeira {
                     self.g.visitou(&ch.sala, agora());
+                    motor::diario::sala(true);
                     self.som(Som::Entrou);
                     self.gravar();
                     if std::mem::take(&mut self.mostrar_ao_entrar) {
@@ -366,15 +464,18 @@ impl Janela {
                 let antes = ch.pessoas.len();
                 let ids: HashSet<_> = p.iter().map(|p| p.id.clone()).collect();
                 let (chegou, saiu) = (p.len() > antes && antes > 0, p.len() < antes);
-                ch.pessoas = p;
+                let velhas = std::mem::replace(&mut ch.pessoas, p);
+                let novas: Vec<Pessoa> =
+                    ch.pessoas.iter().filter(|p| velhas.iter().all(|v| v.id != p.id)).cloned().collect();
+                let fotos: Vec<String> = ch.pessoas.iter().filter_map(|p| p.foto.clone()).collect();
                 if ch.foco.as_ref().is_some_and(|(id, _)| id != EU && !ids.contains(id)) {
                     ch.foco = None;
                 }
-                self.videos.retain(|(id, canal), _| {
-                    id == PAUSA
-                        || id == EU
-                        || ch.pessoas.iter().any(|p| p.id == *id && if canal == "camera" { p.camera } else { p.screen })
-                });
+                self.podar_videos();
+                for p in &novas {
+                    self.lembrar_sons(p);
+                }
+                self.buscar_fotos(fotos, cx);
                 if chegou {
                     self.som(Som::Entrou);
                 } else if saiu {
@@ -382,6 +483,10 @@ impl Janela {
                 }
             }
             Aviso::Falando(f) => ch.falando = f,
+            Aviso::Extras(e) => {
+                ch.extras = e;
+                self.podar_videos();
+            }
             Aviso::Conversa(m) => {
                 ch.conversa = m;
                 ch.rolagem.scroll_to_bottom();
@@ -404,6 +509,8 @@ impl Janela {
             Aviso::Mic(sim) => ch.mic = sim,
             Aviso::Tela(sim) => {
                 let antes = ch.tela;
+                let como = ch.pedido.as_ref().map(Envio::nivel).unwrap_or_default();
+                motor::anota!("tela: {}", if sim { format!("no ar {como}") } else { "parou".into() });
                 (ch.tela, ch.escolhendo) = (sim, false);
                 let pedido = ch.pedido.take();
                 ch.no_ar = if sim { pedido.or(ch.no_ar.take()) } else { None };
@@ -431,6 +538,20 @@ impl Janela {
         }
     }
 
+    /// Solta a imagem de quem parou de mostrar.
+    fn podar_videos(&mut self) {
+        let Some(ch) = &mut self.ch else { return };
+        let mostra = |id: &String, canal: &str| match canal {
+            "screen" => ch.pessoas.iter().any(|p| p.id == *id && p.screen),
+            "camera" => ch.pessoas.iter().any(|p| p.id == *id && p.camera),
+            c => ch.extras.iter().any(|(de, e)| de == id && *e == c),
+        };
+        self.videos.retain(|(id, canal), _| id == PAUSA || id == EU || mostra(id, canal));
+        if ch.foco.as_ref().is_some_and(|(id, canal)| id != EU && *canal != "mic" && !mostra(id, canal)) {
+            ch.foco = None;
+        }
+    }
+
     fn quadros(&mut self, novos: HashMap<(String, String), Imagem>, cx: &mut Context<Self>) {
         for (chave, i) in novos {
             // Um quadro atrasado de quem já saiu não volta a ocupar memória.
@@ -438,6 +559,7 @@ impl Janela {
                 chave.0 == PAUSA && c.pausa.is_some()
                     || chave.0 == EU && c.tela && self.g.previa
                     || matches!(chave.1.as_str(), "screen" | "camera") && c.pessoas.iter().any(|p| p.id == chave.0)
+                    || c.extras.iter().any(|(id, canal)| *id == chave.0 && *canal == chave.1)
             });
             if !conhecida {
                 continue;
@@ -481,18 +603,21 @@ impl Janela {
 
     pub fn gravar(&mut self) {
         if let Err(e) = guardado::gravar(&self.pasta, "preferencias.json", &self.g) {
-            eprintln!("não consegui guardar as preferências: {e}");
+            motor::anota!("não consegui guardar as preferências: {e}");
         }
     }
 
-    fn guardar_conta(&mut self, c: Option<Conta>, cx: &mut Context<Self>) {
+    pub fn guardar_conta(&mut self, c: Option<Conta>, cx: &mut Context<Self>) {
         match &c {
             Some(c) => {
                 if let Err(e) = guardado::gravar(&self.pasta, "conta.json", c) {
-                    eprintln!("não consegui guardar a conta: {e}");
+                    motor::anota!("não consegui guardar a conta: {e}");
                 }
             }
             None => guardado::apagar(&self.pasta, "conta.json"),
+        }
+        if c.is_none() {
+            self.perfil = None;
         }
         self.conta = c;
         cx.notify();
@@ -564,12 +689,7 @@ impl Janela {
     pub fn pintar(&mut self, cx: &mut Context<Self>) {
         self.cores = cores::paleta(self.escuro, if self.escuro { self.g.escura } else { self.g.clara });
         let c = self.cores;
-        for campo in [
-            &self.campos.busca,
-            &self.campos.nome,
-            &self.campos.sala,
-            &self.campos.mensagem,
-        ] {
+        for campo in self.campos.todos() {
             campo.update(cx, |x, cx| {
                 x.pintar(c);
                 cx.notify();
@@ -669,7 +789,8 @@ impl Janela {
             conexao: None,
             foco: None,
             grade: false,
-            volumes: HashMap::new(),
+            sons: HashMap::new(),
+            extras: BTreeSet::new(),
             pausa: None,
             entrada: None,
         });
@@ -688,6 +809,7 @@ impl Janela {
     }
 
     fn fim_da_chamada(&mut self, cx: &mut Context<Self>) {
+        motor::diario::sala(false);
         self.ch = None;
         self.parceiro = None;
         self.mostrar_ao_entrar = false;
@@ -828,28 +950,45 @@ impl Janela {
         }
         self.dialogo = Some(Dialogo::Mostrar);
         self.acompanhar_apps(cx);
-        if self.codificador.is_none() {
-            let placa = cx.background_spawn(async { motor::placa::placa().ok().map(|p| (p.nome, p.lenta)) });
-            cx.spawn(async move |j: WeakEntity<Self>, cx: &mut AsyncApp| {
-                let p = placa.await;
-                let _ = j.update(cx, |j, cx| {
-                    j.codificador = p;
-                    cx.notify();
-                });
-            })
-            .detach();
-        }
+        self.conhecer_placa(cx);
         cx.notify();
     }
 
     /// O que está no ar já é o que está marcado? A lista de apps não conta: ela muda na hora.
     pub fn em_dia(&self) -> bool {
-        let agora = &self.g.envio;
+        let agora = &self.g.envio.no_plano(|r| self.tem(r));
         self.ch.as_ref().and_then(|c| c.no_ar.as_ref()).is_some_and(|n| {
             let com_som = |e: &Envio| e.som != SomDaTela::Nenhum;
             com_som(n) == com_som(agora)
                 && Envio { som: n.som, apps: n.apps.clone(), ..agora.clone() } == *n
         })
+    }
+
+    /// Descobre quem codifica, e com o que mais dá para codificar.
+    pub fn conhecer_placa(&mut self, cx: &mut Context<Self>) {
+        if self.codificador.is_some() {
+            return;
+        }
+        let placa = cx.background_spawn(async {
+            (motor::placa::placa().ok().map(|p| (p.nome, p.lenta)), motor::placa::opcoes())
+        });
+        cx.spawn(async move |j: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let (p, opcoes) = placa.await;
+            let _ = j.update(cx, |j, cx| {
+                (j.codificador, j.codificadores) = (p, opcoes);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn usar_codificador(&mut self, qual: Option<String>, cx: &mut Context<Self>) {
+        self.g.codificador.clone_from(&qual);
+        self.gravar();
+        motor::placa::preferir(qual);
+        self.codificador = None;
+        self.conhecer_placa(cx);
+        cx.notify();
     }
 
     /// Mantém a lista de programas em dia enquanto a pessoa escolhe.
@@ -885,6 +1024,10 @@ impl Janela {
         cx.notify();
     }
 
+    pub fn e_do_pro(&mut self, cx: &mut Context<Self>) {
+        self.recado("Isso faz parte do Go Live Pro. Dá para assinar no site do Go Live.", cx);
+    }
+
     pub fn botao_tela(&mut self, cx: &mut Context<Self>) {
         let Some(ch) = &self.ch else { return };
         if ch.eu.is_empty() {
@@ -912,19 +1055,20 @@ impl Janela {
         let alvo = None;
         self.dialogo = None;
         self.gravar();
-        if let Some(ch) = &mut self.ch {
-            ch.escolhendo = true;
-            ch.pedido = Some(self.g.envio.clone());
-        }
+        let e = self.g.envio.no_plano(|r| self.tem(r));
         self.pedir(Pedido::Mostrar(Tela {
             alvo,
             mesma,
-            nivel: self.g.envio.nivel(),
-            kbps: self.g.envio.kbps,
-            texto: self.g.envio.texto,
-            cursor: self.g.envio.cursor,
-            som: self.g.envio.escolha(),
+            nivel: e.nivel(),
+            kbps: e.kbps,
+            texto: e.texto,
+            cursor: e.cursor,
+            som: e.escolha(),
         }));
+        if let Some(ch) = &mut self.ch {
+            ch.escolhendo = true;
+            ch.pedido = Some(e);
+        }
         cx.notify();
     }
 
@@ -949,12 +1093,62 @@ impl Janela {
         cx.notify();
     }
 
-    pub fn volume(&mut self, id: &str, v: f64, cx: &mut Context<Self>) {
+    /// Como a pessoa quer ouvir uma transmissão: a voz, a tela e cada arquivo têm o seu som.
+    pub fn som_de(&self, id: &str, canal: &'static str) -> guardado::Som {
+        let Some(ch) = &self.ch else { return Default::default() };
+        match ch.pessoas.iter().find(|p| p.id == id).and_then(|p| p.conta.as_deref()) {
+            Some(conta) => self.g.som_de(conta, canal),
+            None => ch.sons.get(&(id.to_owned(), canal)).copied().unwrap_or_default(),
+        }
+    }
+
+    pub fn mudar_som(&mut self, id: &str, canal: &'static str, s: guardado::Som, cx: &mut Context<Self>) {
         let Some(ch) = &mut self.ch else { return };
-        let v = v.clamp(0., 2.);
-        ch.volumes.insert(id.into(), v);
-        for canal in ["mic", "screen"] {
-            self.pedir(Pedido::Volume { id: id.into(), canal, v });
+        let conta = ch.pessoas.iter().find(|p| p.id == id).and_then(|p| p.conta.clone());
+        // A mesma pessoa em dois aparelhos é uma só.
+        let ids: Vec<String> = match &conta {
+            Some(c) => ch.pessoas.iter().filter(|p| p.conta.as_ref() == Some(c)).map(|p| p.id.clone()).collect(),
+            None => vec![id.into()],
+        };
+        match conta {
+            Some(c) => self.g.lembrar_som(&c, canal, s),
+            None => drop(ch.sons.insert((id.into(), canal), s)),
+        }
+        for id in ids {
+            self.pedir(Pedido::Volume { id, canal, v: s.vale() });
+        }
+        cx.notify();
+    }
+
+    pub fn trocar_mudo(&mut self, id: &str, canal: &'static str, cx: &mut Context<Self>) {
+        let s = self.som_de(id, canal);
+        // Quem baixou até zero e toca para ouvir espera ouvir.
+        let s = match s {
+            guardado::Som { volume, mudo: false } if volume > 0. => guardado::Som { volume, mudo: true },
+            guardado::Som { volume, .. } => guardado::Som { volume: if volume > 0. { volume } else { 1. }, mudo: false },
+        };
+        self.mudar_som(id, canal, s, cx);
+        self.gravar();
+    }
+
+    /// Quem chega já entra no volume que a pessoa escolheu da outra vez.
+    fn lembrar_sons(&self, p: &Pessoa) {
+        let Some(conta) = &p.conta else { return };
+        for v in self.g.volumes.iter().filter(|v| v.de == *conta) {
+            if let Some(canal) = motor::receptor::canal(&v.canal) {
+                self.pedir(Pedido::Volume { id: p.id.clone(), canal, v: v.som.vale() });
+            }
+        }
+    }
+
+    pub fn trocar_so_transmissoes(&mut self, cx: &mut Context<Self>) {
+        self.g.so_transmissoes = !self.g.so_transmissoes;
+        self.gravar();
+        if self.g.so_transmissoes
+            && let Some(ch) = &mut self.ch
+        {
+            // Quem pede só as transmissões quer ver todas.
+            (ch.foco, ch.grade) = (None, true);
         }
         cx.notify();
     }
@@ -977,7 +1171,7 @@ impl Janela {
         let api = self.api.clone();
         let vai = cx.background_spawn(async move {
             let token = janela.esperar()?;
-            anyhow::Ok(Conta { nome: api.nome_da_conta(&token)?, token })
+            anyhow::Ok((api.perfil(&token)?, token))
         });
         self.vez_da_conta += 1;
         let vez = self.vez_da_conta;
@@ -986,9 +1180,10 @@ impl Janela {
             let _ = j.update(cx, |j, cx| match r {
                 // Fechar o diálogo é desistir, mesmo com a resposta a caminho.
                 _ if j.vez_da_conta != vez || !matches!(j.dialogo, Some(Dialogo::Conta { esperando: Some(_), .. })) => {}
-                Ok(c) => {
-                    j.recado(format!("Você entrou como {}.", c.nome), cx);
-                    j.guardar_conta(Some(c), cx);
+                Ok((p, token)) => {
+                    j.recado(format!("Você entrou como {}.", p.nome), cx);
+                    j.guardar_conta(Some(Conta { nome: p.nome.clone(), token }), cx);
+                    j.chegou_perfil(p, cx);
                     j.dialogo = None;
                 }
                 Err(e) => {

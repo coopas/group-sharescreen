@@ -1,5 +1,6 @@
 //! Fontes e codificadores. Cada nível é codificado uma vez, só enquanto alguém assiste nele.
 
+use crate::Trancar;
 use crate::{
     computador::{self, Escolha, Ouvinte},
     hub::{Hub, Quadro},
@@ -96,7 +97,7 @@ pub(crate) fn vigiar(p: &gst::Pipeline, quem: &'static str) -> Parou {
         bus.set_sync_handler(move |_, m| {
             match m.view() {
                 gst::MessageView::Error(e) => {
-                    eprintln!("{quem}: {} ({:?})", e.error(), e.debug());
+                    crate::anota!("{quem}: {} ({:?})", e.error(), e.debug());
                     if let Some(previa) = m.src().and_then(da_previa) {
                         calar(&previa);
                         return gst::BusSyncReply::Drop;
@@ -337,7 +338,7 @@ impl Codificador {
         saida.set_callbacks(publicar_em(
             hub,
             0,
-            dentro.degraus.lock().unwrap()[0].codificados.clone(),
+            dentro.degraus.trancar()[0].codificados.clone(),
         ));
         dentro.pipeline.set_state(gst::State::Playing)?;
         Ok(Self(dentro))
@@ -383,7 +384,7 @@ impl Codificador {
     /// Na partida ainda não liga nada: chame de novo.
     pub fn previa(&self, cabe: (u32, u32), ver: &Previa) -> Result<()> {
         let d = &self.0;
-        let mut espelho = d.espelho.lock().unwrap();
+        let mut espelho = d.espelho.trancar();
         if d.so_repassa || cabe.0 == 0 || cabe.1 == 0 {
             if let Some(e) = espelho.take() {
                 d.desligar(e.bin, e.saida);
@@ -391,7 +392,7 @@ impl Codificador {
             return Ok(());
         }
         if let Some(e) = &*espelho {
-            let mut a = e.ajuste.lock().unwrap();
+            let mut a = e.ajuste.trancar();
             if a.cabe != cabe {
                 a.cabe = cabe;
                 a.aplicar();
@@ -400,7 +401,7 @@ impl Codificador {
         }
         // Nascendo junto com um codificador, a prévia fazia o driver da placa recusar os primeiros quadros
         // ("internal encoding error") e a transmissão parava. Ela espera a vez.
-        let calmo = d.degraus.lock().unwrap().iter().all(|g| g.ramo.is_none() || g.aquecido);
+        let calmo = d.degraus.trancar().iter().all(|g| g.ramo.is_none() || g.aquecido);
         if d.tamanho().is_some() && d.nasceu.elapsed() > PARTIDA && calmo {
             *espelho = Some(d.espelhar(cabe, ver.clone())?);
         }
@@ -419,7 +420,7 @@ impl Codificador {
         if d.so_repassa {
             return Ok(());
         }
-        let mut degraus = d.degraus.lock().unwrap();
+        let mut degraus = d.degraus.trancar();
         let g = &mut degraus[nivel];
         let Some(fonte) = d.tamanho() else {
             return Ok(());
@@ -439,7 +440,7 @@ impl Codificador {
     }
 
     pub fn kbps(&self, nivel: usize, v: u32) {
-        let g = &mut self.0.degraus.lock().unwrap()[nivel];
+        let g = &mut self.0.degraus.trancar()[nivel];
         let mudou = std::mem::replace(&mut g.kbps, v) != v;
         // Nesta placa, até repetir o valor custa um quadro inteiro.
         if let Some(r) = g.ramo.as_ref().filter(|_| g.aquecido && mudou) {
@@ -449,7 +450,7 @@ impl Codificador {
 
     /// Bits em uso neste nível.
     pub fn kbps_atual(&self, nivel: usize) -> u32 {
-        self.0.degraus.lock().unwrap()[nivel].kbps
+        self.0.degraus.trancar()[nivel].kbps
     }
 
     pub fn pedir_chave(&self, nivel: usize) {
@@ -460,8 +461,7 @@ impl Codificador {
     pub fn codificados(&self, nivel: usize) -> u64 {
         self.0
             .degraus
-            .lock()
-            .unwrap()
+            .trancar()
             .get(nivel)
             .map_or(0, |g| g.codificados.load(Relaxed))
     }
@@ -570,7 +570,7 @@ impl Dentro {
                 && let Some(c) = c.caps().structure(0)
                 && let (Ok(l), Ok(h)) = (c.get::<i32>("width"), c.get::<i32>("height"))
             {
-                let mut a = a.lock().unwrap();
+                let mut a = a.trancar();
                 a.fonte = Some((l as u32, h as u32));
                 a.aplicar();
             }
@@ -616,7 +616,7 @@ impl Dentro {
         let ramo = Mutex::new(Some(bin));
         // Só entre dois quadros: soltar no meio de um derruba o pipeline inteiro.
         saida.add_probe(gst::PadProbeType::IDLE, move |pad, _| {
-            let Some(bin) = ramo.lock().unwrap().take() else {
+            let Some(bin) = ramo.trancar().take() else {
                 return gst::PadProbeReturn::Remove;
             };
             if let Some(par) = pad.peer() {
@@ -640,7 +640,7 @@ impl Dentro {
 
     fn pedir_chave(&self, nivel: usize) {
         // Sem ramo não há o que pedir: um codificador novo já nasce em quadro-chave.
-        let enc = self.degraus.lock().unwrap()[nivel]
+        let enc = self.degraus.trancar()[nivel]
             .ramo
             .as_ref()
             .map(|r| r.enc.clone());
@@ -658,7 +658,7 @@ fn aquecer(d: Weak<Dentro>, nivel: usize, vez: u64) {
     std::thread::spawn(move || {
         std::thread::sleep(SUBIR_EM);
         let Some(d) = d.upgrade() else { return };
-        let g = &mut d.degraus.lock().unwrap()[nivel];
+        let g = &mut d.degraus.trancar()[nivel];
         if let Some(r) = g.ramo.as_ref().filter(|_| g.vez == vez) {
             if g.kbps > KBPS_INICIAL {
                 d.bits(&r.enc, g.kbps);
@@ -685,7 +685,7 @@ fn limitar(pad: &gst::Pad, fps: u32) {
     let ritmo = Mutex::new(Ritmo::novo(fps));
     pad.add_probe(gst::PadProbeType::BUFFER, move |_, i| {
         match i.buffer().and_then(|b| b.pts()) {
-            Some(t) if !ritmo.lock().unwrap().passa(t.nseconds()) => gst::PadProbeReturn::Drop,
+            Some(t) if !ritmo.trancar().passa(t.nseconds()) => gst::PadProbeReturn::Drop,
             _ => gst::PadProbeReturn::Ok,
         }
     });

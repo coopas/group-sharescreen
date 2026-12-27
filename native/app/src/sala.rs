@@ -51,6 +51,8 @@ pub enum Pedido {
     SomDaTela(Escolha),
     Dizer(String),
     Volume { id: String, canal: &'static str, v: f64 },
+    /// Outro nome ou outra foto, sem sair da sala.
+    Registrar { nome: String, conta: Option<String> },
     /// O tamanho do quadro na janela. Zero: está fora da vista.
     Cabe { id: String, canal: &'static str, largura: u32, altura: u32 },
     /// A pessoa viu a pausa até onde precisava e apertou Continuar.
@@ -86,6 +88,8 @@ pub enum Aviso {
     Entrou { eu: String },
     Pessoas(Vec<Pessoa>),
     Falando(BTreeSet<String>),
+    /// Segunda tela, outra câmera, arquivo tocando: pessoa e canal.
+    Extras(BTreeSet<(String, &'static str)>),
     Conversa(Vec<Mensagem>),
     Mensagem(Mensagem),
     Apagada(String),
@@ -190,6 +194,7 @@ struct Chamada {
     previa: Previa,
     energias: HashMap<String, f64>,
     falando: BTreeSet<String>,
+    extras: BTreeSet<(String, &'static str)>,
     anuncio: bool,
     gate: Option<Gate>,
     parceiros: bool,
@@ -303,6 +308,7 @@ impl Centro {
                 c.cabem.insert((id, canal), (largura, altura));
                 c.acertar();
             }
+            Pedido::Registrar { nome, conta } => c.s.registrar(nome, conta),
             Pedido::Dizer(texto) => c.s.dizer(ParaServidor::Chat { texto }),
             Pedido::Mostrar(t) => self.escolher(t),
             Pedido::PararTela => {
@@ -391,6 +397,7 @@ impl Centro {
             previa: Arc::new(move |i| quadros.por(EU, "screen", i)),
             energias: HashMap::new(),
             falando: BTreeSet::new(),
+            extras: BTreeSet::new(),
             anuncio: false,
             gate: None,
             parceiros,
@@ -577,13 +584,14 @@ impl Centro {
                 p.screen = ligado.screen;
                 p.camera = ligado.camera;
             }),
-            Evento::Nome { id, nome } => c.quem(&id, |p| p.name = nome),
+            Evento::Nome { id, nome, foto } => c.quem(&id, |p| (p.name, p.foto) = (nome, foto)),
             outro => {
                 mudou = false;
                 match outro {
                     Evento::Conversa(m) => self.avisar(Aviso::Conversa(m)),
                     Evento::Mensagem(m) => self.avisar(Aviso::Mensagem(m)),
                     Evento::MensagemApagada(id) => self.avisar(Aviso::Apagada(id)),
+                    Evento::NomeRecusado(m) => self.recado(format!("A sala não aceitou o nome novo: {m}")),
                     Evento::MensagemRecusada(m) => self.recado(format!("Mensagem não enviada: {m}")),
                     Evento::Caiu | Evento::Esperando { .. } => self.avisar(Aviso::Conexao(Conexao::Voltando)),
                     Evento::PararVideo(m) => self.recado(por_que_parou(&m)),
@@ -630,6 +638,11 @@ impl Centro {
                 "permissao:mic" => "A administração da sala desligou os microfones.".into(),
                 m => format!("O microfone parou: {m}"),
             }));
+        }
+        let extras = c.plateia.extras();
+        if extras != c.extras {
+            c.extras.clone_from(&extras);
+            avisos.push(Aviso::Extras(extras));
         }
         let falando = c.ouvir();
         if falando != c.falando {
@@ -739,11 +752,10 @@ impl Chamada {
 
     /// Volume e tamanho valem também para a conexão que ainda vai abrir, por isso são repetidos.
     fn acertar(&self) {
-        for p in &self.pessoas {
-            for canal in ["mic", "screen", "camera"] {
-                let v = self.volumes.get(&(p.id.clone(), canal)).copied().unwrap_or(1.0);
-                self.plateia.volume(&p.id, canal, if self.surdo { 0.0 } else { v });
-            }
+        let anunciados = self.pessoas.iter().flat_map(|p| ["mic", "screen", "camera"].map(|c| (p.id.clone(), c)));
+        for chave in anunciados.chain(self.extras.iter().cloned()) {
+            let v = self.volumes.get(&chave).copied().unwrap_or(1.0);
+            self.plateia.volume(&chave.0, chave.1, if self.surdo { 0.0 } else { v });
         }
         if let Some(t) = &self.tela {
             t.previa(self.cabem.get(&(EU.into(), "screen")).copied().unwrap_or_default(), &self.previa);

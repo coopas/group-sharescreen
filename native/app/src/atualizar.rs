@@ -1,0 +1,163 @@
+//! Mantém o app na última versão: procura sozinho, baixa fora de chamada e troca quando o app fecha ou quando a
+//! pessoa toca em "Reiniciar agora".
+
+use crate::janela::Janela;
+use gpui::{AppContext, AsyncApp, Context, WeakEntity};
+use motor::atualiza::{self, Jeito, Nova};
+use std::{
+    path::PathBuf,
+    sync::{Mutex, MutexGuard},
+    time::Duration,
+};
+
+const PRIMEIRA: Duration = Duration::from_secs(6);
+const DE_NOVO: Duration = Duration::from_secs(4 * 3600);
+/// De quanto em quanto tempo olha se a chamada acabou.
+const ESPERA: Duration = Duration::from_secs(60);
+
+/// O que a janela mostra.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum Versao {
+    #[default]
+    Atual,
+    Procurando,
+    Baixando(String),
+    /// Baixada e conferida: entra quando o app fechar.
+    Pronta(String),
+    /// Existe, mas quem troca é a pessoa: pacote do sistema ou troca que não deu certo.
+    AMao(String),
+    Falhou,
+}
+
+struct Pronta {
+    jeito: Jeito,
+    versao: String,
+    arquivo: PathBuf,
+    reabrir: bool,
+}
+
+/// Fica fora da janela porque é usada depois que ela fecha.
+static PRONTA: Mutex<Option<Pronta>> = Mutex::new(None);
+
+fn pronta() -> MutexGuard<'static, Option<Pronta>> {
+    PRONTA.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn pasta() -> PathBuf {
+    crate::guardado::cache().join("atualizacao")
+}
+
+/// Chame por último, com a sala já avisada da saída.
+pub fn ao_fechar() {
+    let Some(p) = pronta().take() else { return };
+    // Outra janela do app aberta ainda usa os arquivos daqui; ela troca quando fechar.
+    if !motor::diario::sozinho() || !atualiza::vale_tentar(&pasta(), &p.versao) {
+        return;
+    }
+    match atualiza::aplicar(&p.jeito, &p.arquivo, p.reabrir) {
+        Ok(()) => motor::anota!("trocando para a versão {}", p.versao),
+        Err(e) => motor::anota!("não consegui trocar para a versão {}: {e:#}", p.versao),
+    }
+}
+
+fn buscar(jeito: &Jeito) -> anyhow::Result<Option<Nova>> {
+    let nova = atualiza::procurar(jeito)?;
+    if nova.is_none() {
+        let _ = std::fs::remove_dir_all(pasta());
+    }
+    Ok(nova)
+}
+
+impl Janela {
+    pub fn acompanhar_versoes(&self, cx: &mut Context<Self>) {
+        let Some(jeito) = self.jeito.clone() else { return };
+        cx.spawn(async move |j: WeakEntity<Self>, cx: &mut AsyncApp| {
+            cx.background_executor().timer(PRIMEIRA).await;
+            loop {
+                // Baixar durante a chamada disputaria a rede com a tela.
+                let Ok((quer, ocupada)) = j.update(cx, |j, _| (j.g.atualizar, j.ch.is_some())) else { return };
+                if ocupada {
+                    cx.background_executor().timer(ESPERA).await;
+                    continue;
+                }
+                if quer {
+                    Self::atualizar(&j, jeito.clone(), false, cx).await;
+                }
+                cx.background_executor().timer(DE_NOVO).await;
+            }
+        })
+        .detach();
+    }
+
+    /// O botão "Procurar agora".
+    pub fn procurar_versao(&mut self, cx: &mut Context<Self>) {
+        let Some(jeito) = self.jeito.clone() else { return };
+        if matches!(self.versao, Versao::Procurando | Versao::Baixando(_)) {
+            return;
+        }
+        cx.spawn(async move |j: WeakEntity<Self>, cx: &mut AsyncApp| Self::atualizar(&j, jeito, true, cx).await).detach();
+    }
+
+    async fn atualizar(j: &WeakEntity<Self>, jeito: Jeito, pedido: bool, cx: &mut AsyncApp) {
+        let mostrar = |v: Versao, cx: &mut AsyncApp| {
+            let _ = j.update(cx, |j, cx| {
+                j.versao = v;
+                cx.notify();
+            });
+        };
+        let antes = j.update(cx, |j, _| j.versao.clone()).unwrap_or_default();
+        if pedido {
+            mostrar(Versao::Procurando, cx);
+        }
+        let como = jeito.clone();
+        let nova = match cx.background_spawn(async move { buscar(&como) }).await {
+            Ok(Some(n)) => n,
+            Ok(None) => return mostrar(Versao::Atual, cx),
+            Err(e) => {
+                motor::anota!("versões: {e:#}");
+                // Sem rede, o que já estava baixado continua valendo.
+                let volta = if matches!(antes, Versao::Pronta(_) | Versao::AMao(_)) || !pedido { antes } else { Versao::Falhou };
+                return mostrar(volta, cx);
+            }
+        };
+        let versao = nova.versao.clone();
+        if jeito == Jeito::Sistema || !atualiza::ainda_vale(&pasta(), &versao) {
+            return mostrar(Versao::AMao(versao), cx);
+        }
+        if !matches!(&antes, Versao::Pronta(v) if *v == versao) {
+            mostrar(Versao::Baixando(versao.clone()), cx);
+        }
+        match cx.background_spawn(async move { atualiza::baixar(&nova, &pasta()) }).await {
+            Ok(arquivo) => {
+                *pronta() = Some(Pronta { jeito, versao: versao.clone(), arquivo, reabrir: false });
+                mostrar(Versao::Pronta(versao), cx);
+            }
+            Err(e) => {
+                motor::anota!("baixando a versão {versao}: {e:#}");
+                mostrar(if pedido { Versao::Falhou } else { Versao::Atual }, cx);
+            }
+        }
+    }
+
+    pub fn reiniciar(&mut self, cx: &mut Context<Self>) {
+        if self.ch.is_some() {
+            return self.recado("Saia da chamada antes de reiniciar.", cx);
+        }
+        if let Some(p) = pronta().as_mut() {
+            p.reabrir = true;
+        }
+        cx.quit();
+    }
+
+    pub fn trocar_atualizar(&mut self, cx: &mut Context<Self>) {
+        self.g.atualizar = !self.g.atualizar;
+        self.gravar();
+        if self.g.atualizar {
+            self.procurar_versao(cx);
+        } else {
+            *pronta() = None;
+            self.versao = Versao::Atual;
+        }
+        cx.notify();
+    }
+}

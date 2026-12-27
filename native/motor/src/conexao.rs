@@ -1,5 +1,6 @@
 //! O que envio e recepção têm em comum: abrir o caminho até a pessoa e saber se ele está de pé.
 
+use crate::Trancar;
 use crate::{
     encoder::{acertar_relogio, vigiar},
     proto::{Candidato, Midia, Papel, Tipo},
@@ -116,7 +117,7 @@ impl Conexao {
             return;
         };
         let d = gst_webrtc::WebRTCSessionDescription::new(tipo, sdp);
-        let mut r = self.remoto.lock().unwrap();
+        let mut r = self.remoto.trancar();
         self.webrtc
             .emit_by_name::<()>("set-remote-description", &[&d, &pronta]);
         r.descrito = true;
@@ -126,7 +127,7 @@ impl Conexao {
     }
 
     pub fn candidato(&self, c: Candidato) {
-        let mut r = self.remoto.lock().unwrap();
+        let mut r = self.remoto.trancar();
         if c.candidate.is_empty() {
         } else if r.descrito {
             self.aplicar(c.sdp_m_line_index, &c.candidate);

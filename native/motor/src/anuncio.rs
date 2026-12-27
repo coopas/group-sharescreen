@@ -68,7 +68,7 @@ impl Anuncio {
         match fim.as_ref().map(|m| m.view()) {
             Some(gst::MessageView::Eos(_)) => Situacao::Acabou,
             Some(gst::MessageView::Error(e)) => {
-                eprintln!("anúncio: {}", e.error());
+                crate::anota!("anúncio: {}", e.error());
                 Situacao::Falhou
             }
             _ => Situacao::Tocando {

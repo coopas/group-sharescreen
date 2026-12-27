@@ -1,5 +1,6 @@
 //! Recebe tela, câmera e microfone de quem está na sala.
 
+use crate::Trancar;
 use crate::{
     conexao::{Conexao, Estado, Ice},
     emissor::TWCC,
@@ -15,7 +16,7 @@ use gstreamer as gst;
 use gstreamer_video::{self as gst_video, prelude::*};
 use gstreamer_webrtc as gst_webrtc;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
@@ -137,7 +138,7 @@ impl Receptor {
             match receber(&p, pad, &chave, &guarda, &fim) {
                 Ok(true) => drop(faixa.send(chave.clone())),
                 Ok(false) => {}
-                Err(e) => eprintln!("recepção: {e:#}"),
+                Err(e) => crate::anota!("recepção: {e:#}"),
             }
         });
         c.ligar()?;
@@ -153,7 +154,7 @@ impl Receptor {
                     .flatten()
                     .and_then(|r| r.get::<gst_webrtc::WebRTCSessionDescription>("answer").ok());
                 let (Some(r), Some(w)) = (r, fraco.upgrade()) else {
-                    return eprintln!("recepção: sem resposta");
+                    return crate::anota!("recepção: sem resposta");
                 };
                 let Ok(sdp) = r.sdp().as_text() else { return };
                 let sdp = Sdp {
@@ -258,7 +259,7 @@ fn receber(
             recurso,
             descer,
         } = *leitura();
-        numeros.lock().unwrap().decodificador = d.into();
+        numeros.trancar().decodificador = d.into();
         let ver = if fim.janela.is_some() {
             let r = recurso.map(|r| format!("({r})")).unwrap_or_default();
             format!(
@@ -286,7 +287,7 @@ fn receber(
     if video {
         contar_imagem(&bin, numeros.clone(), fim)?;
     } else {
-        let mut a = fim.ajuste.lock().unwrap();
+        let mut a = fim.ajuste.trancar();
         a.som = bin.by_name("som");
         a.aplicar();
         // Antes do volume: quem está mudo aqui continua falando lá.
@@ -298,7 +299,7 @@ fn receber(
             let canais = pad
                 .current_caps()
                 .and_then(|c| c.structure(0)?.get::<i32>("channels").ok());
-            let mut n = numeros.lock().unwrap();
+            let mut n = numeros.trancar();
             n.canais = canais.unwrap_or(0) as u32;
             n.energia_audio += i
                 .buffer()
@@ -342,17 +343,17 @@ fn contar_imagem(bin: &gst::Bin, numeros: Arc<Mutex<Numeros>>, fim: &Fim) -> Res
         .and_then(|e| e.static_pad("src"))
         .context("decodificador")?;
     let ajuste = fim.ajuste.clone();
-    ajuste.lock().unwrap().filtro = bin.by_name("tamanho");
+    ajuste.trancar().filtro = bin.by_name("tamanho");
     sai.add_probe(
         gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_DOWNSTREAM,
         move |_, i| {
             if i.buffer().is_some() {
-                numeros.lock().unwrap().quadros += 1;
+                numeros.trancar().quadros += 1;
             } else if let Some(gst::EventView::Caps(c)) = i.event().map(|e| e.view())
                 && let Ok(v) = gst_video::VideoInfo::from_caps(c.caps())
             {
-                numeros.lock().unwrap().largura = v.width();
-                let mut a = ajuste.lock().unwrap();
+                numeros.trancar().largura = v.width();
+                let mut a = ajuste.trancar();
                 a.fonte = Some((v.width(), v.height()));
                 a.aplicar();
             }
@@ -368,17 +369,22 @@ pub(crate) fn copiar(b: &gst::BufferRef, caps: &gst::CapsRef) -> Option<Imagem> 
         .filter(|v| v.format() == gst_video::VideoFormat::Bgra)?;
     let q = gst_video::VideoFrameRef::from_buffer_ref_readable(b, &v).ok()?;
     let (linha, passo) = (v.width() as usize * 4, q.plane_stride()[0] as usize);
-    let mut bgra = Vec::with_capacity(linha * v.height() as usize);
-    q.plane_data(0)
-        .ok()?
-        .chunks(passo)
-        .take(v.height() as usize)
-        .for_each(|l| bgra.extend_from_slice(&l[..linha]));
+    let bgra = juntar(q.plane_data(0).ok()?, linha, passo, v.height() as usize)?;
     Some(Imagem {
         largura: v.width(),
         altura: v.height(),
         bgra,
     })
+}
+
+/// Tira a sobra do fim de cada linha. Imagem menor do que diz ser é recusada: um pânico aqui, dentro do
+/// GStreamer, fecharia o app.
+fn juntar(dados: &[u8], linha: usize, passo: usize, altura: usize) -> Option<Vec<u8>> {
+    let mut junto = Vec::with_capacity(linha * altura);
+    for i in 0..altura {
+        junto.extend_from_slice(dados.get(i * passo..)?.get(..linha)?);
+    }
+    Some(junto)
 }
 
 /// Pessoa e canal.
@@ -463,7 +469,7 @@ impl Plateia {
             .canais
             .get(&(id.to_owned(), canal.to_owned()))
         {
-            let mut a = v.ajuste.lock().unwrap();
+            let mut a = v.ajuste.trancar();
             if muda(&mut a) {
                 a.aplicar();
             }
@@ -494,7 +500,7 @@ impl Plateia {
             .get(&(id.to_owned(), canal.to_owned()))?
             .r
             .as_ref()?;
-        let n = r.numeros.lock().unwrap().clone();
+        let n = r.numeros.trancar().clone();
         Some(n)
     }
 
@@ -508,6 +514,13 @@ impl Plateia {
             v.pedido = (n, parado);
             d.dizer_qualidade(&c);
         }
+    }
+
+    /// Telas, câmeras e arquivos além dos que o servidor anuncia.
+    pub fn extras(&self) -> BTreeSet<(String, &'static str)> {
+        let d = tranca(&self.dentro);
+        let com_imagem = d.canais.iter().filter(|(_, v)| v.r.is_some());
+        com_imagem.filter_map(|((id, c), _)| CANAIS[3..].iter().find(|x| *x == c).map(|c| (id.clone(), *c))).collect()
     }
 
     /// Conexões abertas agora.
@@ -537,11 +550,23 @@ impl Drop for Plateia {
     }
 }
 
-const CANAIS: [&str; 3] = ["mic", "screen", "camera"];
+/// Tudo o que alguém pode mandar. Os três primeiros são os anunciados pelo servidor; os outros (segunda tela,
+/// outra câmera, arquivo tocando) só aparecem quando a oferta chega.
+pub const CANAIS: [&str; 24] = [
+    "mic", "screen", "camera", "screen2", "screen3", "screen4", "screen5", "screen6", "screen7", "screen8", "screen9",
+    "screen10", "camera2", "camera3", "camera4", "camera5", "camera6", "camera7", "camera8", "camera9", "camera10",
+    "file1", "file2", "file3",
+];
+/// Conexões de uma pessoa só: cada uma custa um decodificador.
+const POR_PESSOA: usize = 9;
 const CANDIDATOS_MAX: usize = 64;
 
+pub fn canal(nome: &str) -> Option<&'static str> {
+    CANAIS.into_iter().find(|c| *c == nome)
+}
+
 fn tranca(d: &Mutex<Dentro>) -> MutexGuard<'_, Dentro> {
-    d.lock().unwrap()
+    d.trancar()
 }
 
 impl Vindo {
@@ -591,7 +616,12 @@ impl Dentro {
 
     fn midia(&mut self, de: String, m: Midia) {
         // Cada oferta custa uma conexão: só vale o que o app mostra, de quem está na sala.
-        if !CANAIS.contains(&m.channel.as_str()) || !self.pessoas.contains_key(&de) {
+        if canal(&m.channel).is_none() || !self.pessoas.contains_key(&de) {
+            return;
+        }
+        if !self.canais.contains_key(&(de.clone(), m.channel.clone()))
+            && self.canais.keys().filter(|(d, _)| *d == de).count() >= POR_PESSOA
+        {
             return;
         }
         let c = (de, m.channel);
@@ -625,7 +655,7 @@ impl Dentro {
                         v.guardados.drain(..).for_each(|x| r.c.candidato(x));
                         v.r = Some(r);
                     }
-                    Err(e) => eprintln!("recepção: {e:#}"),
+                    Err(e) => crate::anota!("recepção: {e:#}"),
                 }
             }
             (Tipo::Ice, _, Some(x)) => {
@@ -732,5 +762,18 @@ mod testes {
             Some(7)
         );
         assert_eq!(numero_da_medida(&o("a=sendrecv")), None);
+    }
+}
+
+#[cfg(test)]
+mod testes_da_copia {
+    use super::juntar;
+
+    #[test]
+    fn imagem_torta_e_recusada_sem_panico() {
+        assert_eq!(juntar(&[1, 2, 0, 3, 4, 0], 2, 3, 2), Some(vec![1, 2, 3, 4]));
+        assert_eq!(juntar(&[1, 2, 0, 3, 4], 2, 3, 2), Some(vec![1, 2, 3, 4]), "a última linha pode vir sem a sobra");
+        assert_eq!(juntar(&[1, 2, 0, 3], 2, 3, 2), None);
+        assert_eq!(juntar(&[], 4, 0, 1), None);
     }
 }

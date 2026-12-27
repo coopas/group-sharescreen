@@ -1,5 +1,6 @@
 //! Mostra um canal para a sala inteira: abre, refaz e fecha a conexão de cada pessoa.
 
+use crate::Trancar;
 use crate::{
     adaptacao::{Adaptacao, Bits, Decisao, TURN_KBPS, alvo_kbps, fundo},
     computador::Escolha,
@@ -167,7 +168,7 @@ impl Transmissao {
 
     /// Quem pediu para não receber, para a próxima transmissão respeitar.
     pub fn parados(&self) -> BTreeSet<String> {
-        self.parados.lock().unwrap().clone()
+        self.parados.trancar().clone()
     }
 
     /// Troca de quais programas o som do computador vai.
@@ -182,7 +183,7 @@ impl Transmissao {
         if let Some(c) = &self.codificador
             && let Err(e) = c.previa(cabe, ver)
         {
-            eprintln!("prévia: {e:#}");
+            crate::anota!("prévia: {e:#}");
         }
     }
 
@@ -297,7 +298,7 @@ impl Sala {
                         self.chegou(p.id);
                     }
                     Some(Evento::Saiu(id)) => {
-                        self.parados.lock().unwrap().remove(&id);
+                        self.parados.trancar().remove(&id);
                         self.pessoas.remove(&id);
                     }
                     Some(Evento::Midia { de, dado }) => self.midia(&de, dado),
@@ -318,7 +319,7 @@ impl Sala {
 
     fn chegou(&mut self, id: String) {
         let (escada, texto, codec) = (&self.escada, self.texto, self.codec);
-        let parada = self.parados.lock().unwrap().contains(&id);
+        let parada = self.parados.trancar().contains(&id);
         self.pessoas.entry(id).or_insert_with(|| Quem {
             vez: if parada { Vez::Parada } else { Vez::Fila(Instant::now()) },
             adaptacao: Adaptacao::nova(escada.clone(), texto, codec, Instant::now().into_std()),
@@ -355,11 +356,11 @@ impl Sala {
             }
             Tipo::Stop => {
                 q.vez = Vez::Parada;
-                self.parados.lock().unwrap().insert(de.into());
+                self.parados.trancar().insert(de.into());
             }
             Tipo::Resume => {
                 q.vez = Vez::Fila(Instant::now());
-                self.parados.lock().unwrap().remove(de);
+                self.parados.trancar().remove(de);
             }
             Tipo::ReconnectRequest if !matches!(q.vez, Vez::Parada) => q.refazer(),
             _ => {}
