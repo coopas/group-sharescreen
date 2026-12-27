@@ -961,6 +961,18 @@ impl Janela {
                         })),
                     ))
                     .child(opcao(
+                        "Entrar com o microfone ligado",
+                        "Desligado, você entra só ouvindo.",
+                        chave("ch-mic", self.g.mic_ao_entrar, &c).on_click(cx.listener(|j, _, _, cx| {
+                            j.g.mic_ao_entrar = !j.g.mic_ao_entrar;
+                            j.gravar();
+                            cx.notify();
+                        })),
+                    )),
+            )
+            .child(
+                bloco("Abrir e fechar")
+                    .child(opcao(
                         "Continuar aberto ao fechar a janela",
                         "O app fica no ícone perto do relógio, sem sair da chamada. O botão direito nele fecha de vez.",
                         chave("ch-fundo", self.g.fundo, &c).on_click(cx.listener(|j, _, _, cx| j.trocar_fundo(cx))),
@@ -970,15 +982,6 @@ impl Janela {
                         "Começa quieto, só com o ícone.",
                         chave("ch-partida", self.partida, &c).on_click(cx.listener(|j, _, _, cx| j.trocar_partida(cx))),
                     ))
-                    .child(opcao(
-                        "Entrar com o microfone ligado",
-                        "Desligado, você entra só ouvindo.",
-                        chave("ch-mic", self.g.mic_ao_entrar, &c).on_click(cx.listener(|j, _, _, cx| {
-                            j.g.mic_ao_entrar = !j.g.mic_ao_entrar;
-                            j.gravar();
-                            cx.notify();
-                        })),
-                    )),
             )
             .child(
                 bloco("Sobre")
