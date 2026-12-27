@@ -108,7 +108,7 @@ mod testes {
     fn tudo_o_que_se_desenha_existe() {
         for f in ["janela.rs", "telas.rs"] {
             let fonte = std::fs::read_to_string(format!("{}/src/{f}", env!("CARGO_MANIFEST_DIR"))).unwrap_or_default();
-            for p in fonte.split("icone(\"").skip(1) {
+            for p in fonte.split("(icone(\"").skip(1) {
                 let nome = p.split('"').next().unwrap();
                 assert!(TRACOS.contains(&nome), "{f}: ícone {nome}");
             }

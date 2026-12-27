@@ -232,6 +232,7 @@ fn envio(
         fonte,
         som,
         escolhido: por_nome(&o.nivel).context("nível desconhecido")?,
+        teto_kbps: None,
         texto: o.texto,
         codec: o.codec,
         ice: ice(),
@@ -245,14 +246,17 @@ async fn fonte_e_som(o: &Opcoes) -> Result<(Fonte, Option<FonteAudio>)> {
         // Antes de entrar na sala: quem desiste de escolher não chega a aparecer.
         "tela" => {
             println!("escolha a tela na janela do sistema");
-            Fonte::Tela(captura::escolher().await?)
+            Fonte::Tela {
+                alvo: captura::escolher(true).await?,
+                cursor: true,
+            }
         }
         _ => bail!(USO),
     };
     let som = match o.som.as_str() {
         "nenhum" => None,
         "teste" => Some(FonteAudio::Teste),
-        "sistema" => Some(FonteAudio::Sistema),
+        "sistema" => Some(FonteAudio::Sistema(Default::default())),
         _ => bail!(USO),
     };
     Ok((fonte, som))

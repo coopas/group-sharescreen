@@ -2,11 +2,12 @@
 
 use crate::{
     adaptacao::{Adaptacao, Bits, Decisao, TURN_KBPS, alvo_kbps, fundo},
+    computador::Escolha,
     conexao::{Estado, Ice},
     emissor::Emissor,
     encoder::{Codificador, CodificadorAudio, Fonte, FonteAudio},
     hub::Hub,
-    niveis::{Codec, Nivel, escada, por_nome},
+    niveis::{Codec, Nivel, com_teto, escada, por_nome},
     placa::placa,
     proto::{Midia, Papel, Tipo},
     rede::Rede,
@@ -39,6 +40,8 @@ pub struct Opcoes {
     pub fonte: Option<Fonte>,
     pub som: Option<FonteAudio>,
     pub escolhido: Nivel,
+    /// O máximo para cada pessoa. Vazio usa o do nível.
+    pub teto_kbps: Option<u32>,
     pub texto: bool,
     pub codec: Codec,
     pub ice: Ice,
@@ -59,7 +62,7 @@ pub struct Transmissao {
 impl Transmissao {
     pub fn abrir(s: Sessao, eventos: mpsc::Receiver<Evento>, o: Opcoes) -> Result<Self> {
         let escada = if o.fonte.is_some() {
-            escada(placa()?.limitar(o.escolhido), o.texto)
+            com_teto(escada(placa()?.limitar(o.escolhido), o.texto), o.teto_kbps)
         } else {
             vec![]
         };
@@ -142,6 +145,13 @@ impl Transmissao {
         if let Some(som) = &self.som {
             som.calar(sim);
             self.s.mostrar(&self.canal, !sim);
+        }
+    }
+
+    /// Troca de quais programas o som do computador vai.
+    pub fn escolher_som(&self, e: Escolha) {
+        if let Some(som) = &self.som {
+            som.escolher(e);
         }
     }
 

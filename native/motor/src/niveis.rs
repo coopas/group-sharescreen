@@ -89,6 +89,17 @@ pub fn escada(escolhido: Nivel, texto: bool) -> Vec<Nivel> {
     e
 }
 
+/// A escada com o máximo que a pessoa escolheu. O teto de cada nível é o dobro do valor da tabela.
+pub fn com_teto(mut escada: Vec<Nivel>, teto: Option<u32>) -> Vec<Nivel> {
+    if let Some(t) = teto {
+        let meio = (t / 2).max(1);
+        for (i, n) in escada.iter_mut().enumerate() {
+            n.kbps = if i == 0 { meio } else { n.kbps.min(meio) };
+        }
+    }
+    escada
+}
+
 /// Tamanho da imagem dentro do nível: mesma proporção, sem aumentar, lados pares para o H.264.
 pub fn encaixar((l, a): (u32, u32), n: Nivel) -> (u32, u32) {
     let f = (n.largura as f64 / l as f64)
@@ -120,6 +131,14 @@ mod tests {
 
     fn n(t: &str) -> Nivel {
         por_nome(t).unwrap()
+    }
+
+    #[test]
+    fn teto_da_pessoa_vale_em_todos_os_niveis() {
+        let kbps = |t| com_teto(escada(n("1080p60"), false), t).iter().map(|n| n.kbps).collect::<Vec<_>>();
+        assert_eq!(kbps(None), [5000, 2500, 1000]);
+        assert_eq!(kbps(Some(3000)), [1500, 1500, 1000]);
+        assert_eq!(kbps(Some(16000)), [8000, 2500, 1000]);
     }
 
     #[test]

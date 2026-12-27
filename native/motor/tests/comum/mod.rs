@@ -218,6 +218,7 @@ pub async fn transmitir_com(
         fonte: Some(Fonte::Teste),
         som: Some(FonteAudio::Teste),
         escolhido: por_nome("1080p60").unwrap(),
+        teto_kbps: None,
         texto: false,
         codec: Default::default(),
         ice: Ice::default(),

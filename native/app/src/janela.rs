@@ -3,7 +3,7 @@
 use crate::{
     campo::{Campo, Enviou},
     cores::{self, Cores},
-    guardado::{self, Conta, Guardado},
+    guardado::{self, Conta, Envio, Guardado, SomDaTela},
     sala::{Aviso, Conexao, Entrada, PAUSA, Pausa, Pedido, Quadros, Tela},
     sons::{self, Som},
 };
@@ -49,6 +49,8 @@ pub enum Dialogo {
     NaoExiste(String),
     Conta { esperando: bool, erro: Option<String> },
     Mostrar,
+    /// Trocar os programas do som com a tela já no ar.
+    SomDaTela,
     OutroAparelho(String),
     Aviso { titulo: String, texto: String },
     Volume(String),
@@ -71,6 +73,8 @@ pub struct Chamada {
     pub mic: bool,
     pub surdo: bool,
     pub tela: bool,
+    /// A tela no ar leva som, e dá para trocar de quem.
+    pub com_som: bool,
     /// A pessoa está escolhendo o que mostrar.
     pub escolhendo: bool,
     pub conexao: Option<Conexao>,
@@ -129,6 +133,12 @@ pub struct Janela {
     pub videos: HashMap<(String, String), Entity<Video>>,
     pub foco: FocusHandle,
     pub cheia: bool,
+    /// Os ajustes técnicos do envio estão abertos.
+    pub tecnico: bool,
+    /// Programas com som aberto agora.
+    pub apps: Vec<String>,
+    /// Quem codifica a tela neste computador, e se é lento.
+    pub codificador: Option<(&'static str, bool)>,
     /// Abrir a escolha da tela assim que entrar: veio do botão "Mostrar minha tela".
     mostrar_ao_entrar: bool,
     vistos: HashSet<(String, &'static str)>,
@@ -210,6 +220,9 @@ impl Janela {
             videos: HashMap::new(),
             foco: cx.focus_handle(),
             cheia: false,
+            tecnico: false,
+            apps: vec![],
+            codificador: None,
             mostrar_ao_entrar: false,
             vistos: HashSet::new(),
             pede: l.pede,
@@ -604,6 +617,7 @@ impl Janela {
             mic: false,
             surdo: false,
             tela: false,
+            com_som: false,
             escolhendo: false,
             conexao: None,
             foco: None,
@@ -733,6 +747,57 @@ impl Janela {
             self.alvo = 0;
         }
         self.dialogo = Some(Dialogo::Mostrar);
+        self.acompanhar_apps(cx);
+        if self.codificador.is_none() {
+            let placa = cx.background_spawn(async { motor::placa::placa().ok().map(|p| (p.nome, p.lenta)) });
+            cx.spawn(async move |j: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let p = placa.await;
+                let _ = j.update(cx, |j, cx| {
+                    j.codificador = p;
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    pub fn abrir_som_da_tela(&mut self, cx: &mut Context<Self>) {
+        self.dialogo = Some(Dialogo::SomDaTela);
+        self.acompanhar_apps(cx);
+        cx.notify();
+    }
+
+    /// Mantém a lista de programas em dia enquanto a pessoa escolhe.
+    fn acompanhar_apps(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |j: WeakEntity<Self>, cx: &mut AsyncApp| {
+            loop {
+                let lista = cx.background_spawn(async { motor::computador::programas() }).await;
+                let aberto = j.update(cx, |j, cx| {
+                    if j.apps != lista {
+                        j.apps = lista;
+                        cx.notify();
+                    }
+                    matches!(j.dialogo, Some(Dialogo::Mostrar | Dialogo::SomDaTela))
+                });
+                if !matches!(aberto, Ok(true)) {
+                    return;
+                }
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+            }
+        })
+        .detach();
+    }
+
+    /// Muda o envio, guarda e, com a tela no ar, já aplica o som.
+    pub fn envio(&mut self, f: impl FnOnce(&mut Envio), cx: &mut Context<Self>) {
+        f(&mut self.g.envio);
+        self.gravar();
+        if self.ch.as_ref().is_some_and(|c| c.tela)
+            && let Some(e) = self.g.envio.escolha()
+        {
+            self.pedir(Pedido::SomDaTela(e));
+        }
         cx.notify();
     }
 
@@ -755,12 +820,15 @@ impl Janela {
         self.gravar();
         if let Some(ch) = &mut self.ch {
             ch.escolhendo = true;
+            ch.com_som = self.g.envio.som != SomDaTela::Nenhum;
         }
         self.pedir(Pedido::Mostrar(Tela {
             alvo,
-            nivel: self.g.nivel.clone(),
-            texto: self.g.texto,
-            som: self.g.som_da_tela,
+            nivel: self.g.envio.nivel(),
+            kbps: self.g.envio.kbps,
+            texto: self.g.envio.texto,
+            cursor: self.g.envio.cursor,
+            som: self.g.envio.escolha(),
         }));
         cx.notify();
     }

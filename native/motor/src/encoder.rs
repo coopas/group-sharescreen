@@ -1,7 +1,7 @@
 //! Fontes e codificadores. Cada nível é codificado uma vez, só enquanto alguém assiste nele.
 
 use crate::{
-    computador::{self, Ouvinte},
+    computador::{self, Escolha, Ouvinte},
     hub::{Hub, Quadro},
     niveis::{Codec, Nivel, encaixar},
     placa::{Memoria, Placa, placa},
@@ -39,7 +39,11 @@ pub enum Fonte {
     /// Um arquivo igual, mandado do jeito que está, sem codificar. Só para simular gente sem ocupar a placa.
     Pronta(PathBuf),
     /// O que a pessoa escolheu em `captura::escolher`.
-    Tela(crate::captura::Alvo),
+    Tela {
+        alvo: crate::captura::Alvo,
+        /// Só no Windows: no Linux quem decide é `captura::escolher`.
+        cursor: bool,
+    },
 }
 
 /// A captura só entrega quadro quando algo muda. Repetir o último 5 vezes por segundo
@@ -51,8 +55,8 @@ pub enum FonteAudio {
     Teste,
     /// O mesmo bipe, com o tratamento de voz do microfone.
     TesteVoz,
-    /// O que está tocando no computador.
-    Sistema,
+    /// O que está tocando no computador, inteiro ou só de alguns programas.
+    Sistema(Escolha),
     /// Com `eco`, tira do microfone o que a `Saida` tocou. Ela precisa existir antes.
     Microfone { eco: bool },
 }
@@ -187,7 +191,7 @@ impl Codificador {
                 "{} ! decodebin3 ! identity name=arquivo ! clocksync",
                 repetir_arquivo(a, maior.fps)
             ),
-            Fonte::Tela(a) => a.fonte(REPETIR, maior.fps),
+            Fonte::Tela { alvo, cursor } => alvo.fonte(REPETIR, maior.fps, *cursor),
         };
         let pipeline = gst::parse::launch(&format!(
             "{fonte} ! identity name=sobe ! {} ! capsfilter name=inteira ! tee name=t allow-not-linked=true",
@@ -621,7 +625,7 @@ pub fn voz(eco: bool) -> String {
 
 pub struct CodificadorAudio {
     pipeline: gst::Pipeline,
-    _ouvinte: Option<Ouvinte>,
+    ouvinte: Option<Ouvinte>,
     codificados: Arc<AtomicU64>,
 }
 
@@ -631,12 +635,15 @@ impl CodificadorAudio {
         gst::init()?;
         const BIPE: &str = "audiotestsrc is-live=true wave=sine freq=880 volume=0.5 samplesperbuffer=240 \
              ! audio/x-raw,format=S16LE,rate=48000 ! identity name=marca";
-        let sistema = matches!(f, FonteAudio::Sistema);
+        let sistema = match &f {
+            FonteAudio::Sistema(e) => Some(e.clone()),
+            _ => None,
+        };
         let fonte = match f {
             FonteAudio::TesteVoz => &format!("{BIPE} ! {}", voz(true)),
             FonteAudio::Microfone { eco } => &format!("{MICROFONE} ! {}", voz(eco)),
             FonteAudio::Teste => BIPE,
-            FonteAudio::Sistema => &computador::fonte(),
+            FonteAudio::Sistema(_) => &computador::fonte(),
         };
         let codificados = Arc::new(AtomicU64::new(0));
         let (canais, bits) = if estereo { (2, 128_000) } else { (1, 32_000) };
@@ -666,11 +673,11 @@ impl CodificadorAudio {
             .context("saída")?
             .set_callbacks(publicar_em(hub, 0, codificados.clone()));
         pipeline.set_state(gst::State::Playing)?;
-        let ouvinte = sistema.then(|| Ouvinte::novo(&pipeline)).transpose()?;
+        let ouvinte = sistema.map(|e| Ouvinte::novo(&pipeline, e)).transpose()?;
         Ok(Self {
             pipeline,
             codificados,
-            _ouvinte: ouvinte,
+            ouvinte,
         })
     }
 
@@ -678,6 +685,13 @@ impl CodificadorAudio {
     pub fn calar(&self, sim: bool) {
         if let Some(b) = self.pipeline.by_name("boca") {
             b.set_property("mute", sim);
+        }
+    }
+
+    /// Troca de quais programas o som vai. Só faz algo em `FonteAudio::Sistema`.
+    pub fn escolher(&self, e: Escolha) {
+        if let Some(o) = &self.ouvinte {
+            o.escolher(e);
         }
     }
 

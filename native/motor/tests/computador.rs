@@ -4,10 +4,14 @@
 use gst::prelude::*;
 use gstreamer as gst;
 use motor::{
+    computador::{self, Escolha},
     encoder::{CodificadorAudio, FonteAudio},
     hub::Hub,
 };
 use std::{process::Command, thread::sleep, time::Duration};
+
+/// Um teste por vez: os dois usam os mesmos tons.
+static VEZ: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 struct Mudo(String);
 
@@ -88,11 +92,12 @@ fn tom(f: u32) -> String {
 
 #[test]
 fn leva_os_outros_programas_e_nao_o_nosso() {
+    let _vez = VEZ.lock().unwrap_or_else(|e| e.into_inner());
     let _mudo = Mudo::novo();
     let hub = Hub::novo(1);
     let assinatura = hub.assinar(0);
     let recebe = assinatura.receber();
-    let _c = CodificadorAudio::novo(FonteAudio::Sistema, true, hub).unwrap();
+    let _c = CodificadorAudio::novo(FonteAudio::Sistema(Escolha::Tudo), true, hub).unwrap();
     let nosso = gst::parse::launch(&tom(NOSSO)).unwrap();
     nosso.set_state(gst::State::Playing).unwrap();
     let mut outro = Command::new("gst-launch-1.0")
@@ -111,4 +116,41 @@ fn leva_os_outros_programas_e_nao_o_nosso() {
     assert!(o > 0.9, "o som dos outros programas vai");
     assert!(n == 0.0, "o som da própria chamada não volta");
     assert!(depois == 0.0, "quem fechou sai da mesa");
+}
+
+#[test]
+fn vai_so_o_programa_escolhido_e_da_para_trocar_no_meio() {
+    let _vez = VEZ.lock().unwrap_or_else(|e| e.into_inner());
+    let _mudo = Mudo::novo();
+    let mut outro = Command::new("gst-launch-1.0")
+        .arg("-q")
+        .args(tom(OUTRO).split(' '))
+        .spawn()
+        .unwrap();
+    sleep(Duration::from_secs(1));
+    let lista = computador::programas();
+    let nome = lista
+        .iter()
+        .find(|n| n.contains("gst-launch"))
+        .expect("quem toca aparece na lista")
+        .clone();
+    let so = |n: &str| Escolha::So([n.to_owned()].into());
+    let hub = Hub::novo(1);
+    let assinatura = hub.assinar(0);
+    let recebe = assinatura.receber();
+    let c = CodificadorAudio::novo(FonteAudio::Sistema(so("Outro que não existe")), true, hub).unwrap();
+    sleep(Duration::from_secs(2));
+    let [_, fora] = tons(&recebe);
+    c.escolher(so(&nome));
+    sleep(Duration::from_secs(1));
+    let [_, dentro] = tons(&recebe);
+    c.escolher(so("Outro que não existe"));
+    sleep(Duration::from_secs(1));
+    let [_, tirado] = tons(&recebe);
+    outro.kill().unwrap();
+    outro.wait().unwrap();
+    println!("fora {fora:.4}, dentro {dentro:.4}, tirado {tirado:.4}");
+    assert!(fora == 0.0, "quem não foi escolhido não vai");
+    assert!(dentro > 0.9, "escolhido no meio entra");
+    assert!(tirado == 0.0, "tirado no meio sai");
 }

@@ -69,6 +69,7 @@ async fn main() -> Result<()> {
                 fonte,
                 som,
                 escolhido: por_nome(nivel).expect("nível da tabela"),
+                teto_kbps: None,
                 texto: false,
                 codec: Default::default(),
                 ice: Ice::default(),

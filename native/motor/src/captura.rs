@@ -26,7 +26,7 @@ mod linux {
     }
 
     impl Alvo {
-        pub(crate) fn fonte(&self, repetir: Duration, _fps: u32) -> String {
+        pub(crate) fn fonte(&self, repetir: Duration, _fps: u32, _cursor: bool) -> String {
             format!(
                 "pipewiresrc fd={} path={} do-timestamp=true keepalive-time={}",
                 self.fd.as_raw_fd(),
@@ -45,13 +45,16 @@ mod linux {
         }
     }
 
-    pub async fn escolher() -> Result<Alvo> {
+    pub async fn escolher(cursor: bool) -> Result<Alvo> {
         let portal = Screencast::new()
             .await
             .context("o sistema não oferece captura de tela")?;
         let sessao = portal.create_session(Default::default()).await?;
+        // Nem todo sistema sabe esconder o cursor; aí ele aparece.
+        let sabe = portal.available_cursor_modes().await.unwrap_or_default();
+        let modo = if !cursor && sabe.contains(CursorMode::HIDDEN) { CursorMode::HIDDEN } else { CursorMode::EMBEDDED };
         let pedido = SelectSourcesOptions::default()
-            .set_cursor_mode(CursorMode::EMBEDDED)
+            .set_cursor_mode(modo)
             .set_sources(SourceType::MONITOR | SourceType::WINDOW)
             .set_multiple(false)
             .set_persist_mode(PersistMode::DoNot);
@@ -103,14 +106,14 @@ mod windows {
     }
 
     impl Alvo {
-        pub(crate) fn fonte(&self, _repetir: Duration, fps: u32) -> String {
+        pub(crate) fn fonte(&self, _repetir: Duration, fps: u32, cursor: bool) -> String {
             // A captura do Windows repete a tela parada sozinha, no ritmo pedido.
             let que = match self {
                 Alvo::Monitor(h) => format!("monitor-handle={h}"),
                 Alvo::Janela(h) => format!("window-handle={h} capture-api=wgc"),
             };
             format!(
-                "d3d11screencapturesrc {que} show-cursor=true do-timestamp=true ! video/x-raw(memory:D3D11Memory),framerate={fps}/1"
+                "d3d11screencapturesrc {que} show-cursor={cursor} do-timestamp=true ! video/x-raw(memory:D3D11Memory),framerate={fps}/1"
             )
         }
     }
@@ -180,7 +183,7 @@ mod windows {
     }
 
     /// Sem janela para perguntar: a primeira tela.
-    pub async fn escolher() -> Result<Alvo> {
+    pub async fn escolher(_: bool) -> Result<Alvo> {
         opcoes()
             .into_iter()
             .next()

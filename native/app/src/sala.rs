@@ -6,6 +6,7 @@ use motor::{
     anuncio::{Anuncio, ESPERA, Situacao},
     api::{Api, Parceiro},
     captura::Alvo,
+    computador::Escolha,
     conexao::Ice,
     encoder::{Fonte, FonteAudio},
     niveis::{Codec, Nivel, por_nome},
@@ -40,6 +41,8 @@ pub enum Pedido {
     Surdo(bool),
     Mostrar(Tela),
     PararTela,
+    /// Troca de quais programas o som da tela vai, sem parar de mostrar.
+    SomDaTela(Escolha),
     Dizer(String),
     Volume { id: String, canal: &'static str, v: f64 },
     /// O tamanho do quadro na janela. Zero: está fora da vista.
@@ -62,8 +65,12 @@ pub struct Tela {
     /// Vazio no Linux: quem mostra a lista é o sistema.
     pub alvo: Option<Alvo>,
     pub nivel: String,
+    /// O máximo para cada pessoa. Vazio usa o do nível.
+    pub kbps: Option<u32>,
     pub texto: bool,
-    pub som: bool,
+    pub cursor: bool,
+    /// De quais programas o som vai. Vazio: tela sem som.
+    pub som: Option<Escolha>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -271,6 +278,11 @@ impl Centro {
                 self.avisar(Aviso::Tela(false));
                 self.avisar(Aviso::Pausa(None));
             }
+            Pedido::SomDaTela(e) => {
+                if let Some(t) = &c.tela {
+                    t.escolher_som(e);
+                }
+            }
             Pedido::PausaVista => {
                 if let Some(g) = c.gate.as_mut().filter(|g| g.pode && !g.voltando) {
                     g.voltando = true;
@@ -363,7 +375,7 @@ impl Centro {
             (Some(m), sim) => m.calar(!sim),
             (None, true) => {
                 let som = if teste { FonteAudio::TesteVoz } else { FonteAudio::Microfone { eco: true } };
-                match c.transmitir("mic", None, Some(som), por_nome("720p30").expect("nível"), false).await {
+                match c.transmitir("mic", None, Some(som), por_nome("720p30").expect("nível"), false, None).await {
                     Ok(t) => c.mic = Some(t),
                     Err(e) => {
                         c.mic_ligado = false;
@@ -387,7 +399,7 @@ impl Centro {
             let alvo = match t.alvo.take() {
                 Some(a) => Ok(a),
                 None if teste => Err("teste".into()),
-                None => motor::captura::escolher().await.map_err(|e| format!("{e:#}")),
+                None => motor::captura::escolher(t.cursor).await.map_err(|e| format!("{e:#}")),
             };
             let _ = manda.send(Interno::Tela(alvo, t));
         });
@@ -399,15 +411,15 @@ impl Centro {
         match i {
             Interno::Tela(alvo, t) => {
                 let fonte = match alvo {
-                    Ok(a) => Fonte::Tela(a),
+                    Ok(alvo) => Fonte::Tela { alvo, cursor: t.cursor },
                     Err(_) if teste => self.meios.video.clone().map_or(Fonte::Teste, Fonte::Arquivo),
                     // Fechar a janela do sistema é desistir, não um erro.
                     Err(_) => return self.avisar(Aviso::Tela(false)),
                 };
                 let nivel = por_nome(&t.nivel).unwrap_or(por_nome("1080p60").expect("nível"));
-                let som = t.som.then_some(if teste { FonteAudio::Teste } else { FonteAudio::Sistema });
+                let som = t.som.map(|e| if teste { FonteAudio::Teste } else { FonteAudio::Sistema(e) });
                 c.tela = None;
-                match c.transmitir("screen", Some(fonte), som, nivel, t.texto).await {
+                match c.transmitir("screen", Some(fonte), som, nivel, t.texto, t.kbps).await {
                     Ok(t) => {
                         c.tela = Some(t);
                         let pausada = c.anuncio;
@@ -604,6 +616,7 @@ impl Chamada {
         som: Option<FonteAudio>,
         escolhido: Nivel,
         texto: bool,
+        teto_kbps: Option<u32>,
     ) -> anyhow::Result<Transmissao> {
         let (ramo, recebe) = mpsc::channel(256);
         let _ = ramo.send(Evento::Entrou { eu: self.eu.clone(), pessoas: self.pessoas.clone() }).await;
@@ -615,6 +628,7 @@ impl Chamada {
             fonte,
             som,
             escolhido,
+            teto_kbps,
             texto,
             codec: Codec::H264,
             ice: self.ice.clone(),
@@ -749,7 +763,7 @@ mod testes {
     }
 
     fn tela(som: bool) -> Pedido {
-        Pedido::Mostrar(Tela { alvo: None, nivel: "720p30".into(), texto: false, som })
+        Pedido::Mostrar(Tela { alvo: None, nivel: "720p30".into(), kbps: None, texto: false, cursor: true, som: som.then(Escolha::default) })
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -860,7 +874,10 @@ mod testes {
                 ]})),
                 ("/rooms/estudo-rust/exists", json!({"exists":true})),
                 ("/partner/ad-gate", json!({"partner":null})),
-                ("/partner", json!({"partner":null})),
+                ("/partner", json!({"partner":std::env::var_os("GOLIVE_PAUSA").map(|_| json!({
+                    "id":"p1","title":"Café da Vila","description":"Grãos torrados na hora, entregues em casa.",
+                    "buttonLabel":"Conhecer","buttonUrl":"http://127.0.0.1/"
+                }))})),
             ];
             m.rotas.extend(rotas.map(|(r, v)| (r.to_owned(), v)));
         });
@@ -868,13 +885,17 @@ mod testes {
         for (nome, video) in [("Marina", Some("editor.h264")), ("Téo", None), ("Lia", Some("painel.h264")), ("Caio", None)] {
             let j = janela_com(&serv, "estudo-rust", nome, true, video.zip(videos.as_ref()).map(|(v, p)| p.join(v))).await;
             if video.is_some() {
-                j.pede(Pedido::Mostrar(Tela { alvo: None, nivel: "1080p30".into(), texto: true, som: false }));
+                j.pede(Pedido::Mostrar(Tela { alvo: None, nivel: "1080p30".into(), kbps: None, texto: true, cursor: true, som: None }));
             }
             todos.push(j);
         }
         for (i, t) in ["Oi, gente!", "Abri o editor aí, dá para ler?", "Lendo tudo, ficou nítido"].iter().enumerate() {
             todos[i].pede(Pedido::Dizer((*t).into()));
             tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+        if std::env::var_os("GOLIVE_PAUSA").is_some() {
+            tokio::time::sleep(Duration::from_secs(50)).await;
+            serv.mandar("Nina", json!({"type":"broadcast-ad-gate","totalSeconds":60}));
         }
         todos[2].pede(Pedido::Mic(false));
         todos[3].pede(Pedido::Mic(false));

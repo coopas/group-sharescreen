@@ -2,7 +2,9 @@
 //! parte, que só o dono do computador lê.
 
 use serde::{Deserialize, Serialize};
+use motor::computador::Escolha;
 use std::{
+    collections::BTreeSet,
     fs, io,
     io::Write,
     path::{Path, PathBuf},
@@ -20,11 +22,83 @@ pub struct Guardado {
     pub escura: usize,
     pub sons: bool,
     pub mic_ao_entrar: bool,
-    pub nivel: String,
-    pub texto: bool,
-    pub som_da_tela: bool,
+    pub envio: Envio,
     pub favoritas: Vec<String>,
     pub recentes: Vec<Recente>,
+}
+
+/// Como a tela vai para a sala.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Envio {
+    pub altura: u32,
+    pub fps: u32,
+    /// O máximo para cada pessoa. Vazio usa o do nível.
+    pub kbps: Option<u32>,
+    /// Nitidez antes de movimento.
+    pub texto: bool,
+    pub cursor: bool,
+    pub som: SomDaTela,
+    /// Os programas escolhidos, guardados mesmo quando vai o som inteiro.
+    pub apps: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SomDaTela {
+    Tudo,
+    Apps,
+    Nenhum,
+}
+
+impl Default for Envio {
+    fn default() -> Self {
+        Self { altura: 1080, fps: 60, kbps: None, texto: false, cursor: true, som: SomDaTela::Tudo, apps: BTreeSet::new() }
+    }
+}
+
+/// Uma predefinição: nome, para que serve, altura, quadros, nitidez.
+pub struct Pronta {
+    pub nome: &'static str,
+    pub para: &'static str,
+    altura: u32,
+    fps: u32,
+    texto: bool,
+}
+
+pub const PRONTAS: [Pronta; 5] = [
+    Pronta { nome: "Jogo", para: "1080p a 60 quadros", altura: 1080, fps: 60, texto: false },
+    Pronta { nome: "Filme", para: "1080p a 30 quadros", altura: 1080, fps: 30, texto: false },
+    Pronta { nome: "Texto", para: "1080p, letras nítidas", altura: 1080, fps: 30, texto: true },
+    Pronta { nome: "Leve", para: "720p, internet fraca", altura: 720, fps: 30, texto: false },
+    Pronta { nome: "Máxima", para: "1440p a 60 quadros", altura: 1440, fps: 60, texto: false },
+];
+
+impl Envio {
+    pub fn nivel(&self) -> String {
+        format!("{}p{}", self.altura, self.fps)
+    }
+
+    pub fn usar(&mut self, p: &Pronta) {
+        (self.altura, self.fps, self.texto, self.kbps) = (p.altura, p.fps, p.texto, None);
+    }
+
+    pub fn e(&self, p: &Pronta) -> bool {
+        (self.altura, self.fps, self.texto, self.kbps) == (p.altura, p.fps, p.texto, None)
+    }
+
+    /// Troca altura ou quadros. 720p só existe até 60 quadros: o que não combina se ajusta.
+    pub fn medida(&mut self, altura: u32, fps: u32) {
+        (self.altura, self.fps) = (altura, if altura <= 720 { fps.min(60) } else { fps });
+    }
+
+    pub fn escolha(&self) -> Option<Escolha> {
+        match self.som {
+            SomDaTela::Tudo => Some(Escolha::Tudo),
+            SomDaTela::Apps => Some(Escolha::So(self.apps.clone())),
+            SomDaTela::Nenhum => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -49,9 +123,7 @@ impl Default for Guardado {
             escura: 0,
             sons: true,
             mic_ao_entrar: true,
-            nivel: "1080p60".into(),
-            texto: false,
-            som_da_tela: true,
+            envio: Envio::default(),
             favoritas: vec![],
             recentes: vec![],
         }
@@ -110,6 +182,22 @@ pub fn apagar(pasta: &Path, nome: &str) {
 #[cfg(test)]
 mod testes {
     use super::*;
+
+    #[test]
+    fn toda_combinacao_da_tela_existe_no_motor() {
+        let mut e = Envio::default();
+        assert!(PRONTAS[0].nome == "Jogo" && e.e(&PRONTAS[0]), "começa em uma predefinição");
+        for p in &PRONTAS {
+            e.usar(p);
+            assert!(e.e(p) && motor::niveis::por_nome(&e.nivel()).is_some(), "{}", p.nome);
+        }
+        for altura in [720, 1080, 1440, 2160] {
+            for fps in [30, 60, 120] {
+                e.medida(altura, fps);
+                assert!(motor::niveis::por_nome(&e.nivel()).is_some(), "{}", e.nivel());
+            }
+        }
+    }
 
     #[test]
     fn vai_e_volta_e_so_o_dono_le() {
