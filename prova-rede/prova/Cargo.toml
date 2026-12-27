@@ -11,9 +11,10 @@ flume = "0.12"
 futures-util = "0.3"
 gstreamer = { version = "0.25.4", features = ["v1_28"] }
 gstreamer-app = "0.25.2"
+gstreamer-rtp = { version = "0.25.0", features = ["v1_20"] }
 gstreamer-sdp = "0.25.3"
 gstreamer-video = "0.25.4"
-gstreamer-webrtc = "0.25.4"
+gstreamer-webrtc = { version = "0.25.4", features = ["v1_18"] }
 rand = "0.9"
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "process", "signal", "io-util"] }

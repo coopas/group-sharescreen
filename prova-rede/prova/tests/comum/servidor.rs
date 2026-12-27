@@ -31,6 +31,9 @@ pub struct Modo {
     pub dar_passe: bool,
     /// Recusa abrir o WebSocket: código HTTP e segundos de `retry-after`.
     pub recusar_conexao: Option<(u16, u32)>,
+    /// Entrega a resposta de mídia 300 ms depois dos candidatos.
+    pub atrasar_resposta: bool,
+    pub engolir_resposta: bool,
 }
 
 struct Cliente {
@@ -236,8 +239,24 @@ impl Servidor {
                 }
             }
             "signal" => {
+                let resposta = v["data"]["kind"] == "answer";
+                if resposta && d.modo.engolir_resposta {
+                    return;
+                }
                 if let Some(c) = v["to"].as_str().and_then(|para| d.clientes.get(para)) {
-                    let _ = c.saida.send(Message::text(json!({"type":"signal","from":id,"data":v["data"]}).to_string()));
+                    let m = Message::text(json!({"type":"signal","from":id,"data":v["data"]}).to_string());
+                    if resposta && d.modo.atrasar_resposta {
+                        // Referência fraca: não pode manter viva uma conexão que o teste derrubou.
+                        let saida = c.saida.downgrade();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                            if let Some(s) = saida.upgrade() {
+                                let _ = s.send(m);
+                            }
+                        });
+                    } else {
+                        let _ = c.saida.send(m);
+                    }
                 }
             }
             "leave" => {
@@ -267,6 +286,9 @@ impl Servidor {
                 let d = self.tranca();
                 let itens: Vec<Value> = d.recebidas.iter().map(|(de, v)| json!({"de":de,"msg":v})).collect();
                 ("200 OK\r\ncontent-type: application/json", json!(itens).to_string())
+            }
+            "/pagina.html" => {
+                ("200 OK\r\ncontent-type: text/html; charset=utf-8", include_str!("../../web/pagina.html").to_owned())
             }
             _ => ("404 Not Found", String::new()),
         };

@@ -1,3 +1,88 @@
 #![allow(dead_code)]
 
 pub mod servidor;
+
+use serde_json::Value;
+use servidor::Servidor;
+use std::{
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    sync::atomic::{AtomicU32, Ordering::SeqCst},
+    time::Duration,
+};
+use tokio::{sync::Mutex, time::sleep};
+
+pub const SALA: &str = "priv-teste-000001";
+
+/// A placa de vídeo e o processador são um só: um teste com navegador por vez.
+pub static UM_POR_VEZ: Mutex<()> = Mutex::const_new(());
+
+/// Chrome isolado, sem janela e **sempre mudo**.
+pub struct Navegador {
+    processo: Child,
+    perfil: PathBuf,
+}
+
+impl Navegador {
+    pub fn abrir(s: &Servidor, nome: &str, extra: &str) -> Self {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let perfil = std::env::temp_dir().join(format!("prova-chrome-{}-{}", std::process::id(), N.fetch_add(1, SeqCst)));
+        let processo = Command::new("google-chrome-stable")
+            .args([
+                "--headless=new",
+                "--mute-audio",
+                "--autoplay-policy=no-user-gesture-required",
+                "--use-fake-device-for-media-stream",
+                "--use-fake-ui-for-media-stream",
+                "--disable-features=WebRtcHideLocalIpsWithMdns",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--window-size=1280,720",
+            ])
+            .arg(format!("--user-data-dir={}", perfil.display()))
+            .arg(format!("http://127.0.0.1:{}/pagina.html?sala={SALA}&nome={nome}{extra}", s.porta))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("google-chrome-stable não abriu");
+        Self { processo, perfil }
+    }
+}
+
+impl Drop for Navegador {
+    fn drop(&mut self) {
+        let _ = self.processo.kill();
+        let _ = self.processo.wait();
+        for _ in 0..20 {
+            if std::fs::remove_dir_all(&self.perfil).is_ok() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+/// Último relatório deste navegador que atende à condição, ou o motivo de não haver.
+pub async fn relatorio(s: &Servidor, nome: &str, limite: Duration, f: impl Fn(&Value) -> bool) -> Value {
+    let mut ultimo = Value::Null;
+    for _ in 0..limite.as_millis() / 50 {
+        if let Some(r) = s.recebidas("relatorio").into_iter().rev().find(|r| r["nome"] == nome) {
+            assert_ne!(r["tem_h264"], false, "navegador sem H.264: não é falha do envio");
+            if f(&r) {
+                return r;
+            }
+            ultimo = r;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    panic!("{nome} não chegou lá em {limite:?}; último relatório: {ultimo}");
+}
+
+/// Quadros por segundo e congelamento em uma janela de tempo.
+pub async fn medir(s: &Servidor, nome: &str, janela: Duration) -> (f64, u64, Value) {
+    let a = relatorio(s, nome, Duration::from_secs(1), |_| true).await;
+    let ate = a["t"].as_f64().unwrap() + janela.as_millis() as f64;
+    let b = relatorio(s, nome, janela * 2, |r| r["t"].as_f64().unwrap() >= ate).await;
+    let d = |c: &str| b[c].as_f64().unwrap() - a[c].as_f64().unwrap();
+    (d("quadros") * 1000.0 / d("t"), d("congelado_ms") as u64, b)
+}
