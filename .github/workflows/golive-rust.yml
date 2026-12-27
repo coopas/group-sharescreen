@@ -15,6 +15,7 @@ concurrency:
 
 env:
   GST: 1.28.10
+  GST_SHA256: 7c43ad886d746267f818e84aeaddafca1f7d41099a35ef0762b7bef181d3df11
 
 jobs:
   windows:
@@ -30,8 +31,7 @@ jobs:
         run: |
           $u = "https://gstreamer.freedesktop.org/data/pkg/windows/$env:GST/msvc/gstreamer-1.0-msvc-x86_64-$env:GST.exe"
           Invoke-WebRequest $u -OutFile gst.exe
-          $esperado = ((Invoke-WebRequest "$u.sha256sum").Content | Out-String).Trim().Split()[0]
-          if ($u -and (Get-FileHash gst.exe).Hash -ne $esperado) { throw "arquivo diferente do publicado" }
+          if ((Get-FileHash gst.exe).Hash -ne $env:GST_SHA256) { throw "arquivo diferente do publicado" }
           Start-Process .\gst.exe -Wait -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/TYPE=full','/DIR=C:\gst'
           Remove-Item gst.exe
           $raiz = (Get-ChildItem C:\gst -Recurse -Filter gstreamer-1.0-0.dll | Select-Object -First 1).Directory.Parent.FullName

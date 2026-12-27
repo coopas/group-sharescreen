@@ -39,7 +39,7 @@ RUN git clone -q --depth 1 -b $GST https://gitlab.freedesktop.org/gstreamer/gstr
        -Dgst-plugins-bad:webrtc=enabled -Dgst-plugins-bad:webrtcdsp=enabled -Dgst-plugins-bad:dtls=enabled \
        -Dgst-plugins-bad:srtp=enabled -Dgst-plugins-bad:sctp=enabled -Dgst-plugins-bad:va=enabled \
        -Dgst-plugins-bad:openh264=enabled -Dgst-plugins-bad:nvcodec=enabled -Dgst-plugins-bad:videoparsers=enabled \
-       -Dgst-plugins-bad:audiobuffersplit=enabled \
+       -Dgst-plugins-bad:audiobuffersplit=enabled -Dgst-plugins-bad:opus=enabled \
     && ninja -C b install > /src/gst.log 2>&1 || (tail -60 /src/gst.log; exit 1)
 RUN install -D /src/gst/LICENSE $PREFIXO/licencas/gstreamer.txt \
     && for p in openh264 webrtc-audio-processing libnice; do \
