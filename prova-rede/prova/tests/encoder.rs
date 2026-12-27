@@ -28,7 +28,11 @@ fn horario_do_quadro_e_o_do_relogio_comum() {
     let hub = Hub::novo(1);
     let c = Codificador::novo(Fonte::Teste, &[por_nome("1080p60").unwrap()], hub.clone()).unwrap();
     let a = hub.assinar(0);
-    c.ativar(0, true).unwrap();
+    // Só dá para ligar depois do primeiro quadro da fonte.
+    while c.codificados(0) == 0 {
+        c.ativar(0, true).unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let v = colher(&a, Duration::from_secs(1));
     assert!(v.len() > 40, "{} quadros", v.len());
     assert!(v[0].2, "o primeiro tem de ser quadro-chave");
@@ -47,4 +51,45 @@ fn horario_do_som_e_o_do_relogio_comum() {
     assert!(v.len() > 40, "{} pacotes", v.len());
     println!("som {:?}", &v[v.len() - 3..]);
     no_relogio(&v, "som");
+}
+
+#[test]
+fn tres_niveis_ao_mesmo_tempo() {
+    gst::init().unwrap();
+    let escada = prova::niveis::escada(por_nome("1080p60").unwrap(), false);
+    let hub = Hub::novo(escada.len());
+    let c = Codificador::novo(Fonte::Teste, &escada, hub.clone()).unwrap();
+    let ouvintes: Vec<_> = (0..escada.len()).map(|n| hub.assinar(n)).collect();
+    let fim = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < fim {
+        (0..escada.len()).for_each(|n| c.ativar(n, true).unwrap());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let antes: Vec<_> = (0..escada.len()).map(|n| c.codificados(n)).collect();
+    std::thread::sleep(Duration::from_secs(2));
+    drop(ouvintes);
+    for (n, nivel) in escada.iter().enumerate() {
+        let por_s = (c.codificados(n) - antes[n]) as f64 / 2.0;
+        println!("{nivel:?}: {por_s} por segundo");
+        assert!((por_s - nivel.fps as f64).abs() <= nivel.fps as f64 * 0.1, "{nivel:?}: {por_s} por segundo");
+    }
+}
+
+#[test]
+fn nivel_baixo_que_entra_depois_tem_30_quadros() {
+    gst::init().unwrap();
+    let escada = prova::niveis::escada(por_nome("1080p60").unwrap(), false);
+    let hub = Hub::novo(escada.len());
+    let c = Codificador::novo(Fonte::Teste, &escada, hub.clone()).unwrap();
+    let _a = hub.assinar(0);
+    std::thread::sleep(Duration::from_millis(300));
+    c.ativar(0, true).unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    let _b = hub.assinar(2);
+    c.ativar(2, true).unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    let antes = c.codificados(2);
+    std::thread::sleep(Duration::from_secs(2));
+    let por_s = (c.codificados(2) - antes) as f64 / 2.0;
+    assert!((27.0..=33.0).contains(&por_s), "{por_s} por segundo");
 }

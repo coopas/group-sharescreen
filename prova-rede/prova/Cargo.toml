@@ -7,6 +7,7 @@ default-run = "prova"
 
 [dependencies]
 anyhow = "1"
+ashpd = { version = "0.14", features = ["screencast"] }
 flume = "0.12"
 futures-util = "0.3"
 gstreamer = { version = "0.25.4", features = ["v1_28"] }

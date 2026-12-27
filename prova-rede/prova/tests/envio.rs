@@ -1,47 +1,10 @@
 mod comum;
 
-use comum::{Navegador, SALA, UM_POR_VEZ, medir, relatorio, servidor::Servidor};
-use prova::{
-    encoder::{Fonte, FonteAudio},
-    emissor::Ice,
-    niveis::por_nome,
-    sessao::*,
-    transmissao::*,
-};
+use comum::{NAV, Navegador, UM_POR_VEZ, medir, relatorio, s, servidor::Servidor, transmitir};
+use prova::sessao::Tempos;
 use serde_json::Value;
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 use tokio::time::{Instant, sleep};
-
-const NAV: &str = "Ana";
-
-fn s(n: u64) -> Duration {
-    Duration::from_secs(n)
-}
-
-async fn transmitir(serv: &Servidor, tempos: Tempos) -> Transmissao {
-    let c = Config {
-        url: serv.url(),
-        nome: "Prova Rust".into(),
-        sala: SALA.into(),
-        captcha: Arc::new(|| Box::pin(async { Ok("t".to_owned()) })),
-        tempos: tempos.clone(),
-    };
-    let (sessao, eventos) = Sessao::abrir(c).await.unwrap();
-    Transmissao::abrir(
-        sessao,
-        eventos,
-        Opcoes {
-            canal: "screen".into(),
-            fonte: Fonte::Teste,
-            som: Some(FonteAudio::Teste),
-            escolhido: por_nome("1080p60").unwrap(),
-            texto: false,
-            ice: Ice::default(),
-            tempos,
-        },
-    )
-    .unwrap()
-}
 
 fn sinais(serv: &Servidor, kind: &str) -> Vec<Value> {
     serv.recebidas("signal").into_iter().map(|v| v["data"].clone()).filter(|d| d["role"] == "broadcaster" && d["kind"] == kind).collect()

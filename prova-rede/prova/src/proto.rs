@@ -78,6 +78,13 @@ pub struct Pessoa {
     pub mic: bool,
 }
 
+impl Pessoa {
+    /// Moderador do site recebe tudo, mas não é mostrado a ninguém da sala.
+    pub fn aparece(&self) -> bool {
+        self.role.as_deref() != Some("moderator")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Midia {
     pub channel: String,
@@ -428,6 +435,14 @@ mod tests {
             ler(r#"{"type":"register-error","message":"x","retryable":true}"#),
             Some(DoServidor::RegisterError { message: "x".into(), retryable: true })
         );
+    }
+
+    #[test]
+    fn moderador_nao_aparece() {
+        let p = |role: Option<&str>| Pessoa { id: "a".into(), name: "A".into(), role: role.map(Into::into), screen: false, camera: false, mic: false };
+        assert!(p(None).aparece());
+        assert!(p(Some("obs")).aparece());
+        assert!(!p(Some("moderator")).aparece());
     }
 
     #[test]

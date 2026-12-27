@@ -2,28 +2,45 @@
 
 use anyhow::{Context, Result, bail};
 use prova::{
+    captura,
+    emissor::Ice,
+    encoder::{Fonte, FonteAudio},
+    niveis::por_nome,
     proto::Pessoa,
     sessao::{Captcha, Config, Evento, Sessao, Tempos},
+    transmissao::{self, Transmissao},
 };
-use std::{collections::HashMap, process::Stdio, sync::Arc};
+use std::{collections::HashMap, process::Stdio, sync::Arc, time::Duration};
 
 const OFICIAL: &str = "wss://apigolive.nemtudo.me/ws";
-const USO: &str = "uso: prova entrar --sala <nome> [--url <ws>] [--nome <nome>]";
+/// Convidado não tem direito ao TURN do Go Live; só descobre o próprio endereço.
+const STUN: &str = "stun://stun.l.google.com:19302";
+const USO: &str = "uso: prova entrar|transmitir --sala <nome> [--url <ws>] [--nome <nome>]
+  transmitir: [--fonte tela|teste] [--som sistema|teste|nenhum] [--nivel 1080p60] [--texto sim]";
 
 struct Opcoes {
     sala: String,
     url: String,
     nome: String,
+    fonte: String,
+    som: String,
+    nivel: String,
+    texto: bool,
 }
 
 fn opcoes(mut args: impl Iterator<Item = String>) -> Result<Opcoes> {
     let (mut sala, mut url, mut nome) = (None, OFICIAL.to_owned(), "Prova Rust".to_owned());
+    let (mut fonte, mut som, mut nivel, mut texto) = ("teste".to_owned(), "nenhum".to_owned(), "1080p60".to_owned(), false);
     while let Some(a) = args.next() {
         let v = args.next().context(USO)?;
         match a.as_str() {
             "--sala" => sala = Some(v),
             "--url" => url = v,
             "--nome" => nome = v,
+            "--fonte" => fonte = v,
+            "--som" => som = v,
+            "--nivel" => nivel = v,
+            "--texto" => texto = v == "sim",
             _ => bail!(USO),
         }
     }
@@ -31,7 +48,7 @@ fn opcoes(mut args: impl Iterator<Item = String>) -> Result<Opcoes> {
     if url == OFICIAL && !sala.starts_with("priv-prova-rede-") {
         bail!("no servidor oficial, só em sala priv-prova-rede-NNNNNN");
     }
-    Ok(Opcoes { sala, url, nome })
+    Ok(Opcoes { sala, url, nome, fonte, som, nivel, texto })
 }
 
 /// Abre a janela oficial de captcha, que fica ao lado deste programa.
@@ -61,18 +78,70 @@ async fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
         Some("entrar") => entrar(opcoes(args)?).await,
+        Some("transmitir") => transmitir(opcoes(args)?).await,
         _ => bail!(USO),
     }
 }
 
-/// Moderador do site não aparece para a sala; aqui também não.
-fn aparece(p: &Pessoa) -> bool {
-    p.role.as_deref() != Some("moderator")
+fn config(o: &Opcoes) -> Config {
+    Config { url: o.url.clone(), nome: o.nome.clone(), sala: o.sala.clone(), captcha: captcha(), tempos: Tempos::default() }
+}
+
+async fn transmitir(o: Opcoes) -> Result<()> {
+    let fonte = match o.fonte.as_str() {
+        "teste" => Fonte::Teste,
+        // Antes de entrar na sala: quem desiste de escolher não chega a aparecer.
+        "tela" => {
+            println!("escolha a tela na janela do sistema");
+            let (fd, no) = captura::escolher().await?;
+            Fonte::Tela { fd, no }
+        }
+        _ => bail!(USO),
+    };
+    let som = match o.som.as_str() {
+        "nenhum" => None,
+        "teste" => Some(FonteAudio::Teste),
+        "sistema" => Some(FonteAudio::Sistema),
+        _ => bail!(USO),
+    };
+    let (s, eventos) = Sessao::abrir(config(&o)).await?;
+    let mut t = Transmissao::abrir(
+        s.clone(),
+        eventos,
+        transmissao::Opcoes {
+            canal: "screen".into(),
+            fonte,
+            som,
+            escolhido: por_nome(&o.nivel).context("nível desconhecido")?,
+            texto: o.texto,
+            ice: Ice { stun: Some(STUN.into()), ..Default::default() },
+            tempos: Tempos::default(),
+        },
+    )?;
+    let mut antes = usize::MAX;
+    loop {
+        let n = t.vivos();
+        if n != antes {
+            println!("conexões abertas: {n}");
+            antes = n;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+            m = t.fim() => {
+                s.sair().await;
+                bail!("a transmissão parou: {m}");
+            }
+            _ = tokio::signal::ctrl_c() => {
+                s.sair().await;
+                println!("saí da sala");
+                return Ok(());
+            }
+        }
+    }
 }
 
 async fn entrar(o: Opcoes) -> Result<()> {
-    let (s, mut eventos) =
-        Sessao::abrir(Config { url: o.url, nome: o.nome, sala: o.sala, captcha: captcha(), tempos: Tempos::default() }).await?;
+    let (s, mut eventos) = Sessao::abrir(config(&o)).await?;
     let mut nomes = HashMap::new();
     loop {
         let e = tokio::select! {
@@ -85,10 +154,10 @@ async fn entrar(o: Opcoes) -> Result<()> {
         };
         match e.context("a sessão acabou")? {
             Evento::Entrou { pessoas, .. } => {
-                nomes = pessoas.into_iter().filter(aparece).map(|p| (p.id, p.name)).collect();
+                nomes = pessoas.into_iter().filter(Pessoa::aparece).map(|p| (p.id, p.name)).collect();
                 println!("entrei; pessoas na sala: {}", nomes.len());
             }
-            Evento::Chegou(p) if aparece(&p) => {
+            Evento::Chegou(p) if p.aparece() => {
                 println!("chegou: {}", p.name);
                 nomes.insert(p.id, p.name);
             }

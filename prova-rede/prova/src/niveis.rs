@@ -52,6 +52,13 @@ pub fn escada(escolhido: Nivel, texto: bool) -> Vec<Nivel> {
     e
 }
 
+/// Tamanho da imagem dentro do nível: mesma proporção, sem aumentar, lados pares para o H.264.
+pub fn encaixar((l, a): (u32, u32), n: Nivel) -> (u32, u32) {
+    let f = (n.largura as f64 / l as f64).min(n.altura as f64 / a as f64).min(1.0);
+    let par = |v: u32| (((v as f64 * f).round() as u32) & !1).max(2);
+    (par(l), par(a))
+}
+
 /// O menor nível da escada que atende o pedido. Pedido maior que tudo recebe o maior.
 pub fn cobre(escada: &[Nivel], pedido: Nivel) -> usize {
     let fps = pedido.fps.min(escada[0].fps);
@@ -92,6 +99,18 @@ mod tests {
         assert_eq!(escada(n("1080p60"), true), [n("1080p60"), n("720p60"), n("576p30")]);
         assert_eq!(escada(n("1440p60"), true), [n("1440p60"), n("1080p60"), n("720p60"), n("576p30")]);
         assert_eq!(escada(n("720p30"), false), [n("720p30"), n("576p30")]);
+    }
+
+    #[test]
+    fn imagem_cabe_no_nivel_sem_esticar() {
+        let hd = n("1080p60");
+        assert_eq!(encaixar((1920, 1080), hd), (1920, 1080));
+        assert_eq!(encaixar((2560, 1440), hd), (1920, 1080));
+        assert_eq!(encaixar((3440, 1440), hd), (1920, 804), "ultralarga");
+        assert_eq!(encaixar((1080, 1920), hd), (608, 1080), "tela em pé");
+        assert_eq!(encaixar((1366, 768), hd), (1366, 768), "nunca aumenta");
+        assert_eq!(encaixar((1367, 769), hd), (1366, 768), "lados sempre pares");
+        assert_eq!(encaixar((1920, 1080), n("576p30")), (1024, 576));
     }
 
     #[test]

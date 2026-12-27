@@ -2,7 +2,8 @@
 
 use crate::{
     hub::{Hub, Quadro},
-    niveis::Nivel,
+    niveis::{Nivel, encaixar},
+    ritmo::Ritmo,
 };
 use anyhow::{Context, Result};
 use gst::prelude::*;
@@ -10,6 +11,7 @@ use gstreamer as gst;
 use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
 use std::{
+    os::fd::{IntoRawFd, OwnedFd},
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering::Relaxed},
@@ -27,11 +29,21 @@ const MARCA: gst::ClockTime = gst::ClockTime::from_mseconds(100);
 pub enum Fonte {
     /// Barras coloridas em movimento, com um clarão por segundo.
     Teste,
+    /// Uma imagem que nunca muda, repetida como a captura repete uma tela parada.
+    TesteParado,
+    /// O que a pessoa escolheu em `captura::escolher`.
+    Tela { fd: OwnedFd, no: u32 },
 }
+
+/// A captura só entrega quadro quando algo muda. Repetir o último 5 vezes por segundo
+/// é o que dá imagem a quem chega com a tela parada.
+const REPETIR: Duration = Duration::from_millis(200);
 
 pub enum FonteAudio {
     /// Um bipe por segundo, junto com o clarão. Nunca vai para o alto-falante.
     Teste,
+    /// O que está tocando no computador.
+    Sistema,
 }
 
 /// Um relógio e um zero para todos os pipelines: sem isso, som e imagem chegam separados.
@@ -101,6 +113,8 @@ struct Ramo {
     enc: gst::Element,
     /// Lado do `tee`.
     saida: gst::Pad,
+    /// Tamanho da fonte quando o ramo nasceu.
+    fonte: (u32, u32),
 }
 
 struct Degrau {
@@ -130,16 +144,30 @@ impl Codificador {
                  ! identity name=marca drop-allocation=true",
                 maior.largura, maior.altura, maior.fps
             ),
+            Fonte::TesteParado => format!(
+                "appsrc name=parada is-live=true format=time caps=video/x-raw,format=NV12,width={},height={},framerate={}/1",
+                maior.largura, maior.altura, maior.fps
+            ),
+            Fonte::Tela { fd, no } => format!(
+                "pipewiresrc fd={} path={no} do-timestamp=true keepalive-time={}",
+                fd.into_raw_fd(),
+                REPETIR.as_millis()
+            ),
         };
         let pipeline = gst::parse::launch(&format!(
-            "{fonte} ! vapostproc ! video/x-raw(memory:VAMemory),format=NV12 ! tee name=t allow-not-linked=true"
+            "{fonte} ! vapostproc name=sobe ! capsfilter name=inteira ! tee name=t allow-not-linked=true"
         ))?
         .downcast::<gst::Pipeline>()
         .map_err(|_| anyhow::anyhow!("não é um pipeline"))?;
         acertar_relogio(&pipeline);
         mostrar_erros(&pipeline, "codificador");
+        manter_tamanho(&pipeline)?;
+        limitar(&pipeline.by_name("sobe").and_then(|e| e.static_pad("sink")).context("entrada")?, maior.fps);
         if let Some(m) = pipeline.by_name("marca") {
             marcar_video(&m, maior)?;
+        }
+        if let Some(p) = pipeline.by_name("parada").and_then(|e| e.downcast::<gst_app::AppSrc>().ok()) {
+            repetir_imagem(p, maior);
         }
         let dentro = Arc::new(Dentro {
             tee: pipeline.by_name("t").context("tee")?,
@@ -161,15 +189,18 @@ impl Codificador {
     }
 
     /// Liga ou desliga a codificação de um nível. Ligar sempre cria um codificador novo.
+    /// Enquanto a fonte não entrega o primeiro quadro não há o que ligar: chame de novo.
     pub fn ativar(&self, nivel: usize, sim: bool) -> Result<()> {
         let d = &self.0;
         let mut degraus = d.degraus.lock().unwrap();
         let g = &mut degraus[nivel];
-        match (sim, g.ramo.take()) {
-            (true, None) => g.ramo = Some(d.ligar(nivel, g)?),
-            (true, ja) => g.ramo = ja,
-            (false, Some(r)) => d.desligar(r),
-            (false, None) => {}
+        let Some(fonte) = d.tamanho() else { return Ok(()) };
+        // Janela que muda de tamanho pede ramo novo, senão a imagem sairia esticada.
+        if g.ramo.as_ref().is_some_and(|r| !sim || r.fonte != fonte) {
+            d.desligar(g.ramo.take().expect("acabou de ser visto"));
+        }
+        if sim && g.ramo.is_none() {
+            g.ramo = Some(d.ligar(nivel, g, fonte)?);
         }
         Ok(())
     }
@@ -193,18 +224,25 @@ impl Codificador {
 }
 
 impl Dentro {
-    fn ligar(&self, i: usize, g: &Degrau) -> Result<Ramo> {
+    /// Tamanho da fonte, depois do primeiro quadro.
+    fn tamanho(&self) -> Option<(u32, u32)> {
+        let caps = self.tee.static_pad("sink")?.current_caps()?;
+        let c = caps.structure(0)?;
+        Some((c.get::<i32>("width").ok()? as u32, c.get::<i32>("height").ok()? as u32))
+    }
+
+    fn ligar(&self, i: usize, g: &Degrau, fonte: (u32, u32)) -> Result<Ramo> {
         let n = g.nivel;
-        let ritmo = if n.fps < self.fps_fonte { format!("videorate drop-only=true max-rate={} !", n.fps) } else { String::new() };
+        let (largura, altura) = encaixar(fonte, n);
         let bin = gst::parse::bin_from_description(
             &format!(
-                "queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream ! {ritmo} vapostproc \
-                 ! video/x-raw(memory:VAMemory),format=NV12,width={},height={} \
+                "queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream \
+                 ! capssetter caps=video/x-raw,framerate={}/1 ! vapostproc \
+                 ! video/x-raw(memory:VAMemory),format=NV12,width={largura},height={altura} \
                  ! vah264enc name=enc rate-control=cbr b-frames=0 key-int-max=600 bitrate={} \
                  ! video/x-h264,profile=constrained-baseline ! h264parse config-interval=-1 \
                  ! video/x-h264,stream-format=byte-stream,alignment=au ! appsink name=saida sync=false max-buffers=4",
-                n.largura & !1,
-                n.altura & !1,
+                n.fps,
                 g.kbps.min(KBPS_INICIAL),
             ),
             true,
@@ -217,6 +255,9 @@ impl Dentro {
         self.pipeline.add(&bin)?;
         let saida = self.tee.request_pad_simple("src_%u").context("tee sem saída")?;
         bin.sync_state_with_parent()?;
+        if n.fps < self.fps_fonte {
+            limitar(&saida, n.fps);
+        }
         saida.link(&bin.static_pad("sink").context("ramo sem entrada")?)?;
 
         let (fraco, alvo) = (enc.downgrade(), g.kbps);
@@ -227,7 +268,7 @@ impl Dentro {
                 e.set_property("bitrate", alvo);
             }
         });
-        Ok(Ramo { bin, enc, saida })
+        Ok(Ramo { bin, enc, saida, fonte })
     }
 
     fn desligar(&self, r: Ramo) {
@@ -268,6 +309,61 @@ impl Drop for Dentro {
     }
 }
 
+fn limitar(pad: &gst::Pad, fps: u32) {
+    let ritmo = Mutex::new(Ritmo::novo(fps));
+    pad.add_probe(gst::PadProbeType::BUFFER, move |_, i| {
+        match i.buffer().and_then(|b| b.pts()) {
+            Some(t) if !ritmo.lock().unwrap().passa(t.nseconds()) => gst::PadProbeReturn::Drop,
+            _ => gst::PadProbeReturn::Ok,
+        }
+    });
+}
+
+/// Prende o tamanho da fonte antes da divisão. Solto, o GStreamer reduziria ali a imagem para atender
+/// o menor nível, e todos os outros receberiam a miniatura.
+fn manter_tamanho(p: &gst::Pipeline) -> Result<()> {
+    let caps = |c: Option<(i32, i32)>| {
+        let b = gst::Caps::builder("video/x-raw").features(["memory:VAMemory"]).field("format", "NV12");
+        match c {
+            Some((l, a)) => b.field("width", l).field("height", a).build(),
+            None => b.build(),
+        }
+    };
+    let filtro = p.by_name("inteira").context("filtro")?;
+    filtro.set_property("caps", caps(None));
+    let entrada = p.by_name("sobe").and_then(|e| e.static_pad("sink")).context("entrada")?;
+    entrada.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, i| {
+        if let Some(gst::EventView::Caps(c)) = i.event().map(|e| e.view()) {
+            let tamanho = c.caps().structure(0).and_then(|c| Some((c.get("width").ok()?, c.get("height").ok()?)));
+            filtro.set_property("caps", caps(tamanho));
+        }
+        gst::PadProbeReturn::Ok
+    });
+    Ok(())
+}
+
+/// Um degradê, sempre o mesmo, até o pipeline sumir.
+fn repetir_imagem(entrada: gst_app::AppSrc, n: Nivel) {
+    let (l, a) = (n.largura as usize, n.altura as usize);
+    let mut nv12 = vec![128u8; l * a * 3 / 2];
+    for (y, linha) in nv12[..l * a].chunks_mut(l).enumerate() {
+        linha.iter_mut().enumerate().for_each(|(x, p)| *p = 16 + ((x + y) * 219 / (l + a)) as u8);
+    }
+    let imagem = gst::Buffer::from_slice(nv12);
+    let fraca = entrada.downgrade();
+    drop(entrada);
+    std::thread::spawn(move || {
+        while let Some(e) = fraca.upgrade() {
+            let mut q = imagem.copy();
+            q.make_mut().set_pts(agora());
+            // Antes de o pipeline ligar a fila recusa; só acaba quando ele some.
+            let _ = e.push_buffer(q);
+            drop(e);
+            std::thread::sleep(REPETIR);
+        }
+    });
+}
+
 /// Pinta de preto o canto da imagem, e de branco durante a marca.
 fn marcar_video(marca: &gst::Element, n: Nivel) -> Result<()> {
     let info = gst_video::VideoInfo::builder(gst_video::VideoFormat::Nv12, n.largura, n.altura).build()?;
@@ -298,6 +394,7 @@ impl CodificadorAudio {
         let fonte = match f {
             FonteAudio::Teste => "audiotestsrc is-live=true wave=sine freq=880 volume=0.5 samplesperbuffer=240 \
                  ! audio/x-raw,format=S16LE,rate=48000 ! identity name=marca",
+            FonteAudio::Sistema => "pulsesrc device=@DEFAULT_MONITOR@ do-timestamp=true buffer-time=40000 latency-time=10000",
         };
         let (canais, bits) = if estereo { (2, 128_000) } else { (1, 32_000) };
         let pipeline = gst::parse::launch(&format!(

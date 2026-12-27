@@ -201,7 +201,8 @@ impl Servidor {
                 }
                 diga(r);
                 if let Some(saida) = minha.take() {
-                    d.clientes.insert(id.clone(), Cliente { nome, sala: None, saida, estado: json!({}) });
+                    let estado = v["role"].as_str().map_or(json!({}), |r| json!({"role":r}));
+                    d.clientes.insert(id.clone(), Cliente { nome, sala: None, saida, estado });
                 }
             }
             "join" => {

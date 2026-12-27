@@ -2,17 +2,32 @@
 
 pub mod servidor;
 
+use prova::{
+    emissor::Ice,
+    encoder::{Fonte, FonteAudio},
+    niveis::por_nome,
+    sessao::*,
+    transmissao::*,
+};
 use serde_json::Value;
 use servidor::Servidor;
 use std::{
     path::PathBuf,
     process::{Child, Command, Stdio},
-    sync::atomic::{AtomicU32, Ordering::SeqCst},
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering::SeqCst},
+    },
     time::Duration,
 };
 use tokio::{sync::Mutex, time::sleep};
 
 pub const SALA: &str = "priv-teste-000001";
+pub const NAV: &str = "Ana";
+
+pub fn s(n: u64) -> Duration {
+    Duration::from_secs(n)
+}
 
 /// A placa de vídeo e o processador são um só: um teste com navegador por vez.
 pub static UM_POR_VEZ: Mutex<()> = Mutex::const_new(());
@@ -85,4 +100,34 @@ pub async fn medir(s: &Servidor, nome: &str, janela: Duration) -> (f64, u64, Val
     let b = relatorio(s, nome, janela * 2, |r| r["t"].as_f64().unwrap() >= ate).await;
     let d = |c: &str| b[c].as_f64().unwrap() - a[c].as_f64().unwrap();
     (d("quadros") * 1000.0 / d("t"), d("congelado_ms") as u64, b)
+}
+
+/// Transmite a imagem de teste em 1080p60, com som, para a sala dos testes.
+pub async fn transmitir(serv: &Servidor, tempos: Tempos) -> Transmissao {
+    transmitir_de(serv, tempos, Fonte::Teste).await
+}
+
+pub async fn transmitir_de(serv: &Servidor, tempos: Tempos, fonte: Fonte) -> Transmissao {
+    let c = Config {
+        url: serv.url(),
+        nome: "Prova Rust".into(),
+        sala: SALA.into(),
+        captcha: Arc::new(|| Box::pin(async { Ok("t".to_owned()) })),
+        tempos: tempos.clone(),
+    };
+    let (sessao, eventos) = Sessao::abrir(c).await.unwrap();
+    Transmissao::abrir(
+        sessao,
+        eventos,
+        Opcoes {
+            canal: "screen".into(),
+            fonte,
+            som: Some(FonteAudio::Teste),
+            escolhido: por_nome("1080p60").unwrap(),
+            texto: false,
+            ice: Ice::default(),
+            tempos,
+        },
+    )
+    .unwrap()
 }
