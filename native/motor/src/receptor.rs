@@ -458,25 +458,28 @@ impl Plateia {
         tranca(&self.dentro).janela = Some(janela);
     }
 
-    fn ajustar(&self, id: &str, canal: &str, f: impl FnOnce(&mut Ajuste)) {
+    fn ajustar(&self, id: &str, canal: &str, muda: impl FnOnce(&mut Ajuste) -> bool) {
         if let Some(v) = tranca(&self.dentro)
             .canais
             .get(&(id.to_owned(), canal.to_owned()))
         {
             let mut a = v.ajuste.lock().unwrap();
-            f(&mut a);
-            a.aplicar();
+            if muda(&mut a) {
+                a.aplicar();
+            }
         }
     }
 
     /// O tamanho do quadro na tela: a imagem já chega reduzida, sem gastar com o que não se vê.
     pub fn tamanho(&self, id: &str, canal: &str, largura: u32, altura: u32) {
-        self.ajustar(id, canal, |a| a.cabe = (largura.max(16), altura.max(16)));
+        let novo = (largura.max(16), altura.max(16));
+        self.ajustar(id, canal, |a| std::mem::replace(&mut a.cabe, novo) != novo);
     }
 
     /// 1 é o original; vai até 3.
     pub fn volume(&self, id: &str, canal: &str, v: f64) {
-        self.ajustar(id, canal, |a| a.volume = v.clamp(0.0, 3.0));
+        let novo = v.clamp(0.0, 3.0);
+        self.ajustar(id, canal, |a| std::mem::replace(&mut a.volume, novo) != novo);
     }
 
     pub fn pessoas(&self) -> Vec<Pessoa> {
@@ -500,8 +503,10 @@ impl Plateia {
         let mut d = tranca(&self.dentro);
         let c = (id.to_owned(), canal.to_owned());
         if let Some(v) = d.canais.get_mut(&c) {
-            v.pedido = (n, parado);
-            d.dizer_qualidade(&c);
+            if v.pedido != (n, parado) {
+                v.pedido = (n, parado);
+                d.dizer_qualidade(&c);
+            }
         }
     }
 

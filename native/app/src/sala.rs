@@ -1,0 +1,833 @@
+//! O centro da chamada. A janela manda `Pedido` e desenha o que chega em `Aviso`; mídia, sessão e
+//! regras do servidor ficam aqui, longe da linha que desenha.
+
+use flume::{Receiver, Sender};
+use motor::{
+    anuncio::{Anuncio, ESPERA, Situacao},
+    api::{Api, Parceiro},
+    captura::Alvo,
+    conexao::Ice,
+    encoder::{Fonte, FonteAudio},
+    niveis::{Codec, Nivel, por_nome},
+    proto::{Mensagem, ParaServidor, Pessoa},
+    receptor::{Imagem, Plateia},
+    saida::{Destino, Saida},
+    sessao::{Captcha, Config, Evento, Sessao, Tempos},
+    transmissao::{Opcoes, Transmissao},
+};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::sync::mpsc;
+
+/// Convidado não tem direito ao TURN do Go Live; só descobre o próprio endereço.
+const STUN: &str = "stun://stun.l.google.com:19302";
+const PASSO: Duration = Duration::from_millis(100);
+/// Quanto cada parceiro fica, como no site.
+const TROCA_PARCEIRO: Duration = Duration::from_secs(180);
+const PRIMEIRO_PARCEIRO: Duration = Duration::from_secs(20);
+/// Nome da imagem do anúncio da pausa entre os quadros.
+pub const PAUSA: &str = "pausa";
+
+pub enum Pedido {
+    Entrar(Entrada),
+    Sair,
+    Mic(bool),
+    /// Não ouvir ninguém.
+    Surdo(bool),
+    Mostrar(Tela),
+    PararTela,
+    Dizer(String),
+    Volume { id: String, canal: &'static str, v: f64 },
+    /// O tamanho do quadro na janela. Zero: está fora da vista.
+    Cabe { id: String, canal: &'static str, largura: u32, altura: u32 },
+    /// A pessoa viu a pausa até onde precisava e apertou Continuar.
+    PausaVista,
+    ParceiroVisto(String),
+    ParceiroClicado { id: String, onde: &'static str },
+}
+
+pub struct Entrada {
+    pub sala: String,
+    pub nome: String,
+    pub conta: Option<String>,
+    pub confirmar: bool,
+    pub mic: bool,
+}
+
+pub struct Tela {
+    /// Vazio no Linux: quem mostra a lista é o sistema.
+    pub alvo: Option<Alvo>,
+    pub nivel: String,
+    pub texto: bool,
+    pub som: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Aviso {
+    Entrou { eu: String },
+    Pessoas(Vec<Pessoa>),
+    Falando(BTreeSet<String>),
+    Conversa(Vec<Mensagem>),
+    Mensagem(Mensagem),
+    Apagada(String),
+    Mic(bool),
+    Tela(bool),
+    Conexao(Conexao),
+    Pausa(Option<Pausa>),
+    Parceiro(Parceiro, Option<Vec<u8>>),
+    /// Uma frase para a pessoa. A chamada continua.
+    Recado(String),
+    /// Fim da chamada, com o motivo do servidor.
+    Fora(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Conexao {
+    Boa,
+    Voltando,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Pausa {
+    pub parceiro: Option<Parceiro>,
+    pub faltam: u64,
+    pub pode: bool,
+    /// Já apertou Continuar; falta o servidor soltar.
+    pub voltando: bool,
+}
+
+/// O último quadro de cada imagem, esperando a janela desenhar.
+#[derive(Clone)]
+pub struct Quadros {
+    novos: Arc<Mutex<HashMap<(String, String), Imagem>>>,
+    toque: Sender<()>,
+}
+
+impl Quadros {
+    pub fn novo() -> (Self, Receiver<()>) {
+        let (toque, chegou) = flume::bounded(1);
+        (Self { novos: Default::default(), toque }, chegou)
+    }
+
+    fn por(&self, id: &str, canal: &str, i: Imagem) {
+        self.novos.lock().unwrap().insert((id.into(), canal.into()), i);
+        let _ = self.toque.try_send(());
+    }
+
+    pub fn tirar(&self) -> HashMap<(String, String), Imagem> {
+        std::mem::take(&mut self.novos.lock().unwrap())
+    }
+}
+
+/// O que muda entre o app e o teste.
+pub struct Meios {
+    pub ws: String,
+    pub captcha: Captcha,
+    pub mudo: bool,
+    pub teste: bool,
+}
+
+enum Interno {
+    Tela(Result<Alvo, String>, Tela),
+    Pausa(Option<Parceiro>),
+    Parceiro(Parceiro, Option<Vec<u8>>),
+}
+
+struct Gate {
+    desde: Instant,
+    parceiro: Option<Parceiro>,
+    video: Option<Anuncio>,
+    /// Já sabemos se há anúncio.
+    sabemos: bool,
+    ate_o_fim: bool,
+    pode: bool,
+    voltando: bool,
+}
+
+struct Chamada {
+    s: Sessao,
+    eventos: mpsc::Receiver<Evento>,
+    ramos: Vec<mpsc::Sender<Evento>>,
+    plateia: Plateia,
+    _saida: Option<Arc<Saida>>,
+    ice: Ice,
+    eu: String,
+    pessoas: Vec<Pessoa>,
+    mic: Option<Transmissao>,
+    mic_ligado: bool,
+    tela: Option<Transmissao>,
+    surdo: bool,
+    volumes: HashMap<(String, &'static str), f64>,
+    cabem: HashMap<(String, &'static str), (u32, u32)>,
+    energias: HashMap<String, f64>,
+    falando: BTreeSet<String>,
+    anuncio: bool,
+    gate: Option<Gate>,
+    parceiros: bool,
+    parceiro: Option<String>,
+    proximo_parceiro: Instant,
+}
+
+pub struct Centro {
+    meios: Meios,
+    api: Api,
+    avisos: Sender<Aviso>,
+    quadros: Quadros,
+    manda: mpsc::UnboundedSender<Interno>,
+    internos: mpsc::UnboundedReceiver<Interno>,
+    c: Option<Chamada>,
+}
+
+impl Centro {
+    pub fn novo(meios: Meios, avisos: Sender<Aviso>, quadros: Quadros) -> Self {
+        let (manda, internos) = mpsc::unbounded_channel();
+        Self { api: Api::nova(&meios.ws), meios, avisos, quadros, manda, internos, c: None }
+    }
+
+    /// Roda até a janela fechar.
+    pub async fn rodar(mut self, pedidos: Receiver<Pedido>) {
+        let mut passo = tokio::time::interval(PASSO);
+        passo.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            let em_sala = self.c.is_some();
+            tokio::select! {
+                p = pedidos.recv_async() => match p {
+                    Ok(p) => self.pedido(p).await,
+                    Err(_) => return self.sair().await,
+                },
+                Some(i) = self.internos.recv() => self.interno(i).await,
+                e = async { self.c.as_mut().expect("em sala").eventos.recv().await }, if em_sala => match e {
+                    Some(e) => self.evento(e).await,
+                    None => self.fora("a sessão acabou".into()).await,
+                },
+                _ = passo.tick(), if em_sala => self.passo().await,
+            }
+        }
+    }
+
+    fn avisar(&self, a: Aviso) {
+        let _ = self.avisos.send(a);
+    }
+
+    fn recado(&self, r: impl Into<String>) {
+        self.avisar(Aviso::Recado(r.into()));
+    }
+
+    async fn sair(&mut self) {
+        let Some(c) = self.c.take() else { return };
+        // As transmissões avisam cada pessoa ao fechar; a sessão só sai depois delas.
+        let s = c.s.clone();
+        drop(c);
+        s.sair().await;
+        self.quadros.tirar();
+    }
+
+    async fn fora(&mut self, motivo: String) {
+        self.sair().await;
+        self.avisar(Aviso::Fora(motivo));
+    }
+
+    async fn pedido(&mut self, p: Pedido) {
+        match p {
+            Pedido::Entrar(e) => {
+                self.sair().await;
+                if let Err(e) = self.entrar(e).await {
+                    self.avisar(Aviso::Fora(format!("{e:#}")));
+                }
+                return;
+            }
+            Pedido::Sair => return self.sair().await,
+            _ => {}
+        }
+        let Some(c) = &mut self.c else { return };
+        match p {
+            Pedido::Mic(sim) => {
+                c.mic_ligado = sim;
+                self.microfone().await;
+            }
+            Pedido::Surdo(sim) => {
+                c.surdo = sim;
+                c.acertar();
+            }
+            Pedido::Volume { id, canal, v } => {
+                c.volumes.insert((id, canal), v);
+                c.acertar();
+            }
+            Pedido::Cabe { id, canal, largura, altura } => {
+                c.cabem.insert((id, canal), (largura, altura));
+                c.acertar();
+            }
+            Pedido::Dizer(texto) => c.s.dizer(ParaServidor::Chat { texto }),
+            Pedido::Mostrar(t) => self.escolher(t),
+            Pedido::PararTela => {
+                c.tela = None;
+                c.gate = None;
+                self.avisar(Aviso::Tela(false));
+                self.avisar(Aviso::Pausa(None));
+            }
+            Pedido::PausaVista => {
+                if let Some(g) = c.gate.as_mut().filter(|g| g.pode && !g.voltando) {
+                    g.voltando = true;
+                    g.video = None;
+                    c.s.dizer(match &g.parceiro {
+                        Some(p) => ParaServidor::AnuncioVisto { id: p.id.clone(), ate_o_fim: g.ate_o_fim },
+                        None => ParaServidor::SemAnuncio,
+                    });
+                }
+            }
+            Pedido::ParceiroVisto(id) => c.s.dizer(ParaServidor::ParceiroVisto { id }),
+            Pedido::ParceiroClicado { id, onde } => c.s.dizer(ParaServidor::ParceiroClicado { id, onde }),
+            Pedido::Entrar(_) | Pedido::Sair => {}
+        }
+    }
+
+    async fn entrar(&mut self, e: Entrada) -> anyhow::Result<()> {
+        let mut ice = Ice { stun: (!self.meios.teste).then(|| STUN.into()), ..Default::default() };
+        let mut parceiros = true;
+        if let Some(conta) = e.conta.clone() {
+            let api = self.api.clone();
+            let busca = tokio::task::spawn_blocking(move || (api.turn(Some(&conta)), api.quer_parceiros(&conta)));
+            // Sem resposta rápida, entra assim mesmo: na maioria das redes o caminho direto basta.
+            if let Ok(Ok((turn, quer))) = tokio::time::timeout(Duration::from_secs(4), busca).await {
+                ice.turn = turn.unwrap_or_default();
+                parceiros = quer.unwrap_or(true);
+            }
+        }
+        // Antes do microfone, que procura nela o que foi tocado.
+        let destino = if self.meios.mudo { Destino::Nenhum } else { Destino::Alto };
+        let saida = match Saida::nova(destino) {
+            Ok(s) => Some(Arc::new(s)),
+            Err(e) => {
+                self.recado(format!("Não consegui abrir a caixa de som: {e:#}"));
+                None
+            }
+        };
+        let (s, eventos) = Sessao::abrir(Config {
+            url: self.meios.ws.clone(),
+            nome: e.nome,
+            sala: e.sala,
+            captcha: self.meios.captcha.clone(),
+            tempos: Tempos::default(),
+            conta: e.conta.clone(),
+            confirmar: e.confirmar,
+        })
+        .await?;
+        let (ramo, recebe) = mpsc::channel(256);
+        let plateia = Plateia::abrir(s.clone(), recebe, ice.clone(), Tempos::default());
+        if let Some(s) = &saida {
+            plateia.tocar_em(s.clone());
+        }
+        let quadros = self.quadros.clone();
+        plateia.mostrar_em(Arc::new(move |id, canal, i| quadros.por(id, canal, i)));
+        self.c = Some(Chamada {
+            s,
+            eventos,
+            ramos: vec![ramo],
+            plateia,
+            _saida: saida,
+            ice,
+
+            eu: String::new(),
+            pessoas: vec![],
+            mic: None,
+            mic_ligado: e.mic,
+            tela: None,
+            surdo: false,
+            volumes: HashMap::new(),
+            cabem: HashMap::new(),
+            energias: HashMap::new(),
+            falando: BTreeSet::new(),
+            anuncio: false,
+            gate: None,
+            parceiros,
+            parceiro: None,
+            proximo_parceiro: Instant::now() + PRIMEIRO_PARCEIRO,
+        });
+        Ok(())
+    }
+
+    async fn microfone(&mut self) {
+        let teste = self.meios.teste;
+        let Some(c) = &mut self.c else { return };
+        if c.eu.is_empty() {
+            return;
+        }
+        let mut erro = None;
+        match (&c.mic, c.mic_ligado) {
+            (Some(m), sim) => m.calar(!sim),
+            (None, true) => {
+                let som = if teste { FonteAudio::TesteVoz } else { FonteAudio::Microfone { eco: true } };
+                match c.transmitir("mic", None, Some(som), por_nome("720p30").expect("nível"), false).await {
+                    Ok(t) => c.mic = Some(t),
+                    Err(e) => {
+                        c.mic_ligado = false;
+                        erro = Some(format!("Não consegui abrir o microfone: {e:#}"));
+                    }
+                }
+            }
+            (None, false) => {}
+        }
+        let ligado = c.mic_ligado;
+        self.avisar(Aviso::Mic(ligado));
+        if let Some(e) = erro {
+            self.recado(e);
+        }
+    }
+
+    /// Pergunta o que mostrar sem parar a chamada enquanto a pessoa escolhe.
+    fn escolher(&self, mut t: Tela) {
+        let (manda, teste) = (self.manda.clone(), self.meios.teste);
+        tokio::spawn(async move {
+            let alvo = match t.alvo.take() {
+                Some(a) => Ok(a),
+                None if teste => Err("teste".into()),
+                None => motor::captura::escolher().await.map_err(|e| format!("{e:#}")),
+            };
+            let _ = manda.send(Interno::Tela(alvo, t));
+        });
+    }
+
+    async fn interno(&mut self, i: Interno) {
+        let teste = self.meios.teste;
+        let Some(c) = &mut self.c else { return };
+        match i {
+            Interno::Tela(alvo, t) => {
+                let fonte = match alvo {
+                    Ok(a) => Fonte::Tela(a),
+                    Err(_) if teste => Fonte::Teste,
+                    // Fechar a janela do sistema é desistir, não um erro.
+                    Err(_) => return self.avisar(Aviso::Tela(false)),
+                };
+                let nivel = por_nome(&t.nivel).unwrap_or(por_nome("1080p60").expect("nível"));
+                let som = t.som.then_some(if teste { FonteAudio::Teste } else { FonteAudio::Sistema });
+                c.tela = None;
+                match c.transmitir("screen", Some(fonte), som, nivel, t.texto).await {
+                    Ok(t) => {
+                        c.tela = Some(t);
+                        let pausada = c.anuncio;
+                        self.avisar(Aviso::Tela(true));
+                        if pausada {
+                            self.abrir_gate();
+                        }
+                    }
+                    Err(e) => {
+                        self.avisar(Aviso::Tela(false));
+                        self.recado(format!("Não consegui mostrar a tela: {e:#}"));
+                    }
+                }
+            }
+            Interno::Pausa(p) => {
+                let mudo = self.meios.mudo;
+                let quadros = self.quadros.clone();
+                let Some(g) = c.gate.as_mut().filter(|g| !g.sabemos) else { return };
+                g.sabemos = true;
+                g.video = p.as_ref().and_then(|p| p.video.as_ref()).and_then(|url| {
+                    Anuncio::tocar(url, mudo, move |i| quadros.por(PAUSA, PAUSA, i)).ok()
+                });
+                if g.video.is_some() {
+                    g.parceiro = p;
+                    g.desde = Instant::now();
+                    if let Some(p) = &g.parceiro {
+                        c.s.dizer(ParaServidor::AnuncioNaPausa { id: p.id.clone() });
+                    }
+                }
+            }
+            Interno::Parceiro(p, imagem) => {
+                if c.gate.is_none() {
+                    c.parceiro = Some(p.id.clone());
+                    self.avisar(Aviso::Parceiro(p, imagem));
+                }
+            }
+        }
+    }
+
+    fn abrir_gate(&mut self) {
+        let Some(c) = &mut self.c else { return };
+        if c.gate.is_some() || c.tela.is_none() {
+            return;
+        }
+        c.gate = Some(Gate {
+            desde: Instant::now(),
+            parceiro: None,
+            video: None,
+            sabemos: false,
+            ate_o_fim: false,
+            pode: false,
+            voltando: false,
+        });
+        let (api, manda) = (self.api.clone(), self.manda.clone());
+        tokio::task::spawn_blocking(move || manda.send(Interno::Pausa(api.anuncio_da_pausa().ok().flatten())));
+        self.avisar(Aviso::Pausa(Some(Pausa { faltam: ESPERA.as_secs(), ..Default::default() })));
+    }
+
+    async fn evento(&mut self, e: Evento) {
+        let Some(c) = &mut self.c else { return };
+        c.repassar(&e).await;
+        let mut mudou = true;
+        match e {
+            Evento::Entrou { eu, pessoas } => {
+                c.eu = eu.clone();
+                c.pessoas = pessoas;
+                let primeira = c.mic.is_none();
+                self.avisar(Aviso::Entrou { eu });
+                self.avisar(Aviso::Conexao(Conexao::Boa));
+                if primeira {
+                    self.microfone().await;
+                }
+            }
+            Evento::Chegou(p) => {
+                c.pessoas.retain(|x| x.id != p.id);
+                c.pessoas.push(p);
+            }
+            Evento::Saiu(id) => {
+                c.pessoas.retain(|p| p.id != id);
+                c.energias.remove(&id);
+                c.volumes.retain(|(de, _), _| *de != id);
+                c.cabem.retain(|(de, _), _| *de != id);
+            }
+            Evento::Mic { id, mic } => c.quem(&id, |p| p.mic = mic),
+            Evento::Mostra { id, ligado, .. } => c.quem(&id, |p| {
+                p.screen = ligado.screen;
+                p.camera = ligado.camera;
+            }),
+            Evento::Nome { id, nome } => c.quem(&id, |p| p.name = nome),
+            outro => {
+                mudou = false;
+                match outro {
+                    Evento::Conversa(m) => self.avisar(Aviso::Conversa(m)),
+                    Evento::Mensagem(m) => self.avisar(Aviso::Mensagem(m)),
+                    Evento::MensagemApagada(id) => self.avisar(Aviso::Apagada(id)),
+                    Evento::MensagemRecusada(m) => self.recado(format!("Mensagem não enviada: {m}")),
+                    Evento::Caiu | Evento::Esperando { .. } => self.avisar(Aviso::Conexao(Conexao::Voltando)),
+                    Evento::PararVideo(m) => self.recado(por_que_parou(&m)),
+                    Evento::Anuncio(true) => {
+                        c.anuncio = true;
+                        self.abrir_gate();
+                    }
+                    Evento::Anuncio(false) => {
+                        c.anuncio = false;
+                        c.gate = None;
+                        self.avisar(Aviso::Pausa(None));
+                    }
+                    Evento::Recusado(m) => return self.fora(m).await,
+                    _ => {}
+                }
+            }
+        }
+        if mudou && let Some(c) = &self.c {
+            self.avisar(Aviso::Pessoas(c.pessoas.iter().filter(|p| p.aparece()).cloned().collect()));
+        }
+    }
+
+    async fn passo(&mut self) {
+        let Some(c) = &mut self.c else { return };
+        c.acertar();
+        let mut avisos = vec![];
+        if let Some(m) = c.tela.as_ref().and_then(|t| t.acabou()) {
+            c.tela = None;
+            c.gate = None;
+            avisos.extend([Aviso::Tela(false), Aviso::Pausa(None)]);
+            avisos.push(Aviso::Recado(por_que_parou(&m)));
+        }
+        if let Some(m) = c.mic.as_ref().and_then(|t| t.acabou()) {
+            c.mic = None;
+            c.mic_ligado = false;
+            avisos.extend([Aviso::Mic(false), Aviso::Recado(format!("O microfone parou: {m}"))]);
+        }
+        let falando = c.ouvir();
+        if falando != c.falando {
+            c.falando = falando.clone();
+            avisos.push(Aviso::Falando(falando));
+        }
+        if let Some(g) = &mut c.gate {
+            let mut passou = g.desde.elapsed();
+            if let Some(v) = &g.video {
+                match v.situacao() {
+                    Situacao::Tocando { visto } => passou = visto,
+                    Situacao::Acabou => (g.ate_o_fim, g.pode, g.video) = (true, true, None),
+                    // Quem não viu anúncio nenhum não pode contar como visto.
+                    Situacao::Falhou => (g.video, g.parceiro, g.desde) = (None, None, Instant::now()),
+                }
+            }
+            g.pode |= passou >= ESPERA;
+            let faltam = if g.pode { 0 } else { (ESPERA - passou.min(ESPERA)).as_secs_f64().ceil() as u64 };
+            avisos.push(Aviso::Pausa(Some(Pausa {
+                parceiro: g.parceiro.clone(),
+                faltam,
+                pode: g.pode,
+                voltando: g.voltando,
+            })));
+        } else if c.parceiros && !c.eu.is_empty() && Instant::now() >= c.proximo_parceiro {
+            c.proximo_parceiro = Instant::now() + TROCA_PARCEIRO;
+            let (api, manda, atual) = (self.api.clone(), self.manda.clone(), c.parceiro.clone());
+            tokio::task::spawn_blocking(move || {
+                if let Ok(Some(p)) = api.parceiro(atual.as_deref()) {
+                    let imagem = p.imagem.as_ref().and_then(|u| api.baixar(u).ok());
+                    let _ = manda.send(Interno::Parceiro(p, imagem));
+                }
+            });
+        }
+        avisos.into_iter().for_each(|a| self.avisar(a));
+    }
+}
+
+fn por_que_parou(m: &str) -> String {
+    match m {
+        "limite-de-convidado" => {
+            "Acabou o tempo de transmissão de convidado. Entre com sua conta para continuar.".into()
+        }
+        m => format!("Sua tela parou: {m}"),
+    }
+}
+
+impl Chamada {
+    /// Entrega o evento a quem recebe e a quem envia.
+    async fn repassar(&mut self, e: &Evento) {
+        for i in (0..self.ramos.len()).rev() {
+            if self.ramos[i].send(e.clone()).await.is_err() {
+                self.ramos.remove(i);
+            }
+        }
+    }
+
+    /// Começa a enviar com a chamada em andamento: conta primeiro quem já está na sala.
+    async fn transmitir(
+        &mut self,
+        canal: &str,
+        fonte: Option<Fonte>,
+        som: Option<FonteAudio>,
+        escolhido: Nivel,
+        texto: bool,
+    ) -> anyhow::Result<Transmissao> {
+        let (ramo, recebe) = mpsc::channel(256);
+        let _ = ramo.send(Evento::Entrou { eu: self.eu.clone(), pessoas: self.pessoas.clone() }).await;
+        if self.anuncio {
+            let _ = ramo.send(Evento::Anuncio(true)).await;
+        }
+        let o = Opcoes {
+            canal: canal.into(),
+            fonte,
+            som,
+            escolhido,
+            texto,
+            codec: Codec::H264,
+            ice: self.ice.clone(),
+            tempos: Tempos::default(),
+        };
+        let t = Transmissao::abrir(self.s.clone(), recebe, o)?;
+        self.ramos.push(ramo);
+        Ok(t)
+    }
+
+    fn quem(&mut self, id: &str, f: impl FnOnce(&mut Pessoa)) {
+        if let Some(p) = self.pessoas.iter_mut().find(|p| p.id == id) {
+            f(p);
+        }
+    }
+
+    /// Volume e tamanho valem também para a conexão que ainda vai abrir, por isso são repetidos.
+    fn acertar(&self) {
+        for p in &self.pessoas {
+            for canal in ["mic", "screen", "camera"] {
+                let v = self.volumes.get(&(p.id.clone(), canal)).copied().unwrap_or(1.0);
+                self.plateia.volume(&p.id, canal, if self.surdo { 0.0 } else { v });
+            }
+        }
+        for ((id, canal), (l, a)) in &self.cabem {
+            let visivel = *l > 0 && *a > 0;
+            if visivel {
+                self.plateia.tamanho(id, canal, *l, *a);
+            }
+            self.plateia.qualidade(id, canal, nivel_para(*a), !visivel);
+        }
+    }
+
+    fn ouvir(&mut self) -> BTreeSet<String> {
+        /// Média de amostra (0 a 1) a partir da qual é voz, e não ruído de fundo.
+        const VOZ: f64 = 0.008;
+        let amostras = 48_000.0 * PASSO.as_secs_f64();
+        let mut fala = BTreeSet::new();
+        for p in self.pessoas.iter().filter(|p| p.mic) {
+            let Some(n) = self.plateia.numeros(&p.id, "mic") else { continue };
+            let antes = self.energias.insert(p.id.clone(), n.energia_audio).unwrap_or(n.energia_audio);
+            if ((n.energia_audio - antes).max(0.0) / amostras).sqrt() > VOZ {
+                fala.insert(p.id.clone());
+            }
+        }
+        fala
+    }
+}
+
+/// A qualidade que vale pedir para um quadro desta altura.
+fn nivel_para(altura: u32) -> Nivel {
+    let nome = match altura {
+        1200.. => "1440p60",
+        620.. => "1080p60",
+        330.. => "720p60",
+        _ => "576p30",
+    };
+    por_nome(nome).expect("nível da tabela")
+}
+
+#[cfg(test)]
+#[path = "../../motor/tests/comum/servidor.rs"]
+mod servidor;
+
+#[cfg(test)]
+mod testes {
+    use super::{servidor::Servidor, *};
+    use serde_json::json;
+
+    struct Janela {
+        pede: Sender<Pedido>,
+        ouve: Receiver<Aviso>,
+        quadros: Quadros,
+    }
+
+    async fn janela(serv: &Servidor, nome: &str, mic: bool) -> Janela {
+        let (pede, pedidos) = flume::unbounded();
+        let (avisos, ouve) = flume::unbounded();
+        let (quadros, _) = Quadros::novo();
+        let meios = Meios {
+            ws: serv.url(),
+            captcha: Arc::new(|| Box::pin(async { Ok("ficha".into()) })),
+            mudo: true,
+            teste: true,
+        };
+        tokio::spawn(Centro::novo(meios, avisos, quadros.clone()).rodar(pedidos));
+        let j = Janela { pede, ouve, quadros };
+        j.pede(Pedido::Entrar(Entrada {
+            sala: "sala".into(),
+            nome: nome.into(),
+            conta: None,
+            confirmar: false,
+            mic,
+        }));
+        j.ate(|a| matches!(a, Aviso::Entrou { .. })).await;
+        j
+    }
+
+    impl Janela {
+        fn pede(&self, p: Pedido) {
+            self.pede.send(p).ok().expect("centro de pé");
+        }
+
+        async fn ate(&self, f: impl Fn(&Aviso) -> bool) -> Aviso {
+            let mut vistos = vec![];
+            let espera = async {
+                loop {
+                    let a = self.ouve.recv_async().await.expect("centro de pé");
+                    if f(&a) {
+                        return a;
+                    }
+                    vistos.push(a);
+                }
+            };
+            match tokio::time::timeout(Duration::from_secs(15), espera).await {
+                Ok(a) => a,
+                Err(_) => panic!("não veio; antes: {vistos:?}"),
+            }
+        }
+
+        async fn pessoa(&self, f: impl Fn(&Pessoa) -> bool) -> Pessoa {
+            let Aviso::Pessoas(p) = self.ate(|a| matches!(a, Aviso::Pessoas(p) if p.iter().any(&f))).await else {
+                unreachable!()
+            };
+            p.into_iter().find(f).unwrap()
+        }
+    }
+
+    fn tela(som: bool) -> Pedido {
+        Pedido::Mostrar(Tela { alvo: None, nivel: "720p30".into(), texto: false, som })
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dois_apps_conversam_de_ponta_a_ponta() {
+        let serv = Servidor::abrir("127.0.0.1", 0).await.unwrap();
+        let ana = janela(&serv, "Ana", true).await;
+        let bia = janela(&serv, "Bia", false).await;
+        let quem = bia.pessoa(|p| p.name == "Ana" && p.mic).await;
+        bia.ate(|a| matches!(a, Aviso::Falando(f) if f.contains(&quem.id))).await;
+
+        ana.pede(Pedido::Mic(false));
+        bia.pessoa(|p| p.name == "Ana" && !p.mic).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        bia.ouve.drain().for_each(drop);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let falou = bia.ouve.drain().any(|a| matches!(a, Aviso::Falando(f) if !f.is_empty()));
+        assert!(!falou, "no mudo ninguém aparece falando");
+        ana.pede(Pedido::Mic(true));
+        bia.ate(|a| matches!(a, Aviso::Falando(f) if f.contains(&quem.id))).await;
+
+        // A tela começa com as duas já na sala.
+        bia.pede(Pedido::Cabe { id: quem.id.clone(), canal: "screen", largura: 640, altura: 360 });
+        ana.pede(tela(true));
+        ana.ate(|a| *a == Aviso::Tela(true)).await;
+        bia.pessoa(|p| p.name == "Ana" && p.screen).await;
+        let chave = (quem.id.clone(), "screen".to_owned());
+        let mut tamanho = (0, 0);
+        for _ in 0..100 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if let Some(i) = bia.quadros.tirar().get(&chave) {
+                tamanho = (i.largura, i.altura);
+                if tamanho == (640, 360) {
+                    break;
+                }
+            }
+        }
+        assert_eq!(tamanho, (640, 360), "a imagem chega no tamanho do quadro");
+
+        bia.pede(Pedido::Dizer("oi".into()));
+        ana.ate(|a| matches!(a, Aviso::Mensagem(m) if m.texto == "oi" && m.nome == "Bia")).await;
+        ana.pede(Pedido::PararTela);
+        bia.pessoa(|p| p.name == "Ana" && !p.screen).await;
+        ana.pede(Pedido::Sair);
+        bia.ate(|a| matches!(a, Aviso::Pessoas(p) if p.is_empty())).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pausa_sem_anuncio_espera_e_so_volta_com_o_servidor() {
+        let serv = Servidor::abrir("127.0.0.1", 0).await.unwrap();
+        serv.modo(|m| drop(m.rotas.insert("/partner/ad-gate".into(), json!({"partner":null}))));
+        let ana = janela(&serv, "Ana", false).await;
+        serv.mandar("Ana", json!({"type":"broadcast-ad-gate","totalSeconds":60}));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!ana.ouve.drain().any(|a| matches!(a, Aviso::Pausa(Some(_)))), "sem tela não há pausa");
+
+        ana.pede(tela(false));
+        ana.ate(|a| matches!(a, Aviso::Pausa(Some(p)) if !p.pode && p.faltam > 25)).await;
+        ana.pede(Pedido::PausaVista);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(serv.recebidas("ad-gate-no-ad").is_empty(), "não dá para pular");
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        ana.ate(|a| matches!(a, Aviso::Pausa(Some(p)) if p.pode)).await;
+        ana.pede(Pedido::PausaVista);
+        ana.ate(|a| matches!(a, Aviso::Pausa(Some(p)) if p.voltando)).await;
+        assert_eq!(serv.recebidas("ad-gate-no-ad").len(), 1);
+        assert!(serv.recebidas("ad-gate-cleared").is_empty(), "não conta o que não foi visto");
+        serv.mandar("Ana", json!({"type":"broadcast-ad-gate-cleared"}));
+        ana.ate(|a| *a == Aviso::Pausa(None)).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn recusa_do_servidor_chega_com_o_motivo() {
+        let serv = Servidor::abrir("127.0.0.1", 0).await.unwrap();
+        serv.modo(|m| m.recusar_join = Some("full".into()));
+        let (pede, pedidos) = flume::unbounded();
+        let (avisos, ouve) = flume::unbounded();
+        let meios = Meios {
+            ws: serv.url(),
+            captcha: Arc::new(|| Box::pin(async { Ok("ficha".into()) })),
+            mudo: true,
+            teste: true,
+        };
+        tokio::spawn(Centro::novo(meios, avisos, Quadros::novo().0).rodar(pedidos));
+        let e = Entrada { sala: "s".into(), nome: "Ana".into(), conta: None, confirmar: false, mic: false };
+        pede.send(Pedido::Entrar(e)).ok().unwrap();
+        let espera = async { while ouve.recv_async().await.unwrap() != Aviso::Fora("full".into()) {} };
+        tokio::time::timeout(Duration::from_secs(5), espera).await.unwrap();
+    }
+}

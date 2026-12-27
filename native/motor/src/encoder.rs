@@ -610,11 +610,12 @@ const MICROFONE: &str = "pulsesrc do-timestamp=true buffer-time=40000 latency-ti
 #[cfg(windows)]
 const MICROFONE: &str = "wasapi2src low-latency=true do-timestamp=true";
 
-/// Trata a voz: tira ruído e, se pedido, o eco.
+/// Trata a voz: tira ruído e, se pedido, o eco. O tratamento anda em blocos de 10 ms e perde o que
+/// chega picado em pedaços menores, como em aparelho de baixa latência; por isso são reagrupados antes.
 pub fn voz(eco: bool) -> String {
     format!(
         "audioconvert ! audioresample ! audio/x-raw,format=S16LE,rate=48000,channels=1,layout=interleaved \
-         ! webrtcdsp probe={SONDA} echo-cancel={eco} noise-suppression=true gain-control=false"
+         ! audiobuffersplit output-buffer-duration=1/100 ! webrtcdsp probe={SONDA} echo-cancel={eco} noise-suppression=true gain-control=false"
     )
 }
 
@@ -641,7 +642,7 @@ impl CodificadorAudio {
         let (canais, bits) = if estereo { (2, 128_000) } else { (1, 32_000) };
         let pipeline = gst::parse::launch(&format!(
             "{fonte} ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels={canais} \
-             ! opusenc frame-size=20 bitrate={bits} ! appsink name=saida sync=false max-buffers=4"
+             ! volume name=boca ! opusenc frame-size=20 bitrate={bits} ! appsink name=saida sync=false max-buffers=4"
         ))?
         .downcast::<gst::Pipeline>()
         .map_err(|_| anyhow::anyhow!("não é um pipeline"))?;
@@ -671,6 +672,13 @@ impl CodificadorAudio {
             codificados,
             _ouvinte: ouvinte,
         })
+    }
+
+    /// Manda silêncio sem desligar nada: desligar e religar custaria a primeira palavra.
+    pub fn calar(&self, sim: bool) {
+        if let Some(b) = self.pipeline.by_name("boca") {
+            b.set_property("mute", sim);
+        }
     }
 
     pub fn codificados(&self) -> u64 {

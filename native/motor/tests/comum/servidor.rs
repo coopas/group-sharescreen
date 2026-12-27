@@ -39,6 +39,8 @@ pub struct Modo {
     pub atrasar_oferta: bool,
     /// Serve o que está aqui em `/arquivo/` e guarda ali o que a página mandar.
     pub pasta: Option<PathBuf>,
+    /// O que as rotas de consulta respondem: caminho e corpo.
+    pub rotas: BTreeMap<String, Value>,
 }
 
 struct Cliente {
@@ -429,6 +431,16 @@ impl Servidor {
             .map(|(p, n)| p.join(n))
         {
             return Self::arquivo(tcp, pedido, alvo).await;
+        }
+        let rota = caminho.split('?').next().unwrap_or_default();
+        let pronta = self.tranca().modo.rotas.get(rota).cloned();
+        if let Some(v) = pronta {
+            let v = v.to_string();
+            let r = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{v}",
+                v.len()
+            );
+            return tcp.write_all(r.as_bytes()).await;
         }
         let (tipo, corpo) = match caminho.split('?').next().unwrap_or_default() {
             "/relatorio" => {

@@ -1,5 +1,5 @@
 [workspace]
-members = ["captcha", "motor"]
+members = ["app", "captcha", "motor"]
 resolver = "3"
 
 [profile.release]

@@ -46,6 +46,8 @@ pub struct Opcoes {
 }
 
 pub struct Transmissao {
+    s: Sessao,
+    canal: String,
     codificador: Option<Arc<Codificador>>,
     som: Option<Arc<CodificadorAudio>>,
     vivos: Arc<AtomicUsize>,
@@ -74,6 +76,7 @@ impl Transmissao {
         let (vivos, ligados) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         let (acaba, fim) = watch::channel(None);
         s.mostrar(&o.canal, true);
+        let (de_quem, qual) = (s.clone(), o.canal.clone());
         let sala = Sala {
             s,
             canal: o.canal,
@@ -99,6 +102,8 @@ impl Transmissao {
             let _ = acaba.send(Some(motivo));
         });
         Ok(Self {
+            s: de_quem,
+            canal: qual,
             codificador,
             som,
             vivos,
@@ -130,6 +135,19 @@ impl Transmissao {
     /// Dessas, as que já estão de pé.
     pub fn ligados(&self) -> usize {
         self.ligados.load(Relaxed)
+    }
+
+    /// Para o som e avisa a sala, com as conexões de pé, como o site faz.
+    pub fn calar(&self, sim: bool) {
+        if let Some(som) = &self.som {
+            som.calar(sim);
+            self.s.mostrar(&self.canal, !sim);
+        }
+    }
+
+    /// Por que parou sozinha, se parou.
+    pub fn acabou(&self) -> Option<String> {
+        self.fim.borrow().clone()
     }
 
     /// Espera a transmissão acabar sozinha e diz por quê.

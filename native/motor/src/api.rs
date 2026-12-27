@@ -123,6 +123,25 @@ impl Api {
         })
     }
 
+    /// Troca a sessão por uma nova. `None` quando o Go Live diz que ela acabou; erro de rede não encerra nada.
+    pub fn renovar(&self, conta: &str) -> Result<Option<String>> {
+        let p = self.agente.post(format!("{}/auth/session/refresh", self.base));
+        let mut r = p.header("Authorization", format!("Bearer {conta}")).send_empty()?;
+        let v: Value = r.body_mut().read_json().unwrap_or_default();
+        if r.status().as_u16() == 401 && v["sessionEnded"] == true {
+            return Ok(None);
+        }
+        Ok(Some(v["token"].as_str().context("sessão não renovada")?.into()))
+    }
+
+    /// Quem assina pode ter pedido para não ver o cartão dos parceiros.
+    pub fn quer_parceiros(&self, conta: &str) -> Result<bool> {
+        let v = self.ler("/auth/me", Some(conta))?;
+        let a = if v["account"].is_object() { &v["account"] } else { &v };
+        let pro = a["features"].as_array().is_some_and(|f| f.iter().any(|x| x == "no_ads"));
+        Ok(!(pro && matches!(a["partnerAdsMode"].as_str(), Some("never" | "rewards"))))
+    }
+
     /// Os servidores de passagem que o plano da conta inclui, no formato do GStreamer.
     pub fn turn(&self, conta: Option<&str>) -> Result<Vec<String>> {
         let v = self.ler("/ice-servers", conta)?;

@@ -1,0 +1,2 @@
+mod sala;
+fn main() {}
