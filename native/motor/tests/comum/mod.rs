@@ -223,6 +223,7 @@ pub async fn transmitir_com(
         codec: Default::default(),
         ice: Ice::default(),
         tempos,
+        parados: Default::default(),
     };
     muda(&mut o);
     Transmissao::abrir(sessao, eventos, o).unwrap()

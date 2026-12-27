@@ -49,8 +49,6 @@ pub enum Dialogo {
     NaoExiste(String),
     Conta { esperando: bool, erro: Option<String> },
     Mostrar,
-    /// Trocar os programas do som com a tela já no ar.
-    SomDaTela,
     OutroAparelho(String),
     Aviso { titulo: String, texto: String },
     Volume(String),
@@ -73,8 +71,9 @@ pub struct Chamada {
     pub mic: bool,
     pub surdo: bool,
     pub tela: bool,
-    /// A tela no ar leva som, e dá para trocar de quem.
-    pub com_som: bool,
+    /// Os ajustes da tela que está no ar, e os que foram pedidos agora.
+    pub no_ar: Option<Envio>,
+    pedido: Option<Envio>,
     /// A pessoa está escolhendo o que mostrar.
     pub escolhendo: bool,
     pub conexao: Option<Conexao>,
@@ -371,8 +370,13 @@ impl Janela {
             Aviso::Apagada(id) => ch.conversa.retain(|m| m.id != id),
             Aviso::Mic(sim) => ch.mic = sim,
             Aviso::Tela(sim) => {
+                let antes = ch.tela;
                 (ch.tela, ch.escolhendo) = (sim, false);
-                self.som(if sim { Som::Liga } else { Som::Desliga });
+                let pedido = ch.pedido.take();
+                ch.no_ar = if sim { pedido.or(ch.no_ar.take()) } else { None };
+                if antes != sim {
+                    self.som(if sim { Som::Liga } else { Som::Desliga });
+                }
             }
             Aviso::Conexao(c) => ch.conexao = Some(c),
             Aviso::Pausa(p) => {
@@ -617,7 +621,8 @@ impl Janela {
             mic: false,
             surdo: false,
             tela: false,
-            com_som: false,
+            no_ar: None,
+            pedido: None,
             escolhendo: false,
             conexao: None,
             foco: None,
@@ -762,10 +767,14 @@ impl Janela {
         cx.notify();
     }
 
-    pub fn abrir_som_da_tela(&mut self, cx: &mut Context<Self>) {
-        self.dialogo = Some(Dialogo::SomDaTela);
-        self.acompanhar_apps(cx);
-        cx.notify();
+    /// O que está no ar já é o que está marcado? A lista de apps não conta: ela muda na hora.
+    pub fn em_dia(&self) -> bool {
+        let agora = &self.g.envio;
+        self.ch.as_ref().and_then(|c| c.no_ar.as_ref()).is_some_and(|n| {
+            let com_som = |e: &Envio| e.som != SomDaTela::Nenhum;
+            com_som(n) == com_som(agora)
+                && Envio { som: n.som, apps: n.apps.clone(), ..agora.clone() } == *n
+        })
     }
 
     /// Mantém a lista de programas em dia enquanto a pessoa escolhe.
@@ -778,7 +787,7 @@ impl Janela {
                         j.apps = lista;
                         cx.notify();
                     }
-                    matches!(j.dialogo, Some(Dialogo::Mostrar | Dialogo::SomDaTela))
+                    matches!(j.dialogo, Some(Dialogo::Mostrar))
                 });
                 if !matches!(aberto, Ok(true)) {
                     return;
@@ -793,7 +802,7 @@ impl Janela {
     pub fn envio(&mut self, f: impl FnOnce(&mut Envio), cx: &mut Context<Self>) {
         f(&mut self.g.envio);
         self.gravar();
-        if self.ch.as_ref().is_some_and(|c| c.tela)
+        if self.ch.as_ref().is_some_and(|c| c.no_ar.as_ref().is_some_and(|n| n.som != SomDaTela::Nenhum))
             && let Some(e) = self.g.envio.escolha()
         {
             self.pedir(Pedido::SomDaTela(e));
@@ -811,19 +820,26 @@ impl Janela {
         }
     }
 
-    pub fn mostrar(&mut self, cx: &mut Context<Self>) {
+    /// Abre a lista de telas com os ajustes de agora: com uma no ar, a nova entra no lugar dela.
+    pub fn trocar_tela(&mut self, cx: &mut Context<Self>) {
+        if cfg!(windows) { self.abrir_mostrar(cx) } else { self.mostrar(false, cx) }
+    }
+
+    /// `mesma` mantém a tela que está no ar e só aplica os ajustes.
+    pub fn mostrar(&mut self, mesma: bool, cx: &mut Context<Self>) {
         #[cfg(windows)]
-        let alvo = self.alvos.get(self.alvo).map(|(_, a)| *a);
+        let alvo = self.alvos.get(self.alvo).map(|(_, a)| *a).filter(|_| !mesma);
         #[cfg(not(windows))]
         let alvo = None;
         self.dialogo = None;
         self.gravar();
         if let Some(ch) = &mut self.ch {
             ch.escolhendo = true;
-            ch.com_som = self.g.envio.som != SomDaTela::Nenhum;
+            ch.pedido = Some(self.g.envio.clone());
         }
         self.pedir(Pedido::Mostrar(Tela {
             alvo,
+            mesma,
             nivel: self.g.envio.nivel(),
             kbps: self.g.envio.kbps,
             texto: self.g.envio.texto,

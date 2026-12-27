@@ -5,7 +5,7 @@ use flume::{Receiver, Sender};
 use motor::{
     anuncio::{Anuncio, ESPERA, Situacao},
     api::{Api, Parceiro},
-    captura::Alvo,
+    captura::{Alvo, Lembranca},
     computador::Escolha,
     conexao::Ice,
     encoder::{Fonte, FonteAudio},
@@ -64,6 +64,8 @@ pub struct Entrada {
 pub struct Tela {
     /// Vazio no Linux: quem mostra a lista é o sistema.
     pub alvo: Option<Alvo>,
+    /// Continuar com a tela que já está no ar, só com outros ajustes.
+    pub mesma: bool,
     pub nivel: String,
     /// O máximo para cada pessoa. Vazio usa o do nível.
     pub kbps: Option<u32>,
@@ -169,6 +171,8 @@ struct Chamada {
     mic: Option<Transmissao>,
     mic_ligado: bool,
     tela: Option<Transmissao>,
+    /// O que está no ar, para recomeçar sem perguntar.
+    alvo: Option<Lembranca>,
     surdo: bool,
     volumes: HashMap<(String, &'static str), f64>,
     cabem: HashMap<(String, &'static str), (u32, u32)>,
@@ -274,6 +278,7 @@ impl Centro {
             Pedido::Mostrar(t) => self.escolher(t),
             Pedido::PararTela => {
                 c.tela = None;
+                c.alvo = None;
                 c.gate = None;
                 self.avisar(Aviso::Tela(false));
                 self.avisar(Aviso::Pausa(None));
@@ -350,6 +355,7 @@ impl Centro {
             mic: None,
             mic_ligado: e.mic,
             tela: None,
+            alvo: None,
             surdo: false,
             volumes: HashMap::new(),
             cabem: HashMap::new(),
@@ -395,9 +401,11 @@ impl Centro {
     /// Pergunta o que mostrar sem parar a chamada enquanto a pessoa escolhe.
     fn escolher(&self, mut t: Tela) {
         let (manda, teste) = (self.manda.clone(), self.meios.teste);
+        let atual = self.c.as_ref().and_then(|c| c.alvo.clone()).filter(|_| t.mesma);
         tokio::spawn(async move {
             let alvo = match t.alvo.take() {
                 Some(a) => Ok(a),
+                None if atual.is_some() => atual.expect("acabou de ser vista").abrir().await.map_err(|e| format!("{e:#}")),
                 None if teste => Err("teste".into()),
                 None => motor::captura::escolher(t.cursor).await.map_err(|e| format!("{e:#}")),
             };
@@ -410,18 +418,23 @@ impl Centro {
         let Some(c) = &mut self.c else { return };
         match i {
             Interno::Tela(alvo, t) => {
+                let no_ar = c.tela.is_some();
+                let guardar = alvo.as_ref().ok().map(Alvo::lembrar);
                 let fonte = match alvo {
                     Ok(alvo) => Fonte::Tela { alvo, cursor: t.cursor },
                     Err(_) if teste => self.meios.video.clone().map_or(Fonte::Teste, Fonte::Arquivo),
-                    // Fechar a janela do sistema é desistir, não um erro.
-                    Err(_) => return self.avisar(Aviso::Tela(false)),
+                    // Fechar a janela do sistema é desistir, não um erro: o que estava no ar continua.
+                    Err(_) => return self.avisar(Aviso::Tela(no_ar)),
                 };
                 let nivel = por_nome(&t.nivel).unwrap_or(por_nome("1080p60").expect("nível"));
                 let som = t.som.map(|e| if teste { FonteAudio::Teste } else { FonteAudio::Sistema(e) });
-                c.tela = None;
+                // A nova começa antes de a antiga sair, para ninguém ver a tela sumir.
                 match c.transmitir("screen", Some(fonte), som, nivel, t.texto, t.kbps).await {
                     Ok(t) => {
-                        c.tela = Some(t);
+                        if let Some(velha) = c.tela.replace(t) {
+                            velha.trocar();
+                        }
+                        c.alvo = guardar;
                         let pausada = c.anuncio;
                         self.avisar(Aviso::Tela(true));
                         if pausada {
@@ -429,7 +442,7 @@ impl Centro {
                         }
                     }
                     Err(e) => {
-                        self.avisar(Aviso::Tela(false));
+                        self.avisar(Aviso::Tela(no_ar));
                         self.recado(format!("Não consegui mostrar a tela: {e:#}"));
                     }
                 }
@@ -543,6 +556,7 @@ impl Centro {
         let mut avisos = vec![];
         if let Some(m) = c.tela.as_ref().and_then(|t| t.acabou()) {
             c.tela = None;
+            c.alvo = None;
             c.gate = None;
             avisos.extend([Aviso::Tela(false), Aviso::Pausa(None)]);
             avisos.push(Aviso::Recado(por_que_parou(&m)));
@@ -623,6 +637,7 @@ impl Chamada {
         if self.anuncio {
             let _ = ramo.send(Evento::Anuncio(true)).await;
         }
+        let parados = self.tela.as_ref().filter(|_| canal == "screen").map(|t| t.parados()).unwrap_or_default();
         let o = Opcoes {
             canal: canal.into(),
             fonte,
@@ -633,6 +648,7 @@ impl Chamada {
             codec: Codec::H264,
             ice: self.ice.clone(),
             tempos: Tempos::default(),
+            parados,
         };
         let t = Transmissao::abrir(self.s.clone(), recebe, o)?;
         self.ramos.push(ramo);
@@ -763,7 +779,7 @@ mod testes {
     }
 
     fn tela(som: bool) -> Pedido {
-        Pedido::Mostrar(Tela { alvo: None, nivel: "720p30".into(), kbps: None, texto: false, cursor: true, som: som.then(Escolha::default) })
+        Pedido::Mostrar(Tela { alvo: None, mesma: false, nivel: "720p30".into(), kbps: None, texto: false, cursor: true, som: som.then(Escolha::default) })
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -801,6 +817,17 @@ mod testes {
             }
         }
         assert_eq!(tamanho, (640, 360), "a imagem chega no tamanho do quadro");
+
+        // Trocar no meio: a sala nunca vê a tela parar, e a imagem nova chega no lugar da antiga.
+        bia.ouve.drain().for_each(drop);
+        ana.pede(tela(false));
+        ana.ate(|a| *a == Aviso::Tela(true)).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        bia.quadros.tirar();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(bia.quadros.tirar().contains_key(&chave), "a imagem continua chegando");
+        let parou = bia.ouve.drain().any(|a| matches!(a, Aviso::Pessoas(p) if p.iter().any(|p| !p.screen)));
+        assert!(!parou, "a troca não aparece como parada");
 
         bia.pede(Pedido::Dizer("oi".into()));
         ana.ate(|a| matches!(a, Aviso::Mensagem(m) if m.texto == "oi" && m.nome == "Bia")).await;
@@ -885,7 +912,7 @@ mod testes {
         for (nome, video) in [("Marina", Some("editor.h264")), ("Téo", None), ("Lia", Some("painel.h264")), ("Caio", None)] {
             let j = janela_com(&serv, "estudo-rust", nome, true, video.zip(videos.as_ref()).map(|(v, p)| p.join(v))).await;
             if video.is_some() {
-                j.pede(Pedido::Mostrar(Tela { alvo: None, nivel: "1080p30".into(), kbps: None, texto: true, cursor: true, som: None }));
+                j.pede(Pedido::Mostrar(Tela { alvo: None, mesma: false, nivel: "1080p30".into(), kbps: None, texto: true, cursor: true, som: None }));
             }
             todos.push(j);
         }

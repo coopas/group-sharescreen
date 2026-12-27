@@ -1025,6 +1025,10 @@ impl Janela {
                 )
             })
             .child(
+                botao_icone("ch-cheia", "cheia", c.suave, &c)
+                    .on_click(cx.listener(|j, _, w, cx| j.tela_cheia(w, cx))),
+            )
+            .child(
                 botao_vazio("convidar", false, &c)
                     .h(px(34.))
                     .child(icone("copiar", c.destaque_texto))
@@ -1258,6 +1262,8 @@ impl Janela {
             coluna()
                 .id(id)
                 .w(px(86.))
+                .flex_shrink(1.)
+                .min_w_0()
                 .h(px(56.))
                 .items_center()
                 .justify_center()
@@ -1311,10 +1317,14 @@ impl Janela {
                 .bg(c.destaque)
                 .on_click(cx.listener(|j, _, _, cx| j.botao_tela(cx))),
             )
-            .when(ch.tela && ch.com_som, |d| {
+            .when(ch.tela, |d| {
                 d.child(
-                    b("b-som-tela", "ajustes", "Som da tela", c.suave)
-                        .on_click(cx.listener(|j, _, _, cx| j.abrir_som_da_tela(cx))),
+                    b("b-trocar", "trocar", if ch.escolhendo { "Escolhendo" } else { "Trocar tela" }, c.suave)
+                        .on_click(cx.listener(|j, _, _, cx| j.trocar_tela(cx))),
+                )
+                .child(
+                    b("b-ajustar", "ajustes", "Ajustar", c.suave)
+                        .on_click(cx.listener(|j, _, _, cx| j.abrir_mostrar(cx))),
                 )
             })
             .child(b("b-org", "grade", if ch.grade { "Destacar" } else { "Grade" }, c.suave).on_click(cx.listener(
@@ -1348,11 +1358,7 @@ impl Janela {
                     })
                     .on_click(cx.listener(|j, _, w, cx| j.trocar_conversa(w, cx))),
             )
-            .child(
-                b("b-cheia", "cheia", "Tela cheia", c.suave)
-                    .on_click(cx.listener(|j, _, w, cx| j.tela_cheia(w, cx))),
-            )
-            .child(div().w(px(16.)))
+            .child(div().w(px(12.)))
             .child(
                 b("b-sair", "sair", "Sair", c.perigo)
                     .bg(c.perigo.opacity(0.14))
@@ -1717,17 +1723,6 @@ impl Janela {
                 )
             }
             Dialogo::Mostrar => ("d-mostrar", self.mostrar_tela(window, cx)),
-            Dialogo::SomDaTela => (
-                "d-som",
-                coluna()
-                    .w(px(520.))
-                    .gap(px(14.))
-                    .child(titulo("Som da sua tela"))
-                    .child(div().id("som-rola").max_h(px(320.)).overflow_y_scroll().child(self.som_da_tela(false, cx)))
-                    .child(pe().child(
-                        botao("ok-som", "Pronto", true, &c).on_click(cx.listener(|j, _, w, cx| j.fechar(w, cx))),
-                    )),
-            ),
         };
         Some(self.sobre(id, dentro))
     }
@@ -1770,7 +1765,7 @@ impl Janela {
         let dentro = dentro.child(self.lista_de_telas(cx));
         let dentro = dentro
             .child(linha().items_stretch().gap(px(8.)).children(prontas))
-            .child(self.som_da_tela(true, cx))
+            .child(self.som_da_tela(cx))
             .child(
                 linha()
                     .id("tecnico")
@@ -1787,23 +1782,49 @@ impl Janela {
                     })),
             )
             .when(self.tecnico, |d| d.child(self.tecnicos(cx)));
+        let no_ar = self.ch.as_ref().is_some_and(|c| c.tela);
+        let em_dia = self.em_dia();
         let altura = (f32::from(window.viewport_size().height) - 290.).max(240.);
         coluna()
             .w(px(660.))
             .gap(px(14.))
-            .child(titulo("Mostrar tela"))
+            .child(titulo(if no_ar { "Sua tela no ar" } else { "Mostrar tela" }))
             .child(div().id("envio").max_h(px(altura)).overflow_y_scroll().child(dentro))
             .child(
                 linha()
                     .gap(px(8.))
                     .justify_end()
-                    .child(
-                        botao("cancelar", "Cancelar", false, &c).on_click(cx.listener(|j, _, w, cx| j.fechar(w, cx))),
-                    )
-                    .child(
-                        botao("ok-mostrar", if cfg!(windows) { "Mostrar" } else { "Escolher tela" }, true, &c)
-                            .on_click(cx.listener(|j, _, _, cx| j.mostrar(cx))),
-                    ),
+                    .map(|d| {
+                        if !no_ar {
+                            let escolher = if cfg!(windows) { "Mostrar" } else { "Escolher tela" };
+                            return d
+                                .child(
+                                    botao("cancelar", "Cancelar", false, &c)
+                                        .on_click(cx.listener(|j, _, w, cx| j.fechar(w, cx))),
+                                )
+                                .child(
+                                    botao("ok-mostrar", escolher, true, &c)
+                                        .on_click(cx.listener(|j, _, _, cx| j.mostrar(false, cx))),
+                                );
+                        }
+                        let trocar = if cfg!(windows) { "Usar a tela marcada" } else { "Outra tela ou janela" };
+                        d.child(
+                            botao("outra", trocar, false, &c)
+                                .on_click(cx.listener(|j, _, _, cx| j.mostrar(false, cx))),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(c.fraca)
+                                .child(if em_dia { "" } else { "A tela continua no ar durante a troca." }),
+                        )
+                        .child(
+                            botao("ok-aplicar", if em_dia { "Pronto" } else { "Aplicar" }, true, &c).on_click(cx.listener(
+                                |j, _, w, cx| if j.em_dia() { j.fechar(w, cx) } else { j.mostrar(true, cx) },
+                            )),
+                        )
+                    }),
             )
     }
 
@@ -1840,6 +1861,7 @@ impl Janela {
             .map(|(n, v)| ficha(n.into(), n.into(), e.texto == (v == 1), cx, |e, v| e.texto = v == 1, v));
         let cursor = [("Aparece", 1), ("Não aparece", 0)]
             .map(|(n, v)| ficha(n.into(), n.into(), e.cursor == (v == 1), cx, |e, v| e.cursor = v == 1, v));
+        let no_ar = self.ch.as_ref().is_some_and(|c| c.tela);
         let (quem, lento) = self.codificador.unwrap_or(("Procurando", false));
         coluna()
             .p(px(14.))
@@ -1850,7 +1872,9 @@ impl Janela {
             .child(ajuste("Quadros por segundo").children(quadros))
             .child(ajuste("Limite por pessoa").children(taxas))
             .child(ajuste("Quando faltar rede").children(prefere))
-            .child(ajuste("Cursor do mouse").children(cursor))
+            .child(ajuste("Cursor do mouse").children(cursor).when(no_ar && !cfg!(windows), |d| {
+                d.child(div().text_size(px(12.)).text_color(c.fraca).child("Vale ao escolher outra tela."))
+            }))
             .child(ajuste("Codifica com").child(div().flex_1().min_w_0().text_color(c.fraca).child(if lento {
                 "Processador, em H.264. Sem placa compatível, o envio fica em 720p a 30 quadros.".to_owned()
             } else {
@@ -1858,12 +1882,12 @@ impl Janela {
             })))
     }
 
-    /// De onde vem o som da tela. Com ela no ar, não dá para ligar o que começou sem som.
-    fn som_da_tela(&self, com_nenhum: bool, cx: &mut Cx) -> impl IntoElement + use<> {
+    /// De onde vem o som da tela.
+    fn som_da_tela(&self, cx: &mut Cx) -> impl IntoElement + use<> {
         let c = self.cores;
         let e = &self.g.envio;
         let modos = [(SomDaTela::Tudo, "Todo o computador"), (SomDaTela::Apps, "Só alguns apps"), (SomDaTela::Nenhum, "Sem som")];
-        let modos = modos.into_iter().filter(|(m, _)| com_nenhum || *m != SomDaTela::Nenhum).map(|(m, nome)| {
+        let modos = modos.into_iter().map(|(m, nome)| {
             botao(nome, nome, e.som == m, &c)
                 .h(px(36.))
                 .flex_1()
@@ -1924,7 +1948,14 @@ impl Janela {
                         .text_color(c.fraca)
                         .child("Nenhum app com som agora. Toque algo no app e ele aparece aqui."),
                 ),
-                SomDaTela::Apps => d.child(coluna().gap(px(4.)).children(lista)),
+                SomDaTela::Apps => d.child(coluna().gap(px(4.)).children(lista)).when(e.apps.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(c.destaque_texto)
+                            .child("Marque pelo menos um. Sem nenhum, a tela vai muda."),
+                    )
+                }),
                 SomDaTela::Nenhum => d,
             })
     }

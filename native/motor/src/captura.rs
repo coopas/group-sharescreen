@@ -1,9 +1,9 @@
 //! O que mostrar: uma tela ou uma janela. Quem escolhe é sempre a pessoa.
 
 #[cfg(target_os = "linux")]
-pub use linux::{Alvo, escolher};
+pub use linux::{Alvo, Lembranca, escolher};
 #[cfg(windows)]
-pub use windows::{Alvo, escolher, opcoes};
+pub use windows::{Alvo, Lembranca, escolher, opcoes};
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -14,13 +14,19 @@ mod linux {
     };
     use std::{
         os::fd::{AsRawFd, OwnedFd},
+        sync::Arc,
         time::Duration,
     };
 
     /// O que a pessoa escolheu na janela do sistema.
     pub struct Alvo {
         fd: OwnedFd,
+        escolha: Arc<Escolhida>,
+    }
+
+    struct Escolhida {
         no: u32,
+        portal: Screencast,
         /// A captura termina quando a sessão fecha.
         sessao: Option<Session<Screencast>>,
     }
@@ -30,13 +36,30 @@ mod linux {
             format!(
                 "pipewiresrc fd={} path={} do-timestamp=true keepalive-time={}",
                 self.fd.as_raw_fd(),
-                self.no,
+                self.escolha.no,
                 repetir.as_millis()
             )
         }
+
+        pub fn lembrar(&self) -> Lembranca {
+            Lembranca(self.escolha.clone())
+        }
     }
 
-    impl Drop for Alvo {
+    /// A escolha da pessoa, para mostrar a mesma tela de novo sem perguntar.
+    #[derive(Clone)]
+    pub struct Lembranca(Arc<Escolhida>);
+
+    impl Lembranca {
+        /// Cada captura precisa da sua ligação com o sistema.
+        pub async fn abrir(self) -> Result<Alvo> {
+            let sessao = self.0.sessao.as_ref().context("a captura já terminou")?;
+            let fd = self.0.portal.open_pipe_wire_remote(sessao, Default::default()).await?;
+            Ok(Alvo { fd, escolha: self.0 })
+        }
+    }
+
+    impl Drop for Escolhida {
         /// Tira o aviso de "tela sendo compartilhada" do sistema.
         fn drop(&mut self) {
             if let (Some(s), Ok(r)) = (self.sessao.take(), tokio::runtime::Handle::try_current()) {
@@ -69,14 +92,7 @@ mod linux {
             .first()
             .context("nenhuma tela escolhida")?
             .pipe_wire_node_id();
-        let fd = portal
-            .open_pipe_wire_remote(&sessao, Default::default())
-            .await?;
-        Ok(Alvo {
-            fd,
-            no,
-            sessao: Some(sessao),
-        })
+        Lembranca(Arc::new(Escolhida { no, portal, sessao: Some(sessao) })).abrir().await
     }
 }
 
@@ -106,6 +122,10 @@ mod windows {
     }
 
     impl Alvo {
+        pub fn lembrar(&self) -> Lembranca {
+            Lembranca(*self)
+        }
+
         pub(crate) fn fonte(&self, _repetir: Duration, fps: u32, cursor: bool) -> String {
             // A captura do Windows repete a tela parada sozinha, no ritmo pedido.
             let que = match self {
@@ -115,6 +135,15 @@ mod windows {
             format!(
                 "d3d11screencapturesrc {que} show-cursor={cursor} do-timestamp=true ! video/x-raw(memory:D3D11Memory),framerate={fps}/1"
             )
+        }
+    }
+
+    #[derive(Clone)]
+    pub struct Lembranca(Alvo);
+
+    impl Lembranca {
+        pub async fn abrir(self) -> Result<Alvo> {
+            Ok(self.0)
         }
     }
 

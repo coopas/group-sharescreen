@@ -58,6 +58,7 @@ async fn trinta_microfones() {
         codec: Default::default(),
         ice: Ice::default(),
         tempos: Tempos::default(),
+        parados: Default::default(),
     };
     let t = Transmissao::abrir(sessao.clone(), a, o).unwrap();
     let p = Plateia::abrir(sessao, b, Ice::default(), Tempos::default());

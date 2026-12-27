@@ -15,10 +15,10 @@ use crate::{
 };
 use anyhow::Result;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering::Relaxed},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
     },
     time::Duration,
 };
@@ -46,6 +46,8 @@ pub struct Opcoes {
     pub codec: Codec,
     pub ice: Ice,
     pub tempos: Tempos,
+    /// Quem já tinha pedido para não receber.
+    pub parados: BTreeSet<String>,
 }
 
 pub struct Transmissao {
@@ -55,6 +57,9 @@ pub struct Transmissao {
     som: Option<Arc<CodificadorAudio>>,
     vivos: Arc<AtomicUsize>,
     ligados: Arc<AtomicUsize>,
+    parados: Arc<Mutex<BTreeSet<String>>>,
+    /// Outra transmissão tomou o lugar desta: a sala não deve ver uma parada.
+    trocada: Arc<AtomicBool>,
     fim: watch::Receiver<Option<String>>,
     tarefa: JoinHandle<()>,
 }
@@ -77,6 +82,8 @@ impl Transmissao {
             .map(|f| CodificadorAudio::novo(f, o.canal != "mic", hub_som.clone()).map(Arc::new))
             .transpose()?;
         let (vivos, ligados) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let parados = Arc::new(Mutex::new(o.parados));
+        let trocada = Arc::new(AtomicBool::new(false));
         let (acaba, fim) = watch::channel(None);
         s.mostrar(&o.canal, true);
         let (de_quem, qual) = (s.clone(), o.canal.clone());
@@ -99,6 +106,8 @@ impl Transmissao {
             vivos: vivos.clone(),
             ligados: ligados.clone(),
             anuncio: false,
+            parados: parados.clone(),
+            trocada: trocada.clone(),
         };
         let tarefa = tokio::spawn(async move {
             let motivo = sala.rodar(eventos).await;
@@ -111,6 +120,8 @@ impl Transmissao {
             som,
             vivos,
             ligados,
+            parados,
+            trocada,
             fim,
             tarefa,
         })
@@ -146,6 +157,17 @@ impl Transmissao {
             som.calar(sim);
             self.s.mostrar(&self.canal, !sim);
         }
+    }
+
+    /// Encerra sem avisar a sala, porque outra já ocupa o mesmo canal. Quem assiste recebe a oferta nova
+    /// e troca de imagem sem ver a tela sumir.
+    pub fn trocar(self) {
+        self.trocada.store(true, Relaxed);
+    }
+
+    /// Quem pediu para não receber, para a próxima transmissão respeitar.
+    pub fn parados(&self) -> BTreeSet<String> {
+        self.parados.lock().unwrap().clone()
     }
 
     /// Troca de quais programas o som do computador vai.
@@ -222,11 +244,16 @@ struct Sala {
     ligados: Arc<AtomicUsize>,
     /// Pausa de anúncio: ninguém recebe imagem; o som segue.
     anuncio: bool,
+    parados: Arc<Mutex<BTreeSet<String>>>,
+    trocada: Arc<AtomicBool>,
 }
 
 impl Drop for Sala {
     /// Parou de mostrar: apaga o indicador na sala e a imagem congelada em quem assistia.
     fn drop(&mut self) {
+        if self.trocada.load(Relaxed) {
+            return;
+        }
         self.s.mostrar(&self.canal, false);
         for id in self.pessoas.keys() {
             self.s
@@ -252,7 +279,10 @@ impl Sala {
                         self.pessoas.remove(&p.id);
                         self.chegou(p.id);
                     }
-                    Some(Evento::Saiu(id)) => drop(self.pessoas.remove(&id)),
+                    Some(Evento::Saiu(id)) => {
+                        self.parados.lock().unwrap().remove(&id);
+                        self.pessoas.remove(&id);
+                    }
                     Some(Evento::Midia { de, dado }) => self.midia(&de, dado),
                     Some(Evento::PararVideo(m)) if self.codificador.is_some() => return m,
                     Some(Evento::Recusado(m)) => return m,
@@ -269,8 +299,9 @@ impl Sala {
 
     fn chegou(&mut self, id: String) {
         let (escada, texto, codec) = (&self.escada, self.texto, self.codec);
+        let parada = self.parados.lock().unwrap().contains(&id);
         self.pessoas.entry(id).or_insert_with(|| Quem {
-            vez: Vez::Fila(Instant::now()),
+            vez: if parada { Vez::Parada } else { Vez::Fila(Instant::now()) },
             adaptacao: Adaptacao::nova(escada.clone(), texto, codec, Instant::now().into_std()),
             pedido: escada
                 .first()
@@ -302,8 +333,14 @@ impl Sala {
                     a.turn_la = m.cloudflare == Some(true);
                 }
             }
-            Tipo::Stop => q.vez = Vez::Parada,
-            Tipo::Resume => q.vez = Vez::Fila(Instant::now()),
+            Tipo::Stop => {
+                q.vez = Vez::Parada;
+                self.parados.lock().unwrap().insert(de.into());
+            }
+            Tipo::Resume => {
+                q.vez = Vez::Fila(Instant::now());
+                self.parados.lock().unwrap().remove(de);
+            }
             Tipo::ReconnectRequest if !matches!(q.vez, Vez::Parada) => q.refazer(),
             _ => {}
         }

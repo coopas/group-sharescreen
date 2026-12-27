@@ -237,6 +237,7 @@ fn envio(
         codec: o.codec,
         ice: ice(),
         tempos: Tempos::default(),
+        parados: Default::default(),
     })
 }
 

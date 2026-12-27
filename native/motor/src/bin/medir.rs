@@ -120,6 +120,7 @@ async fn main() -> Result<()> {
             codec: Default::default(),
             ice: Ice::default(),
             tempos: Tempos::default(),
+            parados: Default::default(),
         };
         envios.push((*papel, Transmissao::abrir(s.clone(), eventos, o)?));
     }

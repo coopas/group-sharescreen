@@ -74,6 +74,7 @@ async fn main() -> Result<()> {
                 codec: Default::default(),
                 ice: Ice::default(),
                 tempos: Tempos::default(),
+                parados: Default::default(),
             };
             enviam.push(Transmissao::abrir(s.clone(), eventos, o)?);
         }
