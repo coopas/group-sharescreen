@@ -22,7 +22,7 @@ use std::{
 };
 use tokio::{sync::watch, task::JoinHandle};
 
-const TWCC: &str = "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01";
+pub(crate) const TWCC: &str = "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01";
 
 /// Começa alto: os bits seguem o mais fraco do nível, e um palpite baixo para quem acabou de
 /// chegar pioraria a imagem de todos.

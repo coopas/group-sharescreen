@@ -1,9 +1,10 @@
 mod comum;
 
-use comum::{NAV, Navegador, SALA, UM_POR_VEZ, s, servidor::Servidor};
+use comum::{NAV, Navegador, SALA, UM_POR_VEZ, relatorio, s, servidor::Servidor};
 use prova::{
     conexao::Ice,
     receptor::{Numeros, Plateia},
+    saida::{Destino, Saida},
     sessao::*,
 };
 use serde_json::{Value, json};
@@ -158,4 +159,33 @@ async fn sem_oferta_boa_pede_de_novo() {
     serv.modo(|m| m.engolir_resposta = false);
     numeros(&p, "screen", s(20), |n| n.quadros > 10).await;
     assert_eq!(p.vivos(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn som_da_sala_passa_pela_mesa() {
+    let _um = UM_POR_VEZ.lock().await;
+    let serv = Servidor::abrir("127.0.0.1", 0).await.unwrap();
+    let p = assistir(&serv, Tempos::default()).await;
+    let saida = Arc::new(Saida::nova(Destino::Nenhum).unwrap());
+    p.tocar_em(saida.clone());
+    let _n = Navegador::abrir(&serv, NAV, "&envia=mic");
+    numeros(&p, "mic", s(20), |n| n.energia_audio > 1.0).await;
+    sleep(s(1)).await;
+    let antes = saida.energia();
+    sleep(s(2)).await;
+    // O tom da página tem energia constante: um segundo inteiro de som, sem buracos.
+    let (na_mesa, por_s) = (saida.energia(), (saida.energia() - antes) / 2.0);
+    println!("{na_mesa:.0} no total, {por_s:.0} por segundo");
+    assert!(por_s > 1000.0, "{por_s}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn quem_transmite_sabe_a_banda_que_tem() {
+    let _um = UM_POR_VEZ.lock().await;
+    let serv = Servidor::abrir("127.0.0.1", 0).await.unwrap();
+    let _p = assistir(&serv, Tempos::default()).await;
+    let _n = Navegador::abrir(&serv, NAV, "&envia=screen");
+    // Sem a nossa medição o navegador sobe às cegas de 0,3 Mbps e passa 20 s mandando imagem borrada.
+    let r = relatorio(&serv, NAV, s(8), |r| r["envia_banda"].as_f64() > Some(1_500_000.0)).await;
+    println!("{} bits/s, largura {}", r["envia_banda"], r["envia_largura"]);
 }

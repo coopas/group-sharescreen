@@ -9,5 +9,6 @@ pub mod proto;
 pub mod receptor;
 pub mod rede;
 pub mod ritmo;
+pub mod saida;
 pub mod sessao;
 pub mod transmissao;

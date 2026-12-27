@@ -8,7 +8,8 @@ use prova::{
     niveis::por_nome,
     proto::Pessoa,
     receptor::Plateia,
-    sessao::{Captcha, Config, Evento, Sessao, Tempos},
+    saida::{Destino, Saida},
+    sessao::{Captcha, Config, Evento, Sessao, Tempos, repartir},
     transmissao::{self, Transmissao},
 };
 use std::{collections::HashMap, process::Stdio, sync::Arc, time::Duration};
@@ -16,8 +17,9 @@ use std::{collections::HashMap, process::Stdio, sync::Arc, time::Duration};
 const OFICIAL: &str = "wss://apigolive.nemtudo.me/ws";
 /// Convidado não tem direito ao TURN do Go Live; só descobre o próprio endereço.
 const STUN: &str = "stun://stun.l.google.com:19302";
-const USO: &str = "uso: prova entrar|transmitir|assistir --sala <nome> [--url <ws>] [--nome <nome>]
-  transmitir: [--fonte tela|teste] [--som sistema|teste|nenhum] [--nivel 1080p60] [--texto sim]";
+const USO: &str = "uso: prova entrar|transmitir|assistir|falar --sala <nome> [--url <ws>] [--nome <nome>]
+  transmitir: [--fonte tela|teste] [--som sistema|teste|nenhum] [--nivel 1080p60] [--texto sim]
+  falar (toca som e abre o microfone): [--eco sim|nao]";
 
 struct Opcoes {
     sala: String,
@@ -27,11 +29,13 @@ struct Opcoes {
     som: String,
     nivel: String,
     texto: bool,
+    eco: bool,
 }
 
 fn opcoes(mut args: impl Iterator<Item = String>) -> Result<Opcoes> {
     let (mut sala, mut url, mut nome) = (None, OFICIAL.to_owned(), "Prova Rust".to_owned());
     let (mut fonte, mut som, mut nivel, mut texto) = ("teste".to_owned(), "nenhum".to_owned(), "1080p60".to_owned(), false);
+    let mut eco = true;
     while let Some(a) = args.next() {
         let v = args.next().context(USO)?;
         match a.as_str() {
@@ -42,6 +46,7 @@ fn opcoes(mut args: impl Iterator<Item = String>) -> Result<Opcoes> {
             "--som" => som = v,
             "--nivel" => nivel = v,
             "--texto" => texto = v == "sim",
+            "--eco" => eco = v == "sim",
             _ => bail!(USO),
         }
     }
@@ -49,7 +54,7 @@ fn opcoes(mut args: impl Iterator<Item = String>) -> Result<Opcoes> {
     if url == OFICIAL && !sala.starts_with("priv-prova-rede-") {
         bail!("no servidor oficial, só em sala priv-prova-rede-NNNNNN");
     }
-    Ok(Opcoes { sala, url, nome, fonte, som, nivel, texto })
+    Ok(Opcoes { sala, url, nome, fonte, som, nivel, texto, eco })
 }
 
 /// Abre a janela oficial de captcha, que fica ao lado deste programa.
@@ -80,6 +85,7 @@ async fn main() -> Result<()> {
     match args.next().as_deref() {
         Some("entrar") => entrar(opcoes(args)?).await,
         Some("transmitir") => transmitir(opcoes(args)?).await,
+        Some("falar") => falar(opcoes(args)?).await,
         Some("assistir") => assistir(opcoes(args)?).await,
         _ => bail!(USO),
     }
@@ -140,6 +146,37 @@ async fn transmitir(o: Opcoes) -> Result<()> {
             }
         }
     }
+}
+
+/// Conversa de verdade: abre o microfone e toca a sala na caixa de som.
+async fn falar(o: Opcoes) -> Result<()> {
+    // Antes do microfone, que procura nela o que foi tocado.
+    let saida = Arc::new(Saida::nova(Destino::Alto)?);
+    let (s, eventos) = Sessao::abrir(config(&o)).await?;
+    let [a, b]: [_; 2] = repartir(eventos, 2).try_into().expect("duas partes");
+    let ice = Ice { stun: Some(STUN.into()), ..Default::default() };
+    let p = Plateia::abrir(s.clone(), a, ice.clone(), Tempos::default());
+    p.tocar_em(saida);
+    let mut t = Transmissao::abrir(
+        s.clone(),
+        b,
+        transmissao::Opcoes {
+            canal: "mic".into(),
+            fonte: None,
+            som: Some(FonteAudio::Microfone { eco: o.eco }),
+            escolhido: por_nome("1080p60").expect("nível da tabela"),
+            texto: false,
+            ice,
+            tempos: Tempos::default(),
+        },
+    )?;
+    println!("microfone aberto; Ctrl+C sai");
+    let r = tokio::select! {
+        m = t.fim() => Err(anyhow::anyhow!("o microfone parou: {m}")),
+        _ = tokio::signal::ctrl_c() => Ok(()),
+    };
+    s.sair().await;
+    r
 }
 
 /// Recebe tudo o que a sala mostra e só conta: nada aparece nem toca neste computador.

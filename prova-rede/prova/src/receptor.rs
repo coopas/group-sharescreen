@@ -2,9 +2,11 @@
 
 use crate::{
     conexao::{Conexao, Estado, Ice},
+    emissor::TWCC,
     niveis::{Nivel, por_nome},
     proto::{Candidato, Midia, Papel, Pessoa, Sdp, Tipo},
     rede::Rede,
+    saida::{Entrada, Saida, energia_de},
     sessao::{Evento, Sessao, Tempos},
 };
 use anyhow::{Context, Result};
@@ -42,19 +44,23 @@ struct Receptor {
 
 impl Receptor {
     /// Responde a uma oferta. `faixa` é chamada quando começa a chegar imagem.
-    fn novo(canal: &str, de: &str, s: &Sessao, ice: &Ice, oferta: &str, faixa: mpsc::UnboundedSender<Chave>) -> Result<Self> {
+    fn novo(canal: &str, de: &str, s: &Sessao, ice: &Ice, oferta: &str, faixa: mpsc::UnboundedSender<Chave>, saida: Option<Arc<Saida>>) -> Result<Self> {
         let c = Conexao::nova(canal, de, Papel::Viewer, s, ice)?;
         c.webrtc.set_property("latency", ESPERA);
-        c.webrtc.connect("on-new-transceiver", false, |v| {
+        let medida = numero_da_medida(oferta);
+        c.webrtc.connect("on-new-transceiver", false, move |v| {
             let t = v[1].get::<gst_webrtc::WebRTCRTPTransceiver>().ok()?;
-            preferir(&t);
+            preferir(&t, medida);
             None
         });
+        if canal != "mic" {
+            responder_rapido(&c.webrtc);
+        }
         let numeros = Arc::new(Mutex::new(Numeros::default()));
         let (pipeline, guarda, chave) = (c.pipeline.downgrade(), numeros.clone(), (de.to_owned(), canal.to_owned()));
         c.webrtc.connect_pad_added(move |_, pad| {
             let Some(p) = pipeline.upgrade().filter(|_| pad.direction() == gst::PadDirection::Src) else { return };
-            match receber(&p, pad, chave.1 == "mic", &guarda) {
+            match receber(&p, pad, chave.1 == "mic", &guarda, saida.as_deref()) {
                 Ok(true) => drop(faixa.send(chave.clone())),
                 Ok(false) => {}
                 Err(e) => eprintln!("recepção: {e:#}"),
@@ -82,13 +88,38 @@ impl Receptor {
     }
 }
 
+/// De quanto em quanto tempo contamos a quem transmite como os pacotes chegaram. É o menor intervalo
+/// do Chrome. O padrão do GStreamer espera o fim de cada quadro, e a primeira sondagem de banda
+/// erra para baixo: a imagem levava 5 s a mais para ficar nítida.
+const MEDIDA: Duration = Duration::from_millis(50);
+
+fn responder_rapido(webrtc: &gst::Element) {
+    let Some(rtp) = webrtc.downcast_ref::<gst::Bin>().and_then(|b| b.by_name("rtpbin")) else { return };
+    rtp.connect("on-new-ssrc", false, |v| {
+        let (rtp, sessao) = (v[0].get::<gst::Element>().ok()?, v[1].get::<u32>().ok()?);
+        let sessao = rtp.emit_by_name::<Option<gst::glib::Object>>("get-internal-session", &[&sessao])?;
+        sessao.set_property("twcc-feedback-interval", MEDIDA.as_nanos() as u64);
+        None
+    });
+}
+
+/// O número que quem transmite deu à contagem de pacotes usada para medir a rede.
+fn numero_da_medida(oferta: &str) -> Option<u8> {
+    oferta.lines().find_map(|l| {
+        let (n, uri) = l.strip_prefix("a=extmap:")?.split_once(' ')?;
+        (uri.split(' ').next()? == TWCC).then(|| n.split('/').next()?.parse().ok())?
+    })
+}
+
 /// H.264, que a placa de vídeo decodifica, em vez do VP8 que o navegador oferece primeiro.
-fn preferir(t: &gst_webrtc::WebRTCRTPTransceiver) {
+fn preferir(t: &gst_webrtc::WebRTCRTPTransceiver, medida: Option<u8>) {
     let (caps, video) = match t.kind() {
         gst_webrtc::WebRTCKind::Video => ("application/x-rtp,media=video,encoding-name=H264,packetization-mode=(string)1", true),
         _ => ("application/x-rtp,media=audio,encoding-name=OPUS", false),
     };
-    t.set_codec_preferences(caps.parse::<gst::Caps>().ok().as_ref());
+    // Só entra na resposta o que estiver aqui. Sem a contagem, quem transmite não sabe a banda que tem.
+    let medida = medida.map(|n| format!(",extmap-{n}=(string){TWCC}")).unwrap_or_default();
+    t.set_codec_preferences(format!("{caps}{medida}").parse::<gst::Caps>().ok().as_ref());
     t.set_property("do-nack", video);
 }
 
@@ -97,9 +128,11 @@ fn decodificador() -> &'static str {
 }
 
 /// Liga uma faixa que chegou ao decodificador dela. Devolve se é imagem.
-fn receber(p: &gst::Pipeline, pad: &gst::Pad, mono: bool, numeros: &Arc<Mutex<Numeros>>) -> Result<bool> {
+fn receber(p: &gst::Pipeline, pad: &gst::Pad, mono: bool, numeros: &Arc<Mutex<Numeros>>, saida: Option<&Saida>) -> Result<bool> {
     let caps = pad.current_caps().unwrap_or_else(|| pad.query_caps(None));
     let video = caps.structure(0).and_then(|c| c.get::<String>("media").ok()).as_deref() == Some("video");
+    let canais = if mono { 1 } else { 2 };
+    let mesa: Option<Entrada> = saida.filter(|_| !video).map(|s| s.entrada(canais)).transpose()?;
     let bin = if video {
         let d = decodificador();
         numeros.lock().unwrap().decodificador = d.into();
@@ -110,9 +143,8 @@ fn receber(p: &gst::Pipeline, pad: &gst::Pad, mono: bool, numeros: &Arc<Mutex<Nu
     } else {
         gst::parse::bin_from_description(
             &format!(
-                "queue ! rtpopusdepay ! opusdec use-inband-fec=true ! audio/x-raw,channels={} ! audioconvert \
-                 ! audio/x-raw,format=S16LE,layout=interleaved ! fakesink name=fim sync=false",
-                if mono { 1 } else { 2 }
+                "queue ! rtpopusdepay ! opusdec use-inband-fec=true ! audio/x-raw,channels={canais} ! audioconvert \
+                 ! audio/x-raw,format=S16LE,layout=interleaved ! fakesink name=fim sync=false"
             ),
             true,
         )?
@@ -126,9 +158,12 @@ fn receber(p: &gst::Pipeline, pad: &gst::Pad, mono: bool, numeros: &Arc<Mutex<Nu
         if video {
             n.quadros += 1;
             n.largura = campo("width").unwrap_or(0);
-        } else if let Some(m) = i.buffer().and_then(|b| b.map_readable().ok()) {
+        } else if let Some(b) = i.buffer() {
             n.canais = campo("channels").unwrap_or(0);
-            n.energia_audio += m.as_chunks().0.iter().map(|a| (i16::from_le_bytes(*a) as f64 / 32768.0).powi(2)).sum::<f64>();
+            n.energia_audio += b.map_readable().map_or(0.0, |m| energia_de(&m));
+            if let Some(mesa) = &mesa {
+                mesa.tocar(b.to_owned());
+            }
         }
         gst::PadProbeReturn::Ok
     });
@@ -169,12 +204,13 @@ struct Dentro {
     canais: BTreeMap<Chave, Vindo>,
     rede: Rede,
     faixa: mpsc::UnboundedSender<Chave>,
+    saida: Option<Arc<Saida>>,
 }
 
 impl Plateia {
     pub fn abrir(s: Sessao, mut eventos: mpsc::Receiver<Evento>, ice: Ice, tempos: Tempos) -> Self {
         let (faixa, mut faixas) = mpsc::unbounded_channel();
-        let dentro = Arc::new(Mutex::new(Dentro { s, ice, tempos, pessoas: BTreeMap::new(), canais: BTreeMap::new(), rede: Rede::nova(), faixa }));
+        let dentro = Arc::new(Mutex::new(Dentro { s, ice, tempos, pessoas: BTreeMap::new(), canais: BTreeMap::new(), rede: Rede::nova(), faixa, saida: None }));
         let d = dentro.clone();
         let tarefa = tokio::spawn(async move {
             let mut passo = interval(Duration::from_millis(100));
@@ -190,6 +226,11 @@ impl Plateia {
             }
         });
         Self { dentro, tarefa }
+    }
+
+    /// Onde tocar o que chegar daqui em diante. Sem isto nada toca.
+    pub fn tocar_em(&self, saida: Arc<Saida>) {
+        tranca(&self.dentro).saida = Some(saida);
     }
 
     pub fn pessoas(&self) -> Vec<Pessoa> {
@@ -292,7 +333,7 @@ impl Dentro {
                 let v = self.canais.entry(c.clone()).or_insert_with(Vindo::novo);
                 // A antiga sai antes, para as duas não disputarem o decodificador.
                 (v.r, v.desde, v.dito, v.turn) = (None, Instant::now(), None, false);
-                match Receptor::novo(&c.1, &c.0, &self.s, &self.ice, &oferta.sdp, self.faixa.clone()) {
+                match Receptor::novo(&c.1, &c.0, &self.s, &self.ice, &oferta.sdp, self.faixa.clone(), self.saida.clone()) {
                     Ok(r) => {
                         v.guardados.drain(..).for_each(|x| r.c.candidato(x));
                         v.r = Some(r);
@@ -351,5 +392,18 @@ impl Dentro {
         v.dito = Some(Instant::now());
         let (n, idle) = v.pedido;
         self.s.enviar(&c.0, Midia { tier: Some(n.nome()), idle, ..Midia::nova(&c.1, Papel::Viewer, Tipo::Quality) });
+    }
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+
+    #[test]
+    fn acha_o_numero_da_medida() {
+        let o = |l: &str| format!("v=0\r\na=extmap:1 urn:ietf:params:rtp-hdrext:ssrc-audio-level\r\n{l}\r\n");
+        assert_eq!(numero_da_medida(&o(&format!("a=extmap:3 {TWCC}"))), Some(3));
+        assert_eq!(numero_da_medida(&o(&format!("a=extmap:7/sendrecv {TWCC}"))), Some(7));
+        assert_eq!(numero_da_medida(&o("a=sendrecv")), None);
     }
 }

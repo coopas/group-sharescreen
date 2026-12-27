@@ -160,6 +160,14 @@ setInterval(async () => {
       congelado_ms: Math.round((s.totalFreezesDuration ?? 0) * 1000), perdidos: s.packetsLost, pli: s.pliCount, nack: s.nackCount, decodificador: s.decoderImplementation, pacotes: s.packetsReceived, quadros_recebidos: s.framesReceived, chaves: s.keyFramesDecoded });
     if (s.type === "local-candidate" && s.candidateType === "relay") r.relay = true;
   }
+  // O que o navegador acha da conexão quando é ele quem transmite.
+  const nums = await Object.values(envios)[0]?.getStats();
+  const par = [...(nums?.values() ?? [])].find((s) => s.type === "transport")?.selectedCandidatePairId;
+  for (const s of nums?.values() ?? []) {
+    if (s.type === "outbound-rtp" && s.kind === "video") Object.assign(r, { envia_largura: s.frameWidth, envia_limite: s.qualityLimitationReason, envia_alvo: s.targetBitrate, envia_trocas: s.qualityLimitationResolutionChanges, envia_codificador: s.encoderImplementation, envia_ms: s.totalEncodeTime / s.framesEncoded * 1000 });
+    if (s.id === par) Object.assign(r, { envia_banda: s.availableOutgoingBitrate, envia_rtt: s.currentRoundTripTime });
+    if (s.type === "remote-inbound-rtp" && s.kind === "video") Object.assign(r, { envia_perda: s.fractionLost, envia_jitter: s.jitter });
+  }
   if (atrasos.length) { const o = atrasos.slice(-9).sort((a, b) => a - b); r.atraso_av_ms = Math.round(o[o.length >> 1]); }
   manda(r);
 }, 500);

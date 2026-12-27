@@ -4,6 +4,7 @@ use crate::{
     hub::{Hub, Quadro},
     niveis::{Nivel, encaixar},
     ritmo::Ritmo,
+    saida::SONDA,
 };
 use anyhow::{Context, Result};
 use gst::prelude::*;
@@ -44,6 +45,8 @@ pub enum FonteAudio {
     Teste,
     /// O que está tocando no computador.
     Sistema,
+    /// Com `eco`, tira do microfone o que a `Saida` tocou. Ela precisa existir antes.
+    Microfone { eco: bool },
 }
 
 /// Um relógio e um zero para todos os pipelines: sem isso, som e imagem chegam separados.
@@ -62,7 +65,7 @@ pub fn agora() -> gst::ClockTime {
     r.time().saturating_sub(*zero)
 }
 
-pub(crate) fn acertar_relogio(p: &gst::Pipeline) {
+pub fn acertar_relogio(p: &gst::Pipeline) {
     let (relogio, zero) = relogio();
     p.use_clock(Some(relogio));
     p.set_start_time(gst::ClockTime::NONE);
@@ -401,6 +404,14 @@ fn marcar_video(marca: &gst::Element, n: Nivel) -> Result<()> {
     Ok(())
 }
 
+/// Trata a voz: tira ruído e, se pedido, o eco.
+pub fn voz(eco: bool) -> String {
+    format!(
+        "audioconvert ! audioresample ! audio/x-raw,format=S16LE,rate=48000,channels=1,layout=interleaved \
+         ! webrtcdsp probe={SONDA} echo-cancel={eco} noise-suppression=true gain-control=false"
+    )
+}
+
 pub struct CodificadorAudio {
     pipeline: gst::Pipeline,
     codificados: Arc<AtomicU64>,
@@ -411,6 +422,9 @@ impl CodificadorAudio {
     pub fn novo(f: FonteAudio, estereo: bool, hub: Hub) -> Result<Self> {
         gst::init()?;
         let fonte = match f {
+            FonteAudio::Microfone { eco } => {
+                &format!("pulsesrc do-timestamp=true buffer-time=40000 latency-time=10000 ! {}", voz(eco))
+            }
             FonteAudio::Teste => "audiotestsrc is-live=true wave=sine freq=880 volume=0.5 samplesperbuffer=240 \
                  ! audio/x-raw,format=S16LE,rate=48000 ! identity name=marca",
             FonteAudio::Sistema => "pulsesrc device=@DEFAULT_MONITOR@ do-timestamp=true buffer-time=40000 latency-time=10000",
