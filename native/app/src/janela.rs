@@ -619,6 +619,8 @@ impl Janela {
         cx.spawn(async move |j: WeakEntity<Self>, cx: &mut AsyncApp| {
             let r = busca.await;
             let _ = j.update(cx, |j, cx| match r {
+                // Um segundo clique, com a resposta do primeiro já dada.
+                _ if j.ch.as_ref().is_some_and(|c| c.sala == sala) => {}
                 Ok(true) => {
                     j.campos.busca.update(cx, |c, cx| c.por("", cx));
                     j.entrar(sala, false, cx);
@@ -748,6 +750,7 @@ impl Janela {
         cx.spawn(async move |j: WeakEntity<Self>, cx: &mut AsyncApp| {
             let r = busca.await;
             let _ = j.update(cx, |j, cx| match r {
+                _ if j.ch.as_ref().is_some_and(|c| c.sala == sala) => {}
                 Ok(true) => {
                     j.dialogo = Some(Dialogo::JaExiste(sala));
                     cx.notify();

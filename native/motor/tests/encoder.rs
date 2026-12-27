@@ -292,8 +292,10 @@ fn previa_segue_o_quadro_e_para_fora_da_vista() {
         std::thread::sleep(Duration::from_millis(t));
         std::mem::take(&mut *vistos.lock().unwrap())
     };
-    c.previa((640, 640), &ver).unwrap();
-    colher(500);
+    for _ in 0..200 {
+        c.previa((640, 640), &ver).unwrap();
+        colher(10);
+    }
     let q = colher(2000);
     assert!((24..=34).contains(&q.len()), "{} quadros em 2 s", q.len());
     assert!(q.iter().all(|q| *q == (640, 360, true)), "{:?}", q.last());

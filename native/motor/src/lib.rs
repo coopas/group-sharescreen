@@ -20,3 +20,7 @@ pub mod ritmo;
 pub mod saida;
 pub mod sessao;
 pub mod transmissao;
+
+/// Quem mede o processo inteiro não pode dividir a vez com quem codifica.
+#[cfg(test)]
+pub(crate) static VEZ: std::sync::Mutex<()> = std::sync::Mutex::new(());

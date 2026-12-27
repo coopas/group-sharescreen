@@ -904,7 +904,7 @@ mod testes {
         let minha = (EU.to_owned(), "screen".to_owned());
         assert!(!ana.quadros.tirar().contains_key(&minha), "ninguém pediu para ver");
         ana.pede(Pedido::Cabe { id: EU.into(), canal: "screen", largura: 320, altura: 320 });
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
         assert_eq!(ana.quadros.tirar().get(&minha).map(|i| (i.largura, i.altura)), Some((320, 180)));
 
         // Trocar no meio: a sala nunca vê a tela parar, e a imagem nova chega no lugar da antiga.
@@ -913,6 +913,7 @@ mod testes {
         ana.ate(|a| *a == Aviso::Tela(true)).await;
         tokio::time::sleep(Duration::from_millis(1500)).await;
         bia.quadros.tirar();
+        ana.quadros.tirar();
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert!(bia.quadros.tirar().contains_key(&chave), "a imagem continua chegando");
         let parou = bia.ouve.drain().any(|a| matches!(a, Aviso::Pessoas(p) if p.iter().any(|p| !p.screen)));

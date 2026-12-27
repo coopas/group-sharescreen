@@ -20,7 +20,7 @@ use std::{
         Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicU64, Ordering::Relaxed},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// O codificador da AMD erra o controle de bits logo ao nascer; começar baixo evita a rajada.
@@ -97,6 +97,10 @@ pub(crate) fn vigiar(p: &gst::Pipeline, quem: &'static str) -> Parou {
             match m.view() {
                 gst::MessageView::Error(e) => {
                     eprintln!("{quem}: {} ({:?})", e.error(), e.debug());
+                    if let Some(previa) = m.src().and_then(da_previa) {
+                        calar(&previa);
+                        return gst::BusSyncReply::Drop;
+                    }
                     let _ = parou.set(e.error().to_string());
                 }
                 gst::MessageView::Eos(_) => drop(parou.set("a captura terminou".into())),
@@ -106,6 +110,21 @@ pub(crate) fn vigiar(p: &gst::Pipeline, quem: &'static str) -> Parou {
         });
     }
     parou
+}
+
+const PREVIA: &str = "previa-";
+
+fn da_previa(de: &gst::Object) -> Option<gst::Bin> {
+    std::iter::successors(Some(de.clone()), |o| o.parent())
+        .find(|o| o.name().starts_with(PREVIA))
+        .and_then(|o| o.downcast().ok())
+}
+
+/// A prévia que falhou não recebe mais nada, nem a troca de tamanho, que ela recusaria.
+fn calar(previa: &gst::Bin) {
+    if let Some(p) = previa.static_pad("sink") {
+        p.add_probe(gst::PadProbeType::DATA_DOWNSTREAM, |_, _| gst::PadProbeReturn::Drop);
+    }
 }
 
 /// "Element failed to change its state" não ajuda ninguém; o motivo de verdade veio pelo bus.
@@ -156,6 +175,9 @@ pub type Previa = Arc<dyn Fn(Imagem) + Send + Sync>;
 /// Basta para conferir o que está indo.
 const FPS_PREVIA: u32 = 15;
 
+/// Tempo para quem já assistia passar para a transmissão nova antes de a prévia entrar.
+const PARTIDA: Duration = Duration::from_millis(1200);
+
 /// A tela de quem transmite, para a própria pessoa ver.
 struct Espelho {
     bin: gst::Bin,
@@ -197,6 +219,7 @@ struct Dentro {
     codec: Codec,
     degraus: Mutex<Vec<Degrau>>,
     espelho: Mutex<Option<Espelho>>,
+    nasceu: Instant,
     hub: Hub,
 }
 
@@ -351,11 +374,13 @@ impl Codificador {
                     .collect(),
             ),
             espelho: Mutex::default(),
+            nasceu: Instant::now(),
             hub: hub.clone(),
         }))
     }
 
     /// Mostra a quem transmite o que está indo, no tamanho do quadro. Zero desliga.
+    /// Na partida ainda não liga nada: chame de novo.
     pub fn previa(&self, cabe: (u32, u32), ver: &Previa) -> Result<()> {
         let d = &self.0;
         let mut espelho = d.espelho.lock().unwrap();
@@ -373,7 +398,12 @@ impl Codificador {
             }
             return Ok(());
         }
-        *espelho = Some(d.espelhar(cabe, ver.clone())?);
+        // Nascendo junto com um codificador, a prévia fazia o driver da placa recusar os primeiros quadros
+        // ("internal encoding error") e a transmissão parava. Ela espera a vez.
+        let calmo = d.degraus.lock().unwrap().iter().all(|g| g.ramo.is_none() || g.aquecido);
+        if d.tamanho().is_some() && d.nasceu.elapsed() > PARTIDA && calmo {
+            *espelho = Some(d.espelhar(cabe, ver.clone())?);
+        }
         Ok(())
     }
 
@@ -520,12 +550,15 @@ impl Dentro {
         let bin = gst::parse::bin_from_description(
             &format!(
                 "queue name=entra max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! {} \
-                 ! capsfilter name=tamanho caps=video/x-raw{recurso},format=BGRA {}! fakesink name=fim sync=false",
+                 ! capsfilter name=tamanho caps=video/x-raw{recurso},format=BGRA {}! fakesink name=fim sync=false async=false",
                 m.converter(),
                 m.descer(),
             ),
             true,
         )?;
+        // A anterior pode ainda estar saindo do pipeline, e dois nomes iguais não entram nele.
+        static VEZ: AtomicU64 = AtomicU64::new(0);
+        bin.set_property("name", format!("{PREVIA}{}", VEZ.fetch_add(1, Relaxed)));
         let mut ajuste = Ajuste::default();
         (ajuste.cabe, ajuste.filtro) = (cabe, bin.by_name("tamanho"));
         let ajuste = Arc::new(Mutex::new(ajuste));
@@ -553,9 +586,28 @@ impl Dentro {
         });
         self.pipeline.add(&bin)?;
         let saida = self.tee.request_pad_simple("src_%u").context("tee sem saída")?;
-        bin.sync_state_with_parent()?;
         limitar(&saida, FPS_PREVIA);
-        saida.link(&bin.static_pad("sink").context("prévia sem entrada")?)?;
+        let entrada = bin.static_pad("sink").context("prévia sem entrada")?;
+        // O erro da prévia não pode voltar pelo tee e parar a transmissão: entrega e ignora a resposta.
+        let destino = entrada.downgrade();
+        saida.add_probe(gst::PadProbeType::BUFFER, move |_, i| {
+            if let (Some(gst::PadProbeData::Buffer(b)), Some(d)) = (i.data.take(), destino.upgrade()) {
+                let _ = d.chain(b);
+            }
+            i.flow_res = Ok(gst::FlowSuccess::Ok);
+            gst::PadProbeReturn::Handled
+        });
+        // Nem pedir à captura que combine o formato de novo: ele já serve, e mexeria com todos os ramos.
+        saida.add_probe(gst::PadProbeType::EVENT_UPSTREAM, |_, i| match i.event().map(|e| e.type_()) {
+            Some(gst::EventType::Reconfigure) => gst::PadProbeReturn::Drop,
+            _ => gst::PadProbeReturn::Ok,
+        });
+        let calada = gst::PadLinkCheck::DEFAULT | gst::PadLinkCheck::NO_RECONFIGURE;
+        let r = bin.sync_state_with_parent().map_err(anyhow::Error::from);
+        if let Err(e) = r.and_then(|_| Ok(saida.link_full(&entrada, calada).map(drop)?)) {
+            self.desligar(bin, saida);
+            return Err(e);
+        }
         Ok(Espelho { bin, saida, ajuste })
     }
 
@@ -827,5 +879,43 @@ impl CodificadorAudio {
 impl Drop for CodificadorAudio {
     fn drop(&mut self) {
         let _ = self.pipeline.set_state(gst::State::Null);
+    }
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+
+    /// Uma placa em que a prévia não funcione não pode custar a transmissão.
+    #[test]
+    fn previa_que_falha_nao_para_a_transmissao() {
+        let _so_eu = crate::VEZ.lock().unwrap_or_else(|e| e.into_inner());
+        gst::init().unwrap();
+        let nivel = crate::niveis::por_nome("720p30").unwrap();
+        let hub = Hub::novo(1);
+        let c = Codificador::novo(Fonte::Teste, &[nivel], hub.clone()).unwrap();
+        while c.codificados(0) == 0 {
+            c.ativar(0, true).unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let ver: Previa = Arc::new(|_| {});
+        while c.0.espelho.lock().unwrap().is_none() {
+            c.previa((320, 180), &ver).unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let fim = c.0.espelho.lock().unwrap().as_ref().unwrap().bin.by_name("fim").unwrap();
+        fim.static_pad("sink").unwrap().add_probe(gst::PadProbeType::BUFFER, |_, i| {
+            i.flow_res = Err(gst::FlowError::Error);
+            i.data = None;
+            gst::PadProbeReturn::Handled
+        });
+        std::thread::sleep(Duration::from_millis(700));
+        let antes = c.codificados(0);
+        std::thread::sleep(Duration::from_secs(1));
+        assert_eq!(c.parou(), None);
+        assert!(c.codificados(0) > antes + 20, "a transmissão seguiu");
+        c.previa((0, 0), &ver).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(c.parou(), None);
     }
 }

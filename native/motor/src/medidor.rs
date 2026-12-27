@@ -95,6 +95,7 @@ mod testes {
 
     #[test]
     fn mede_um_nucleo_cheio() {
+        let _so_eu = crate::VEZ.lock().unwrap_or_else(|e| e.into_inner());
         let fim = Instant::now() + Duration::from_millis(1300);
         let t = std::thread::spawn(move || while Instant::now() < fim {});
         let m = medir(1);

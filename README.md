@@ -22,9 +22,11 @@ Cliente nativo e **não oficial** do [Go Live](https://golive.nemtudo.me), feito
 
 ## O que ele faz
 
-- **Entra nas mesmas salas.** Cole um link ou código, procure uma sala pública ou crie a sua. Quem está no site vê e ouve você normalmente.
+- **Entra nas mesmas salas.** Cole um link ou código, procure uma sala ou comece a sua, pública ou privada. Quem está no site vê e ouve você normalmente.
 - **Mostra a tela do seu jeito.** Prontos para jogo, filme, texto ou internet fraca, e ajustes técnicos para quem quiser: resolução, quadros por segundo, limite de Mbps e cursor.
 - **Escolhe de quais apps vai o som.** O computador todo, só alguns programas ou nada. A voz da própria chamada nunca volta para a sala.
+- **Mostra o que está indo.** Você vê a sua própria tela na chamada, e pode esconder.
+- **Usa a sua conta.** O login é na página do próprio Go Live: usuário e senha ou Discord. O app só guarda a sessão.
 - **Troca sem parar.** Mude de janela, de qualidade ou de som com a transmissão no ar.
 - **Organiza a chamada.** Destaque uma tela ou use a grade, ajuste o volume de cada pessoa e converse por texto.
 - **Tem a sua cara.** 12 paletas claras e 12 escuras, favoritos e últimas chamadas.
@@ -50,7 +52,7 @@ Baixe na página de [**versões**](https://github.com/coopas/group-sharescreen/r
 | Qualquer Linux, só para você | `…-linux-x86_64.tar.gz` | Extraia e rode `./instalar.sh` |
 
 - **No Windows**, o SmartScreen pode avisar que o programa é desconhecido, porque ele não tem assinatura digital paga. Confira o arquivo pelas somas em `SHA256SUMS` antes de continuar.
-- **No Linux**, precisa de glibc 2.35 ou mais nova e do WebKitGTK 4.1, usado na verificação "não sou um robô". Os pacotes .deb, .rpm e do Arch já instalam. Com AppImage ou .tar.gz, instale o `webkit2gtk-4.1` da sua distro se ele faltar.
+- **No Linux**, precisa de glibc 2.35 ou mais nova e do WebKitGTK 4.1, usado no login e na verificação "não sou um robô". Os pacotes .deb, .rpm e do Arch já instalam. Com AppImage ou .tar.gz, instale o `webkit2gtk-4.1` da sua distro se ele faltar.
 - Para mostrar a tela no Wayland, seu ambiente precisa de um `xdg-desktop-portal` funcionando, o que já é o padrão no GNOME e no KDE.
 
 ## Comparação com o app oficial
@@ -98,6 +100,7 @@ Versão 0.1: funciona, mas é nova. O que você precisa saber antes de usar:
 - **Placas NVIDIA e Intel:** o código escolhe o codificador delas, mas só foi testado de verdade em uma AMD. Sem placa compatível, a transmissão vai até 720p30.
 - **Chamadas longas ou cheias:** os testes com pessoas de verdade foram curtos. Microfone real, muita gente e horas de uso ainda precisam de mais prova.
 - **Internet muito fraca (1,5 Mbps):** a imagem desce para 576p e pode engasgar de vez em quando.
+- **Login com Google:** o Google pode recusar a janela de login do app. Use usuário e senha ou Discord.
 - **Não tem:** mudar os quadros de lugar arrastando, câmera, várias telas da mesma pessoa, amigos, grupos, conversas diretas, ferramentas da sala, gravação e atualização automática. Para isso, use o app oficial.
 - **Não existe para macOS nem ARM.**
 
@@ -119,12 +122,13 @@ cargo run --release -p golive-rust
 ```
 
 Os testes não tocam som e não acessam a internet: `cargo test --workspace`. Alguns abrem um Chrome escondido.
+Para provar que um pacote captura a tela em um KDE de verdade, use `native/pacotes/linux/provar-captura.sh`.
 
 | Pasta | Conteúdo |
 | --- | --- |
 | [`native/app`](native/app) | Janela, telas e cores (GPUI) |
 | [`native/motor`](native/motor) | Conversa com o servidor, captura, som, vídeo e adaptação à rede (GStreamer) |
-| [`native/captcha`](native/captcha) | Janela da verificação oficial |
+| [`native/captcha`](native/captcha) | Janela do login e da verificação oficiais |
 | [`native/pacotes`](native/pacotes) | Receitas dos pacotes e a prova em cada distro |
 
 O restante do repositório é o código do projeto original, sem mudanças de funcionamento. A branch `main` acompanha o original; este app vive na branch `rust`.
