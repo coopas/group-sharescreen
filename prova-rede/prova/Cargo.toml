@@ -3,6 +3,12 @@ name = "prova"
 version = "0.0.0"
 edition = "2024"
 publish = false
+default-run = "prova"
 
 [dependencies]
+anyhow = "1"
+futures-util = "0.3"
+rand = "0.9"
 serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "process", "signal", "io-util"] }
+tokio-tungstenite = { version = "0.30", features = ["native-tls"] }

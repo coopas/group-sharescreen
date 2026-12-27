@@ -20,8 +20,9 @@ pub struct Registro {
     pub name: String,
     pub client_id: Option<String>,
     pub token: Option<String>,
-    pub install_id: String,
-    pub device_id: String,
+    /// Opcionais no site também. A prova não manda: `installId` alimenta a contagem de instalações do dono.
+    pub install_id: Option<String>,
+    pub device_id: Option<String>,
     pub version: String,
     pub announces_leave: bool,
     pub background: bool,
@@ -265,8 +266,6 @@ pub fn escrever(m: &ParaServidor) -> String {
             let mut v = json!({
                 "type": "register",
                 "name": r.name,
-                "installId": r.install_id,
-                "deviceId": r.device_id,
                 "version": r.version,
                 "announcesLeave": r.announces_leave,
                 "background": r.background,
@@ -277,6 +276,12 @@ pub fn escrever(m: &ParaServidor) -> String {
             }
             if let Some(t) = &r.token {
                 v["token"] = json!(t);
+            }
+            if let Some(i) = &r.install_id {
+                v["installId"] = json!(i);
+            }
+            if let Some(d) = &r.device_id {
+                v["deviceId"] = json!(d);
             }
             v
         }
@@ -353,8 +358,8 @@ mod tests {
             name: "Prova Rust".into(),
             client_id: None,
             token: None,
-            install_id: "i".into(),
-            device_id: "d".into(),
+            install_id: None,
+            device_id: None,
             version: VERSAO.into(),
             announces_leave: true,
             background: false,
@@ -362,7 +367,7 @@ mod tests {
         }));
         assert_eq!(
             j,
-            json!({"type":"register","name":"Prova Rust","installId":"i","deviceId":"d","version":"native/0.0.0","announcesLeave":true,"background":false,"idleMs":0})
+            json!({"type":"register","name":"Prova Rust","version":"native/0.0.0","announcesLeave":true,"background":false,"idleMs":0})
         );
     }
 

@@ -1,0 +1,274 @@
+//! Servidor de mentira, com o contrato do Go Live que a prova usa. Só para testes locais.
+#![allow(dead_code)]
+
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex, MutexGuard},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::mpsc,
+};
+use tokio_tungstenite::{
+    accept_async,
+    tungstenite::{Message, protocol::CloseFrame},
+};
+
+/// Como o servidor deve se comportar.
+#[derive(Default)]
+pub struct Modo {
+    pub calar_register: bool,
+    /// `register-error` com este `retryable`.
+    pub recusar_register: Option<bool>,
+    /// `join-error` com este motivo.
+    pub recusar_join: Option<String>,
+    /// Quantas entradas ainda respondem `captcha-required`.
+    pub pedir_captcha: u32,
+    /// Manda `captchaPass` no `room-state`.
+    pub dar_passe: bool,
+}
+
+struct Cliente {
+    nome: String,
+    sala: Option<String>,
+    saida: mpsc::UnboundedSender<Message>,
+    estado: Value,
+}
+
+#[derive(Default)]
+struct Dentro {
+    modo: Modo,
+    clientes: BTreeMap<String, Cliente>,
+    recebidas: Vec<(String, Value)>,
+    conexoes: usize,
+}
+
+#[derive(Clone)]
+pub struct Servidor {
+    pub porta: u16,
+    dentro: Arc<Mutex<Dentro>>,
+}
+
+impl Servidor {
+    pub async fn abrir(endereco: &str, porta: u16) -> std::io::Result<Self> {
+        let escuta = TcpListener::bind((endereco, porta)).await?;
+        let s = Self { porta: escuta.local_addr()?.port(), dentro: Default::default() };
+        let eu = s.clone();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = escuta.accept().await {
+                let eu = eu.clone();
+                tokio::spawn(async move { eu.atender(tcp).await });
+            }
+        });
+        Ok(s)
+    }
+
+    pub fn url(&self) -> String {
+        format!("ws://127.0.0.1:{}/ws", self.porta)
+    }
+
+    fn tranca(&self) -> MutexGuard<'_, Dentro> {
+        self.dentro.lock().unwrap()
+    }
+
+    pub fn modo(&self, f: impl FnOnce(&mut Modo)) {
+        f(&mut self.tranca().modo)
+    }
+
+    /// Quantas conexões WebSocket já foram abertas.
+    pub fn conexoes(&self) -> usize {
+        self.tranca().conexoes
+    }
+
+    /// Mensagens recebidas deste tipo, na ordem.
+    pub fn recebidas(&self, tipo: &str) -> Vec<Value> {
+        self.tranca().recebidas.iter().filter(|(_, v)| v["type"] == tipo).map(|(_, v)| v.clone()).collect()
+    }
+
+    pub fn ultima(&self) -> Option<Value> {
+        self.tranca().recebidas.last().map(|(_, v)| v.clone())
+    }
+
+    /// Manda algo a todo mundo com este nome.
+    pub fn mandar(&self, nome: &str, v: Value) {
+        for c in self.tranca().clientes.values().filter(|c| c.nome == nome) {
+            let _ = c.saida.send(Message::text(v.to_string()));
+        }
+    }
+
+    pub fn fechar(&self, nome: &str, codigo: u16) {
+        for c in self.tranca().clientes.values().filter(|c| c.nome == nome) {
+            let _ = c.saida.send(Message::Close(Some(CloseFrame { code: codigo.into(), reason: "".into() })));
+        }
+    }
+
+    /// Corta sem despedida, como uma queda de rede.
+    pub fn derrubar(&self, nome: &str) {
+        self.tranca().clientes.retain(|_, c| c.nome != nome);
+    }
+
+    async fn atender(self, mut tcp: TcpStream) {
+        let mut inicio = [0u8; 512];
+        let Ok(n) = tcp.peek(&mut inicio).await else { return };
+        let linha = String::from_utf8_lossy(&inicio[..n]).lines().next().unwrap_or_default().to_owned();
+        let caminho = linha.split(' ').nth(1).unwrap_or("/").to_owned();
+        if !caminho.starts_with("/ws") {
+            let _ = self.http(&mut tcp, &caminho).await;
+            return;
+        }
+        let Ok(ws) = accept_async(tcp).await else { return };
+        let (mut escreve, mut le) = ws.split();
+        let (saida, mut fila) = mpsc::unbounded_channel::<Message>();
+        let provisorio = {
+            let mut d = self.tranca();
+            d.conexoes += 1;
+            format!("c{}", d.conexoes)
+        };
+        let _ = saida.send(Message::text(json!({"type":"welcome","id":provisorio}).to_string()));
+        let mut id = provisorio;
+        // Guardado aqui só até o `register`: depois quem segura é `clientes`, e tirar de lá corta a conexão.
+        let mut minha = Some(saida);
+        loop {
+            tokio::select! {
+                m = fila.recv() => match m {
+                    Some(m) => {
+                        let fim = m.is_close();
+                        if escreve.send(m).await.is_err() || fim { break }
+                    }
+                    None => break,
+                },
+                m = le.next() => match m {
+                    Some(Ok(Message::Text(t))) => {
+                        let Ok(v) = serde_json::from_str::<Value>(&t) else { continue };
+                        self.receber(&mut id, &mut minha, v);
+                    }
+                    Some(Ok(_)) => {}
+                    _ => break,
+                },
+            }
+        }
+        self.saiu(&id, true);
+    }
+
+    fn receber(&self, id: &mut String, minha: &mut Option<mpsc::UnboundedSender<Message>>, v: Value) {
+        let mut d = self.tranca();
+        d.recebidas.push((id.clone(), v.clone()));
+        match v["type"].as_str().unwrap_or_default() {
+            "register" => {
+                if d.modo.calar_register {
+                    return;
+                }
+                let saida = match (minha.as_ref(), d.clientes.get(id.as_str())) {
+                    (Some(s), _) => s.clone(),
+                    (None, Some(c)) => c.saida.clone(),
+                    _ => return,
+                };
+                let diga = |v: Value| {
+                    let _ = saida.send(Message::text(v.to_string()));
+                };
+                if let Some(retryable) = d.modo.recusar_register {
+                    return diga(json!({"type":"register-error","message":"não","retryable":retryable}));
+                }
+                // Como o site: quem volta com o próprio id fica com ele.
+                if let Some(antigo) = v["clientId"].as_str() {
+                    *id = antigo.to_owned();
+                }
+                let nome = v["name"].as_str().unwrap_or("?").to_owned();
+                let mut r = json!({"type":"registered","id":id,"name":nome,"account":null});
+                if v["token"].is_null() {
+                    r["guestToken"] = json!(format!("convidado-{id}"));
+                }
+                diga(r);
+                if let Some(saida) = minha.take() {
+                    d.clientes.insert(id.clone(), Cliente { nome, sala: None, saida, estado: json!({}) });
+                }
+            }
+            "join" => {
+                let sala = v["room"].as_str().unwrap_or_default().to_owned();
+                let recusa = if d.modo.pedir_captcha > 0 {
+                    d.modo.pedir_captcha -= 1;
+                    Some(json!({"type":"captcha-required","message":"não"}))
+                } else {
+                    d.modo.recusar_join.as_ref().map(|r| json!({"type":"join-error","reason":r}))
+                };
+                let peers: Vec<Value> =
+                    d.clientes.iter().filter(|(_, c)| c.sala.as_ref() == Some(&sala)).map(|(i, c)| ficha(i, c)).collect();
+                let passe = d.modo.dar_passe;
+                let Some(eu) = d.clientes.get_mut(id.as_str()) else { return };
+                if let Some(r) = recusa {
+                    let _ = eu.saida.send(Message::text(r.to_string()));
+                    return;
+                }
+                eu.sala = Some(sala.clone());
+                let mut r = json!({"type":"room-state","room":sala,"selfId":id,"peers":peers,"messages":[]});
+                if passe {
+                    r["captchaPass"] = json!("passe-1");
+                    r["captchaPassTtl"] = json!(60_000);
+                }
+                let _ = eu.saida.send(Message::text(r.to_string()));
+                let mut chegou = ficha(id, eu);
+                chegou["type"] = json!("peer-joined");
+                avisar(&d, &sala, id, chegou);
+            }
+            "sharing" | "mic" => {
+                if let Some(c) = d.clientes.get_mut(id.as_str()) {
+                    for (k, x) in v.as_object().into_iter().flatten().filter(|(k, _)| *k != "type") {
+                        c.estado[k] = x.clone();
+                    }
+                }
+            }
+            "signal" => {
+                if let Some(c) = v["to"].as_str().and_then(|para| d.clientes.get(para)) {
+                    let _ = c.saida.send(Message::text(json!({"type":"signal","from":id,"data":v["data"]}).to_string()));
+                }
+            }
+            "leave" => {
+                drop(d);
+                self.saiu(id, false);
+            }
+            _ => {}
+        }
+    }
+
+    fn saiu(&self, id: &str, de_vez: bool) {
+        let mut d = self.tranca();
+        let sala = d.clientes.get_mut(id).and_then(|c| c.sala.take());
+        if de_vez {
+            d.clientes.remove(id);
+        }
+        if let Some(sala) = sala {
+            avisar(&d, &sala, id, json!({"type":"peer-left","id":id}));
+        }
+    }
+
+    async fn http(&self, tcp: &mut TcpStream, caminho: &str) -> std::io::Result<()> {
+        let mut pedido = [0u8; 4096];
+        let _ = tcp.read(&mut pedido).await?;
+        let (tipo, corpo) = match caminho.split('?').next().unwrap_or_default() {
+            "/relatorio" => {
+                let d = self.tranca();
+                let itens: Vec<Value> = d.recebidas.iter().map(|(de, v)| json!({"de":de,"msg":v})).collect();
+                ("200 OK\r\ncontent-type: application/json", json!(itens).to_string())
+            }
+            _ => ("404 Not Found", String::new()),
+        };
+        let r = format!("HTTP/1.1 {tipo}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{corpo}", corpo.len());
+        tcp.write_all(r.as_bytes()).await
+    }
+}
+
+fn ficha(id: &str, c: &Cliente) -> Value {
+    let mut v = c.estado.clone();
+    v["id"] = json!(id);
+    v["name"] = json!(c.nome);
+    v
+}
+
+fn avisar(d: &Dentro, sala: &str, menos: &str, v: Value) {
+    for (_, c) in d.clientes.iter().filter(|(i, c)| *i != menos && c.sala.as_deref() == Some(sala)) {
+        let _ = c.saida.send(Message::text(v.to_string()));
+    }
+}
