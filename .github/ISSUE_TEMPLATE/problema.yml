@@ -1,0 +1,30 @@
+name: Algo não funcionou
+description: Conte um problema do Go Live Rust
+body:
+  - type: markdown
+    attributes:
+      value: Não coloque o código da sua sala, senhas nem fotos de outras pessoas.
+  - type: textarea
+    id: oque
+    attributes:
+      label: O que aconteceu?
+      description: O que você fez, o que esperava e o que apareceu.
+    validations:
+      required: true
+  - type: input
+    id: sistema
+    attributes:
+      label: Sistema
+      placeholder: "Ex.: Fedora 43 com KDE, ou Windows 11"
+    validations:
+      required: true
+  - type: input
+    id: placa
+    attributes:
+      label: Placa de vídeo
+      placeholder: "Ex.: GeForce RTX 3060"
+  - type: input
+    id: arquivo
+    attributes:
+      label: Arquivo que você baixou
+      placeholder: "Ex.: golive-rust_0.1.0_amd64.deb"

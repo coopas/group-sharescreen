@@ -19,7 +19,10 @@ Repetir: `cargo run --release -p golive-captcha -- --action join_room --lang pt 
 
 ## 2. O servidor aceita o nosso app?
 
-**Ainda sem resposta.** Em 2026-12-26, das 21:35 às 21:50, toda conexão a `wss://apigolive.nemtudo.me/ws` voltou antes do registro com:
+**Sim.** Passada a instabilidade, o app se registrou com o próprio nome, entrou em uma sala do serviço oficial e uma pessoa
+em outra rede viu a tela transmitida por ele. Foi um teste manual e curto. O que segue é o histórico das recusas daquela noite.
+
+Em 2026-12-26, das 21:35 às 21:50, toda conexão a `wss://apigolive.nemtudo.me/ws` voltou antes do registro com:
 
 > HTTP 429, `retry-after: 30`, "Too many open WebSocket connections for this domain"
 
@@ -42,3 +45,28 @@ Repetir: `cargo run --release -p golive-captcha -- --action join_room --lang pt 
 Antes do aviso, sobravam duas explicações, e nenhuma estava provada: vagas raras que o navegador pega por insistir mais, ou um tratamento diferente para quem não é navegador. O que ainda nos separa de um navegador é não mandar `Origin` e a assinatura da conexão segura. **Não vamos imitar nenhum dos dois**: a resposta tem de vir do dono do Go Live.
 
 O programa insistia em silêncio a cada 10 s. Agora diz o motivo, respeita o `retry-after` e desiste em 401 e 403. Provado contra o servidor falso, em 17 testes de sessão.
+
+## 3. Imagem que chega, versão 0.1
+
+`native/comparar.sh`, 2026-12-27, uma rodada por linha, RX 7600. "clássico" e "novo" são os dois controles de qualidade do site, em um Chrome.
+
+| Cena | Rede | Quem | Quadros/s | kbps | PSNR médio | Pior |
+|---|---|---|---:|---:|---:|---:|
+| vídeo | 10 Mbps | app (H.264) | 58,8 | 6025 | 40,64 | 39,01 |
+| vídeo | 10 Mbps | app (AV1, desligado na 0.1) | 58,9 | 3421 | 41,73 | 39,69 |
+| vídeo | 10 Mbps | clássico | 54,4 | 3743 | 33,37 | 30,47 |
+| vídeo | 10 Mbps | novo | 51,7 | 4789 | 41,95 | 40,20 |
+| vídeo | 3 Mbps | app (H.264) | 28,4 | 1775 | 32,26 | 28,89 |
+| vídeo | 3 Mbps | app (AV1, desligado na 0.1) | 44,2 | 1213 | 39,57 | 38,03 |
+| vídeo | 3 Mbps | clássico | 53,4 | 2374 | 33,18 | 32,07 |
+| vídeo | 3 Mbps | novo | 57,0 | 2079 | 40,34 | 37,43 |
+| vídeo | 1,5 Mbps | app (H.264) | 27,1 | 891 | 31,70 | 30,43 |
+| vídeo | 1,5 Mbps | app (AV1, desligado na 0.1) | 51,3 | 842 | 39,17 | 36,95 |
+| texto | 10 Mbps | app (H.264) | 58,4 | 6006 | 49,89 | 45,38 |
+| texto | 10 Mbps | clássico | 52,7 | 4002 | 19,55 | 18,73 |
+| texto | 10 Mbps | novo | 55,8 | 1153 | 50,16 | 41,68 |
+| texto | 3 Mbps | app (H.264) | 27,4 | 2112 | 28,75 | 20,39 |
+| texto | 3 Mbps | clássico | 55,6 | 1772 | 21,65 | 20,70 |
+| texto | 3 Mbps | novo | 50,1 | 1113 | 49,51 | 37,96 |
+
+O AV1 resolve a rede fraca nesta placa. Fica desligado até ser provado em outras placas e em quem assiste sem decodificador próprio.
