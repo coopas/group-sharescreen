@@ -240,8 +240,11 @@ impl Api {
             .filter(|p| p.video.is_some()))
     }
 
-    /// A imagem de um parceiro, até 8 MB.
+    /// A imagem de um parceiro ou a foto de alguém, até 8 MB.
     pub fn baixar(&self, url: &str) -> Result<Vec<u8>> {
+        // Contra um servidor local, nada vem do site de verdade.
+        let local = url.strip_prefix(SITE).filter(|_| self.base.starts_with("http://"));
+        let url = &local.map_or_else(|| url.to_owned(), |r| format!("{}{r}", self.base));
         let mut r = self.agente.get(url).call()?;
         if !r.status().is_success() {
             bail!("imagem: {}", r.status().as_u16());

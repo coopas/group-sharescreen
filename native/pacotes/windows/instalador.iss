@@ -22,7 +22,8 @@ OutputBaseFilename=Go_Live_Rust-{#Versao}-windows-x64-instalador
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
-CloseApplications=yes
+; Na bandeja o app não tem janela para receber o pedido de fechar.
+CloseApplications=force
 
 [Languages]
 Name: "pt"; MessagesFile: "compiler:Languages\BrazilianPortuguese.isl"
@@ -42,5 +43,18 @@ Source: "..\..\pronto\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
 Name: "{group}\Go Live Rust"; Filename: "{app}\bin\golive-rust.exe"; AppUserModelID: "coopas.GoLiveRust"
 Name: "{userdesktop}\Go Live Rust"; Filename: "{app}\bin\golive-rust.exe"; Tasks: atalho
 
+[Registry]
+; O app liga e desliga "abrir com o computador"; a desinstalação só limpa.
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "Go Live Rust"; Flags: uninsdeletevalue dontcreatekey
+
 [Run]
 Filename: "{app}\bin\golive-rust.exe"; Description: "{cm:LaunchProgram,Go Live Rust}"; Flags: nowait postinstall skipifsilent
+; A atualização automática instala em silêncio e volta como o app estava.
+Filename: "{app}\bin\golive-rust.exe"; Parameters: "--voltou"; Flags: nowait; Check: Reabrir('1')
+Filename: "{app}\bin\golive-rust.exe"; Parameters: "--voltou --escondido"; Flags: nowait; Check: Reabrir('2')
+
+[Code]
+function Reabrir(Como: String): Boolean;
+begin
+  Result := WizardSilent and (ExpandConstant('{param:REABRIR|0}') = Como);
+end;

@@ -41,6 +41,8 @@ pub struct Modo {
     pub pasta: Option<PathBuf>,
     /// O que as rotas de consulta respondem: caminho e corpo.
     pub rotas: BTreeMap<String, Value>,
+    /// Quem tem conta: nome e endereço da foto.
+    pub contas: BTreeMap<String, String>,
 }
 
 struct Cliente {
@@ -238,8 +240,18 @@ impl Servidor {
                     r["guestToken"] = json!(format!("convidado-{id}"));
                 }
                 diga(r);
+                if let Some(c) = d.clientes.get_mut(id.as_str()).filter(|c| c.nome != nome) {
+                    c.nome.clone_from(&nome);
+                    if let Some(sala) = c.sala.clone() {
+                        avisar(&d, &sala, id, json!({"type":"peer-renamed","id":id,"name":nome,"avatarUrl":"/nova.png"}));
+                    }
+                }
                 if let Some(saida) = minha.take() {
-                    let estado = v["role"].as_str().map_or(json!({}), |r| json!({"role":r}));
+                    let mut estado = v["role"].as_str().map_or(json!({}), |r| json!({"role":r}));
+                    if let Some(foto) = d.modo.contas.get(&nome) {
+                        estado["avatarUrl"] = json!(foto);
+                        estado["userId"] = json!(format!("u-{nome}"));
+                    }
                     d.clientes.insert(
                         id.clone(),
                         Cliente {

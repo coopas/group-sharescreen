@@ -21,6 +21,39 @@ const MAIOR: u64 = 400 << 20;
 const TENTATIVAS: u32 = 3;
 const EXE: &str = if cfg!(windows) { "golive-rust.exe" } else { "golive-rust" };
 const TROCAR: &str = "--trocar";
+/// Diz ao app novo que o velho ainda pode estar fechando.
+pub const VOLTOU: &str = "--voltou";
+
+/// O que fazer com o app depois da troca.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Depois {
+    #[default]
+    Fechado,
+    Aberto,
+    /// Só o ícone na bandeja, como estava.
+    Escondido,
+}
+
+impl Depois {
+    fn numero(self) -> &'static str {
+        match self {
+            Depois::Fechado => "0",
+            Depois::Aberto => "1",
+            Depois::Escondido => "2",
+        }
+    }
+
+    fn abrir(self, app: &Path) -> Result<()> {
+        let mut c = Command::new(app);
+        c.arg(VOLTOU);
+        match self {
+            Depois::Fechado => return Ok(()),
+            Depois::Aberto => {}
+            Depois::Escondido => drop(c.arg(crate::partida::ESCONDIDO)),
+        }
+        soltar(&mut c)
+    }
+}
 
 /// Como o app foi parar neste computador, que é como ele se atualiza.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -201,20 +234,28 @@ fn soltar(c: &mut Command) -> Result<()> {
     Ok(())
 }
 
-/// Troca a versão. Chame com o app já fechando; `reabrir` abre a nova em seguida.
-pub fn aplicar(jeito: &Jeito, arquivo: &Path, reabrir: bool) -> Result<()> {
+/// Abre de novo a versão que já está instalada.
+pub fn reabrir(jeito: &Jeito, depois: Depois) -> Result<()> {
+    match jeito {
+        Jeito::AppImage(i) => depois.abrir(i),
+        _ => depois.abrir(&std::env::current_exe()?),
+    }
+}
+
+/// Troca a versão. Chame com o app já fechando.
+pub fn aplicar(jeito: &Jeito, arquivo: &Path, depois: Depois) -> Result<()> {
     let abre = match jeito {
         Jeito::Instalador => {
             let mut c = Command::new(arquivo);
             c.args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS", "/NORESTARTAPPLICATIONS"]);
-            c.arg(format!("/REABRIR={}", u8::from(reabrir)));
+            c.arg(format!("/REABRIR={}", depois.numero()));
             return soltar(&mut c);
         }
         Jeito::Zip(raiz) => {
             let nova = arquivo.with_file_name("nova");
             extrair(arquivo, &nova)?;
             let mut c = Command::new(nova.join("bin").join(EXE));
-            c.arg(TROCAR).arg(raiz).arg(if reabrir { "sim" } else { "nao" });
+            c.arg(TROCAR).arg(raiz).arg(depois.numero());
             return soltar(&mut c);
         }
         Jeito::AppImage(i) => {
@@ -238,7 +279,7 @@ pub fn aplicar(jeito: &Jeito, arquivo: &Path, reabrir: bool) -> Result<()> {
         }
         Jeito::Sistema => bail!("quem atualiza é o sistema"),
     };
-    if reabrir { soltar(&mut Command::new(abre)) } else { Ok(()) }
+    depois.abrir(&abre)
 }
 
 fn trocar_pasta(nova: &Path, raiz: &Path) -> Result<()> {
@@ -270,11 +311,13 @@ pub fn sou_a_troca(mut args: impl Iterator<Item = String>) -> Option<Result<()>>
         return None;
     }
     let raiz = PathBuf::from(args.next()?);
-    let reabrir = args.next().as_deref() == Some("sim");
+    let depois = match args.next().as_deref() {
+        Some("1") => Depois::Aberto,
+        Some("2") => Depois::Escondido,
+        _ => Depois::Fechado,
+    };
     let nova = std::env::current_exe().ok()?.parent()?.parent()?.to_owned();
-    Some(trocar_no_lugar(&nova, &raiz, Duration::from_secs(60)).and_then(|()| {
-        if reabrir { soltar(&mut Command::new(raiz.join("bin").join(EXE))) } else { Ok(()) }
-    }))
+    Some(trocar_no_lugar(&nova, &raiz, Duration::from_secs(60)).and_then(|()| depois.abrir(&raiz.join("bin").join(EXE))))
 }
 
 fn trocar_no_lugar(nova: &Path, raiz: &Path, espera: Duration) -> Result<()> {
@@ -411,7 +454,7 @@ mod testes {
         let i = p.join("App.AppImage");
         por(&i, "velho");
         por(&p.join("baixado"), "novo");
-        aplicar(&Jeito::AppImage(i.clone()), &p.join("baixado"), false).unwrap();
+        aplicar(&Jeito::AppImage(i.clone()), &p.join("baixado"), Depois::Fechado).unwrap();
         assert_eq!(fs::read_to_string(&i).unwrap(), "novo");
         assert_ne!(std::os::unix::fs::PermissionsExt::mode(&fs::metadata(&i).unwrap().permissions()) & 0o100, 0);
 
@@ -421,12 +464,12 @@ mod testes {
         por(&p.join("monta/golive-rust-9/golive-rust/bin").join(EXE), "novo");
         let t = p.join("novo.tar.gz");
         assert!(Command::new("tar").arg("-czf").arg(&t).arg("-C").arg(p.join("monta")).arg("golive-rust-9").status().unwrap().success());
-        aplicar(&Jeito::Pasta(raiz.clone()), &t, false).unwrap();
+        aplicar(&Jeito::Pasta(raiz.clone()), &t, Depois::Fechado).unwrap();
         assert_eq!(fs::read_to_string(raiz.join("bin").join(EXE)).unwrap(), "novo");
         assert!(!raiz.join("lib").exists(), "nada da versão velha fica");
         assert_eq!(fs::read_dir(p.join("lib")).unwrap().count(), 1, "nem sobras ao lado");
         por(&t, "não é um pacote");
-        assert!(aplicar(&Jeito::Pasta(raiz.clone()), &t, false).is_err());
+        assert!(aplicar(&Jeito::Pasta(raiz.clone()), &t, Depois::Fechado).is_err());
         assert_eq!(fs::read_to_string(raiz.join("bin").join(EXE)).unwrap(), "novo", "pacote ruim não estraga o app");
         fs::remove_dir_all(p).unwrap();
     }

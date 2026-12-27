@@ -415,7 +415,14 @@ impl Ator {
                         if *dentro {
                             let _ = ws.send(Message::text(escrever(&ParaServidor::Leave))).await;
                         }
-                        let _ = timeout(Duration::from_secs(1), ws.close(None)).await;
+                        // Cortar com mensagens ainda chegando pode derrubar a conexão antes de o servidor ler o
+                        // `leave`, e a pessoa ficaria na sala como fantasma. Quem fecha por último é ele.
+                        let _ = timeout(Duration::from_secs(1), async {
+                            ws.close(None).await?;
+                            while ws.next().await.is_some_and(|m| m.is_ok()) {}
+                            Ok::<_, Error>(())
+                        })
+                        .await;
                         let _ = pronto.send(());
                         return Fim::Saiu;
                     }

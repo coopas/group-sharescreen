@@ -14,6 +14,7 @@ pub mod links;
 #[cfg(target_os = "linux")]
 pub mod medidor;
 pub mod niveis;
+pub mod partida;
 pub mod placa;
 pub mod proto;
 pub mod receptor;
@@ -22,6 +23,7 @@ pub mod ritmo;
 pub mod saida;
 pub mod sessao;
 pub mod transmissao;
+pub mod unico;
 
 /// Quem mede o processo inteiro não pode dividir a vez com quem codifica.
 #[cfg(test)]

@@ -3,7 +3,7 @@
 
 use crate::janela::Janela;
 use gpui::{AppContext, AsyncApp, Context, WeakEntity};
-use motor::atualiza::{self, Jeito, Nova};
+use motor::atualiza::{self, Depois, Jeito, Nova};
 use std::{
     path::PathBuf,
     sync::{Mutex, MutexGuard},
@@ -33,7 +33,7 @@ struct Pronta {
     jeito: Jeito,
     versao: String,
     arquivo: PathBuf,
-    reabrir: bool,
+    depois: Depois,
 }
 
 /// Fica fora da janela porque é usada depois que ela fecha.
@@ -51,12 +51,15 @@ fn pasta() -> PathBuf {
 pub fn ao_fechar() {
     let Some(p) = pronta().take() else { return };
     // Outra janela do app aberta ainda usa os arquivos daqui; ela troca quando fechar.
-    if !motor::diario::sozinho() || !atualiza::vale_tentar(&pasta(), &p.versao) {
-        return;
+    if motor::diario::sozinho() && atualiza::vale_tentar(&pasta(), &p.versao) {
+        match atualiza::aplicar(&p.jeito, &p.arquivo, p.depois) {
+            Ok(()) => return motor::anota!("trocando para a versão {}", p.versao),
+            Err(e) => motor::anota!("não consegui trocar para a versão {}: {e:#}", p.versao),
+        }
     }
-    match atualiza::aplicar(&p.jeito, &p.arquivo, p.reabrir) {
-        Ok(()) => motor::anota!("trocando para a versão {}", p.versao),
-        Err(e) => motor::anota!("não consegui trocar para a versão {}: {e:#}", p.versao),
+    // Quem pediu para reiniciar volta para esta versão, em vez de ficar sem app.
+    if let Err(e) = atualiza::reabrir(&p.jeito, p.depois) {
+        motor::anota!("reabrindo: {e:#}");
     }
 }
 
@@ -73,17 +76,24 @@ impl Janela {
         let Some(jeito) = self.jeito.clone() else { return };
         cx.spawn(async move |j: WeakEntity<Self>, cx: &mut AsyncApp| {
             cx.background_executor().timer(PRIMEIRA).await;
+            let mut falta = Duration::ZERO;
             loop {
                 // Baixar durante a chamada disputaria a rede com a tela.
                 let Ok((quer, ocupada)) = j.update(cx, |j, _| (j.g.atualizar, j.ch.is_some())) else { return };
-                if ocupada {
-                    cx.background_executor().timer(ESPERA).await;
-                    continue;
+                if falta.is_zero() && !ocupada {
+                    if quer {
+                        Self::atualizar(&j, jeito.clone(), false, cx).await;
+                    }
+                    falta = DE_NOVO;
                 }
-                if quer {
-                    Self::atualizar(&j, jeito.clone(), false, cx).await;
-                }
-                cx.background_executor().timer(DE_NOVO).await;
+                // Só na bandeja e fora de chamada ninguém percebe a troca.
+                let _ = j.update(cx, |j, cx| {
+                    if quer && !j.aberta && j.ch.is_none() && matches!(j.versao, Versao::Pronta(_)) {
+                        j.trocar_agora(Depois::Escondido, cx);
+                    }
+                });
+                cx.background_executor().timer(ESPERA).await;
+                falta = falta.saturating_sub(ESPERA);
             }
         })
         .detach();
@@ -129,7 +139,7 @@ impl Janela {
         }
         match cx.background_spawn(async move { atualiza::baixar(&nova, &pasta()) }).await {
             Ok(arquivo) => {
-                *pronta() = Some(Pronta { jeito, versao: versao.clone(), arquivo, reabrir: false });
+                *pronta() = Some(Pronta { jeito, versao: versao.clone(), arquivo, depois: Depois::Fechado });
                 mostrar(Versao::Pronta(versao), cx);
             }
             Err(e) => {
@@ -143,8 +153,12 @@ impl Janela {
         if self.ch.is_some() {
             return self.recado("Saia da chamada antes de reiniciar.", cx);
         }
+        self.trocar_agora(Depois::Aberto, cx);
+    }
+
+    fn trocar_agora(&mut self, depois: Depois, cx: &mut Context<Self>) {
         if let Some(p) = pronta().as_mut() {
-            p.reabrir = true;
+            p.depois = depois;
         }
         cx.quit();
     }

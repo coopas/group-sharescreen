@@ -31,6 +31,10 @@ pub struct Guardado {
     pub previa: bool,
     /// Na grade, só telas, câmeras e arquivos: quem está só ouvindo vai para uma faixa.
     pub so_transmissoes: bool,
+    /// Continuar na bandeja quando a janela fecha.
+    pub fundo: bool,
+    /// Já contou uma vez que o app continua na bandeja.
+    pub contou_fundo: bool,
     /// Buscar e instalar versões novas sozinho.
     pub atualizar: bool,
     /// O som que a pessoa escolheu para cada transmissão de cada um.
@@ -215,6 +219,8 @@ impl Default for Guardado {
             publica: false,
             previa: true,
             so_transmissoes: false,
+            fundo: true,
+            contou_fundo: false,
             atualizar: true,
             volumes: vec![],
             envio: Envio::default(),

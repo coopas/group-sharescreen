@@ -19,9 +19,13 @@ unicode-segmentation = "1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_platform = { version = "0.3.0", features = ["wayland", "x11", "font-kit"] }
+# Sem o recurso `tokio`: ele mudaria também o D-Bus que o GPUI usa.
+ksni = { version = "0.4", default-features = false, features = ["zruntime"] }
 
 [target.'cfg(windows)'.dependencies]
 gpui_platform = "0.3.0"
+tray-icon = { version = "0.29", default-features = false }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

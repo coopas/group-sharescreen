@@ -69,6 +69,12 @@ macro_rules! figuras {
 }
 figuras!["arara.png", "boto.png", "capivara.png", "mico.png", "onca.png", "tatu.png", "marca-original.png"];
 
+/// O ícone do app, para a bandeja.
+pub fn icone(lado: u32) -> image::RgbaImage {
+    let i = image::load_from_memory(include_bytes!("../../pacotes/icone.png")).expect("ícone do app");
+    i.resize_exact(lado, lado, image::imageops::FilterType::Lanczos3).into_rgba8()
+}
+
 const BICHOS: [&str; 6] = ["onca.png", "arara.png", "capivara.png", "mico.png", "boto.png", "tatu.png"];
 
 /// Sempre o mesmo número para o mesmo nome (FNV-1a).

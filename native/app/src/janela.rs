@@ -2,6 +2,7 @@
 
 use crate::{
     atualizar::Versao,
+    bandeja::{self, Bandeja, Toque},
     campo::{Campo, Enviou},
     cores::{self, Cores},
     guardado::{self, Conta, Envio, Guardado, SomDaTela},
@@ -208,6 +209,15 @@ pub struct Janela {
     #[cfg(windows)]
     pub alvo: usize,
     _ouvintes: Vec<Subscription>,
+    _da_janela: Vec<Subscription>,
+    /// Há janela na tela.
+    pub aberta: bool,
+    /// Onde a janela estava, para voltar igual.
+    pub medida: Option<gpui::WindowBounds>,
+    parceiro_guardado: Option<(Parceiro, Option<Vec<u8>>)>,
+    bandeja: Bandeja,
+    /// O app abre com o computador.
+    pub partida: bool,
 }
 
 /// O que a janela recebe pronto ao abrir.
@@ -222,6 +232,7 @@ pub struct Ligacoes {
     pub sala: Option<String>,
     /// A abertura anterior terminou mal.
     pub queda: Option<Queda>,
+    pub toca: Sender<Toque>,
 }
 
 impl Focusable for Janela {
@@ -260,10 +271,11 @@ impl Janela {
         }
     }
 
-    pub fn nova(l: Ligacoes, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// Vive sem janela nenhuma: quem abre chama [`Self::ligar`].
+    pub fn nova(l: Ligacoes, cx: &mut Context<Self>) -> Self {
         let g: Guardado = guardado::ler(&l.pasta, "preferencias.json").unwrap_or_default();
         let conta: Option<Conta> = guardado::ler(&l.pasta, "conta.json");
-        let escuro = g.escuro.unwrap_or_else(|| sistema_escuro(window));
+        let escuro = g.escuro.unwrap_or_else(|| sistema_escuro(cx.window_appearance()));
         let cores = cores::paleta(escuro, if escuro { g.escura } else { g.clara });
         let campo = |dica: &str, limite, cx: &mut Context<Self>| cx.new(|cx| Campo::novo(dica, limite, cores, cx));
         let campos = Campos {
@@ -277,19 +289,16 @@ impl Janela {
         };
         campos.nome.update(cx, |c, cx| c.por(&g.nome, cx));
         let ouvintes = vec![
-            cx.subscribe_in(&campos.busca, window, |j, _, _: &Enviou, w, cx| j.entrar_do_campo(w, cx)),
             cx.observe(&campos.busca, |_, _, cx| cx.notify()),
             cx.subscribe(&campos.nome, |j, _, _: &Enviou, cx| j.confirmar_nome(cx)),
-            cx.subscribe_in(&campos.sala, window, |j, _, _: &Enviou, w, cx| j.criar_sala(w, cx)),
             cx.observe(&campos.sala, |_, _, cx| cx.notify()),
             cx.subscribe(&campos.mensagem, |j, _, _: &Enviou, cx| j.dizer(cx)),
-            cx.observe_window_appearance(window, |j, window, cx| {
-                if j.g.escuro.is_none() {
-                    j.escuro = sistema_escuro(window);
-                    j.pintar(cx);
-                }
+            cx.observe_self(|j, _| {
+                let e = j.na_bandeja();
+                j.bandeja.mostrar(e);
             }),
         ];
+        let partida = motor::partida::ligada();
         let mut j = Self {
             conta,
             cores,
@@ -324,6 +333,12 @@ impl Janela {
             #[cfg(windows)]
             alvo: 0,
             _ouvintes: ouvintes,
+            _da_janela: vec![],
+            aberta: false,
+            medida: None,
+            parceiro_guardado: None,
+            bandeja: Bandeja::nova(l.toca, bandeja::Estado { fundo: g.fundo, partida, ..Default::default() }),
+            partida,
             g,
         };
         j.ouvir(l.avisos, l.quadros, l.toque, cx);
@@ -348,6 +363,76 @@ impl Janela {
             .detach();
         }
         j
+    }
+
+    /// O que só existe enquanto há janela.
+    pub fn ligar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self._da_janela = vec![
+            cx.subscribe_in(&self.campos.busca, window, |j, _, _: &Enviou, w, cx| j.entrar_do_campo(w, cx)),
+            cx.subscribe_in(&self.campos.sala, window, |j, _, _: &Enviou, w, cx| j.criar_sala(w, cx)),
+            cx.observe_window_bounds(window, |j, w, _| {
+                if !w.is_fullscreen() {
+                    j.medida = Some(w.window_bounds());
+                }
+            }),
+            cx.observe_window_appearance(window, |j, w, cx| j.seguir_o_sistema(w.appearance(), cx)),
+        ];
+        self.seguir_o_sistema(window.appearance(), cx);
+        self.aberta = true;
+        if let Some((p, imagem)) = self.parceiro_guardado.take() {
+            self.mostrar_parceiro(p, imagem, cx);
+        }
+    }
+
+    /// A janela fechou e o app continua: nada de vídeo chega nem fica na memória até ela voltar.
+    pub fn desligar(&mut self, cx: &mut Context<Self>) {
+        self.a_vista(HashSet::new(), cx);
+        self.videos.clear();
+        self._da_janela.clear();
+        (self.aberta, self.cheia) = (false, false);
+        if !std::mem::replace(&mut self.g.contou_fundo, true) {
+            self.gravar();
+            crate::vida::avisar(
+                "O Go Live Rust continua aberto",
+                "Ele está no ícone perto do relógio. Clique com o botão direito nele para fechar de vez.".into(),
+                cx,
+            );
+        }
+    }
+
+    fn seguir_o_sistema(&mut self, a: WindowAppearance, cx: &mut Context<Self>) {
+        if self.g.escuro.is_none() && self.escuro != sistema_escuro(a) {
+            self.escuro = !self.escuro;
+            self.pintar(cx);
+        }
+    }
+
+    fn na_bandeja(&self) -> bandeja::Estado {
+        let ch = self.ch.as_ref();
+        bandeja::Estado {
+            na_sala: ch.is_some(),
+            mic: ch.is_some_and(|c| c.mic),
+            surdo: ch.is_some_and(|c| c.surdo),
+            fundo: self.g.fundo,
+            partida: self.partida,
+        }
+    }
+
+    pub fn trocar_fundo(&mut self, cx: &mut Context<Self>) {
+        self.g.fundo = !self.g.fundo;
+        self.gravar();
+        cx.notify();
+    }
+
+    pub fn trocar_partida(&mut self, cx: &mut Context<Self>) {
+        match motor::partida::mudar(!self.partida) {
+            Ok(()) => self.partida = !self.partida,
+            Err(e) => {
+                motor::anota!("abrir com o computador: {e:#}");
+                self.recado("Não consegui mudar o que abre com o computador.", cx);
+            }
+        }
+        cx.notify();
     }
 
     fn ouvir(&self, avisos: Receiver<Aviso>, quadros: Quadros, toque: Receiver<()>, cx: &mut Context<Self>) {
@@ -527,6 +612,10 @@ impl Janela {
                 if p.is_some() {
                     self.dialogo = None;
                     self.parceiro = None;
+                    if !self.aberta {
+                        // A tela só continua quando a pessoa disser.
+                        cx.defer(crate::vida::mostrar);
+                    }
                 } else {
                     self.videos.remove(&(PAUSA.into(), PAUSA.into()));
                 }
@@ -624,7 +713,11 @@ impl Janela {
     }
 
     pub fn recado(&mut self, r: impl Into<SharedString>, cx: &mut Context<Self>) {
-        self.recado = Some(r.into());
+        let r = r.into();
+        if !self.aberta {
+            crate::vida::avisar("Go Live Rust", r.to_string(), cx);
+        }
+        self.recado = Some(r);
         self.vez += 1;
         let vez = self.vez;
         cx.spawn(async move |j: WeakEntity<Self>, cx: &mut AsyncApp| {
@@ -641,6 +734,11 @@ impl Janela {
     }
 
     fn mostrar_parceiro(&mut self, p: Parceiro, imagem: Option<Vec<u8>>, cx: &mut Context<Self>) {
+        // Só conta como visto o que apareceu.
+        if !self.aberta {
+            self.parceiro_guardado = Some((p, imagem));
+            return;
+        }
         self.pedir(Pedido::ParceiroVisto(p.id.clone()));
         let imagem = imagem.and_then(|b| {
             let f = match image::guess_format(&b).ok()? {
@@ -1221,8 +1319,8 @@ impl Janela {
     }
 }
 
-fn sistema_escuro(w: &Window) -> bool {
-    matches!(w.appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark)
+fn sistema_escuro(a: WindowAppearance) -> bool {
+    matches!(a, WindowAppearance::Dark | WindowAppearance::VibrantDark)
 }
 
 pub fn agora() -> u64 {

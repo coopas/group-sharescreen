@@ -969,6 +969,79 @@ mod testes {
         ana.ate(|a| *a == Aviso::Pausa(None)).await;
     }
 
+    /// Alguém que mostra `canal`, como o site faz com a segunda tela.
+    async fn passa(serv: &Servidor, sala: &str, nome: &str, canais: &[&str], fonte: impl Fn() -> Fonte) -> Vec<Transmissao> {
+        let c = Config {
+            conta: None,
+            confirmar: false,
+            url: serv.url(),
+            nome: nome.into(),
+            sala: sala.into(),
+            captcha: Arc::new(|| Box::pin(async { Ok("t".to_owned()) })),
+            tempos: Tempos::default(),
+        };
+        let (s, mut eventos) = Sessao::abrir(c).await.unwrap();
+        let mut ramos = vec![];
+        let mut t = vec![];
+        for canal in canais {
+            let (ramo, recebe) = mpsc::channel(256);
+            ramos.push(ramo);
+            let o = Opcoes {
+                canal: (*canal).into(),
+                fonte: Some(fonte()),
+                som: Some(FonteAudio::Teste),
+                escolhido: por_nome("720p30").unwrap(),
+                teto_kbps: None,
+                texto: false,
+                codec: Codec::H264,
+                ice: Ice::default(),
+                tempos: Tempos::default(),
+                parados: Default::default(),
+            };
+            t.push(Transmissao::abrir(s.clone(), recebe, o).unwrap());
+        }
+        tokio::spawn(async move {
+            while let Some(e) = eventos.recv().await {
+                for r in &ramos {
+                    let _ = r.send(e.clone()).await;
+                }
+            }
+        });
+        t
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn segunda_tela_e_arquivo_aparecem() {
+        let serv = Servidor::abrir("127.0.0.1", 0).await.unwrap();
+        let ana = janela(&serv, "Ana", false).await;
+        let t = passa(&serv, "sala", "Caio", &["screen", "screen2", "file1"], || Fonte::Teste).await;
+        let caio = ana.pessoa(|p| p.name == "Caio").await;
+        let todos = |e: &BTreeSet<(String, &'static str)>| e.iter().map(|(_, c)| *c).eq(["file1", "screen2"]);
+        ana.ate(|a| matches!(a, Aviso::Extras(e) if todos(e))).await;
+        ana.pede(Pedido::Cabe { id: caio.id.clone(), canal: "screen2", largura: 640, altura: 360 });
+        let chave = (caio.id.clone(), "screen2".to_owned());
+        let mut veio = false;
+        for _ in 0..100 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            veio |= ana.quadros.tirar().contains_key(&chave);
+        }
+        assert!(veio, "a imagem da segunda tela chega");
+        drop(t);
+        ana.ate(|a| matches!(a, Aviso::Extras(e) if e.is_empty())).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn nome_novo_vale_sem_sair_da_sala() {
+        let serv = Servidor::abrir("127.0.0.1", 0).await.unwrap();
+        let ana = janela(&serv, "Ana", false).await;
+        let bia = janela(&serv, "Bia", false).await;
+        let antes = bia.pessoa(|p| p.name == "Ana").await;
+        ana.pede(Pedido::Registrar { nome: "Ana Clara".into(), conta: Some("sessao".into()) });
+        let depois = bia.pessoa(|p| p.name == "Ana Clara").await;
+        assert_eq!((depois.id, depois.foto.as_deref()), (antes.id, Some("/nova.png")));
+        assert_eq!(serv.recebidas("join").len(), 2, "não entrou de novo");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn recusa_do_servidor_chega_com_o_motivo() {
         let serv = Servidor::abrir("127.0.0.1", 0).await.unwrap();
@@ -1031,7 +1104,13 @@ mod testes {
         ana.pede(Pedido::Fechar(pronto));
         tokio::time::timeout(Duration::from_secs(3), saiu.recv_async()).await.unwrap().unwrap();
         para.store(true, std::sync::atomic::Ordering::Relaxed);
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Com a máquina ocupada, o servidor de teste demora a ler o que já foi enviado.
+        for _ in 0..50 {
+            if !serv.recebidas("leave").is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         assert_eq!(serv.recebidas("leave").len(), 1);
     }
 
@@ -1054,13 +1133,18 @@ mod testes {
                     s("musica-boa", "Peça a próxima no chat", 2, 0),
                 ]})),
                 ("/rooms/estudo-rust/exists", json!({"exists":true})),
-                ("/auth/me", json!({"account":{"username":"nina","displayName":"Nina Prado"}})),
+                ("/auth/me", json!({"account":{"username":"nina","displayName":"Nina Prado","bio":"Desenho e café","avatarUrl":"/arquivo/02.png"}})),
+                ("/auth/session/refresh", json!({"token":"demonstracao"})),
+                ("/account/avatars", json!({"defaults":["/arquivo/01.png","/arquivo/02.png"],"gallery":[],"canUpload":std::env::var_os("GOLIVE_PRO").is_some()})),
+                ("/account/profile", json!({"account":{"username":"nina","displayName":"Nina Prado"}})),
                 ("/partner/ad-gate", json!({"partner":null})),
                 ("/partner", json!({"partner":std::env::var_os("GOLIVE_PAUSA").map(|_| json!({
                     "id":"p1","title":"Café da Vila","description":"Grãos torrados na hora, entregues em casa.",
                     "buttonLabel":"Conhecer","buttonUrl":"http://127.0.0.1/"
                 }))})),
             ];
+            m.contas = [("Marina", "/arquivo/01.png"), ("Téo", "/arquivo/02.png"), ("Lia", "")].map(|(n, f)| (n.into(), f.into())).into();
+            m.pasta = std::env::var_os("GOLIVE_FOTOS").map(Into::into);
             m.rotas.extend(rotas.map(|(r, v)| (r.to_owned(), v)));
         });
         let mut todos = vec![];
@@ -1071,6 +1155,10 @@ mod testes {
             }
             todos.push(j);
         }
+        let _segunda = match (&videos, std::env::var_os("GOLIVE_SEGUNDA")) {
+            (Some(v), Some(_)) => passa(&serv, "estudo-rust", "Bento", &["screen2"], || Fonte::Arquivo(v.join("painel.h264"))).await,
+            _ => vec![],
+        };
         for (i, t) in ["Oi, gente!", "Abri o editor aí, dá para ler?", "Lendo tudo, ficou nítido"].iter().enumerate() {
             todos[i].pede(Pedido::Dizer((*t).into()));
             tokio::time::sleep(Duration::from_millis(400)).await;

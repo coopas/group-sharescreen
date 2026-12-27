@@ -3,6 +3,7 @@
 
 mod arte;
 mod atualizar;
+mod bandeja;
 mod campo;
 mod captcha;
 mod cores;
@@ -13,13 +14,15 @@ mod perfil;
 mod sala;
 mod sons;
 mod telas;
+mod vida;
 
-use gpui::{AppContext, Bounds, TitlebarOptions, WindowBounds, WindowDecorations, WindowOptions, px, size};
+use gpui::{AppContext, AsyncApp, QuitMode};
 use motor::{
     api::{Api, OFICIAL},
     diario,
 };
 use sala::{Centro, Meios, Quadros};
+use std::time::Duration;
 
 /// Os erros do desenho vão para o mesmo diário.
 struct Registro;
@@ -44,6 +47,15 @@ fn main() -> anyhow::Result<()> {
     if let Some(c) = motor::placa::sou_a_prova(std::env::args().skip(1)) {
         std::process::exit(c.into());
     }
+    let sala = std::env::args().nth(1).filter(|a| !a.starts_with('-'));
+    let pediu = |o: &str| std::env::args().skip(1).any(|a| a == o);
+    // Quem voltou de uma troca de versão espera a velha terminar de fechar.
+    let espera = Duration::from_secs(if pediu(motor::atualiza::VOLTOU) { 10 } else { 0 });
+    let (abre, aberturas) = flume::unbounded();
+    if !motor::unico::chegar(sala.as_deref(), espera, move |s| drop(abre.send(s))) {
+        return Ok(());
+    }
+    let escondido = pediu(motor::partida::ESCONDIDO);
     let queda = diario::abrir(&guardado::cache().join("diario"), env!("CARGO_PKG_VERSION"));
     if log::set_logger(&Registro).is_ok() {
         log::set_max_level(log::LevelFilter::Warn);
@@ -51,7 +63,6 @@ fn main() -> anyhow::Result<()> {
     if let Ok(exe) = std::env::current_exe() {
         motor::placa::provar_fora(exe);
     }
-    let sala = std::env::args().nth(1).filter(|a| !a.starts_with('-'));
     // Só para desenvolver contra um servidor local; quem baixa o app nunca precisa disto.
     let teste = std::env::var_os("GOLIVE_TESTE").is_some();
     let ws = std::env::var("GOLIVE_URL").ok().filter(|_| teste).unwrap_or_else(|| OFICIAL.into());
@@ -74,50 +85,38 @@ fn main() -> anyhow::Result<()> {
     })?;
 
     let sai = pede.clone();
-    gpui_platform::application().with_assets(arte::Arte).run(move |cx| {
+    gpui_platform::application().with_assets(arte::Arte).with_quit_mode(QuitMode::Explicit).run(move |cx| {
         if let Err(e) = cx.text_system().add_fonts(arte::fontes()) {
             motor::anota!("fonte: {e:#}");
         }
         campo::teclas(cx);
-        cx.on_window_closed(|cx, _| cx.quit()).detach();
         // Avisa a sala antes de fechar, para ninguém ficar como fantasma.
         cx.on_app_quit(move |_| {
             // Espera aqui mesmo: o GPUI não dá tempo certo para tarefa nenhuma terminar depois disto.
             let (pronto, saiu) = flume::bounded(1);
             let _ = sai.send(sala::Pedido::Fechar(pronto));
-            let _ = saiu.recv_timeout(std::time::Duration::from_millis(1500));
+            let _ = saiu.recv_timeout(Duration::from_millis(1500));
             atualizar::ao_fechar();
             diario::fim();
             async {}
         })
         .detach();
-        // Em tela pequena, deixa lugar para a barra do sistema e o título.
-        let tela = cx.primary_display().map_or(size(px(1180.), px(760.)), |d| d.bounds().size);
-        let tamanho = size(px(1180.).min(tela.width - px(40.)), px(760.).min(tela.height - px(110.)));
-        let tamanho = Bounds::centered(None, tamanho, cx);
-        let opcoes = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(tamanho)),
-            window_min_size: Some(size(px(960.), px(600.))),
-            titlebar: Some(TitlebarOptions { title: Some("Go Live Rust".into()), ..Default::default() }),
-            window_decorations: Some(WindowDecorations::Server),
-            app_id: Some("golive-rust".into()),
-            ..Default::default()
-        };
-        let l = janela::Ligacoes { pede, avisos, quadros, toque, api, pasta: guardado::pasta(), sala, queda };
-        let aberta = cx.open_window(opcoes, |window, cx| {
-            let j = cx.new(|cx| janela::Janela::nova(l, window, cx));
-            let f = j.read(cx).foco.clone();
-            window.focus(&f, cx);
-            j
-        });
-        cx.spawn(async move |cx| {
-            if let Err(e) = aberta.await {
-                motor::anota!("não consegui abrir a janela: {e:#}");
-                cx.update(|cx| cx.quit());
+        let (toca, toques) = flume::unbounded();
+        let l = janela::Ligacoes { pede, avisos, quadros, toque, api, pasta: guardado::pasta(), sala, queda, toca };
+        let j = cx.new(|cx| janela::Janela::nova(l, cx));
+        vida::comecar(j, escondido, cx);
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            while let Ok(t) = toques.recv_async().await {
+                cx.update(|cx| vida::tocou(t, cx));
             }
         })
         .detach();
-        cx.activate(true);
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            while let Ok(s) = aberturas.recv_async().await {
+                cx.update(|cx| vida::de_novo(s, cx));
+            }
+        })
+        .detach();
     });
     Ok(())
 }

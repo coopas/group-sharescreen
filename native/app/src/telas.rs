@@ -252,7 +252,7 @@ impl Render for Janela {
             .text_size(px(14.))
             .text_color(c.tinta)
             .on_key_down(cx.listener(Self::tecla))
-            .when(sem_moldura && !cheia, |d| d.child(self.moldura(window, cx)))
+            .when(sem_moldura && !cheia, |d| d.child(self.moldura()))
             .child(div().flex_1().min_h_0().child(corpo))
             .children(self.cartao_do_parceiro(cx))
             .children(self.recado.clone().map(|r| recado(r, &c)))
@@ -335,9 +335,8 @@ impl Janela {
         }
     }
 
-    fn moldura(&self, window: &Window, cx: &mut Cx) -> impl IntoElement {
+    fn moldura(&self) -> impl IntoElement {
         let c = self.cores;
-        let _ = window;
         linha()
             .h(px(40.))
             .px(px(16.))
@@ -357,7 +356,7 @@ impl Janela {
             )
             .child(botao_icone("min", "minimizar", c.suave, &c).on_click(|_, w, _| w.minimize_window()))
             .child(botao_icone("max", "maximizar", c.suave, &c).on_click(|_, w, _| w.zoom_window()))
-            .child(botao_icone("fim", "fechar", c.suave, &c).on_click(cx.listener(|_, _, _, cx| cx.quit())))
+            .child(botao_icone("fim", "fechar", c.suave, &c).on_click(|_, w, _| w.remove_window()))
     }
 
     // --- lateral ---
@@ -962,6 +961,16 @@ impl Janela {
                         })),
                     ))
                     .child(opcao(
+                        "Continuar aberto ao fechar a janela",
+                        "O app fica no ícone perto do relógio, sem sair da chamada. O botão direito nele fecha de vez.",
+                        chave("ch-fundo", self.g.fundo, &c).on_click(cx.listener(|j, _, _, cx| j.trocar_fundo(cx))),
+                    ))
+                    .child(opcao(
+                        "Abrir com o computador",
+                        "Começa quieto, só com o ícone.",
+                        chave("ch-partida", self.partida, &c).on_click(cx.listener(|j, _, _, cx| j.trocar_partida(cx))),
+                    ))
+                    .child(opcao(
                         "Entrar com o microfone ligado",
                         "Desligado, você entra só ouvindo.",
                         chave("ch-mic", self.g.mic_ao_entrar, &c).on_click(cx.listener(|j, _, _, cx| {
@@ -1010,7 +1019,7 @@ impl Janela {
                     .when(self.jeito.is_some(), |d| {
                         d.child(opcao(
                             "Atualizar sozinho",
-                            "Baixa a versão nova fora das chamadas e troca quando você fecha o app.",
+                            "Baixa a versão nova fora das chamadas e troca quando o app fecha ou está só na bandeja.",
                             chave("ch-atualizar", self.g.atualizar, &c)
                                 .on_click(cx.listener(|j, _, _, cx| j.trocar_atualizar(cx))),
                         ))
