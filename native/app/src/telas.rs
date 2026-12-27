@@ -240,7 +240,7 @@ fn marca(cx: &mut Cx) -> impl IntoElement {
                     .underline()
                     .cursor_pointer()
                     .child("Ir para o Go Live original")
-                    .on_click(cx.listener(|_, _, _, cx| cx.open_url(ORIGINAL))),
+                    .on_click(cx.listener(|_, _, _, cx| crate::pacote::abrir(ORIGINAL, cx))),
             ),
     )
 }
@@ -382,7 +382,7 @@ impl Janela {
             )
             .child(
                 item("nav-pro", "pro", "Go Live Pro", false)
-                    .on_click(cx.listener(|_, _, _, cx| cx.open_url(&format!("{SITE}/pro")))),
+                    .on_click(cx.listener(|_, _, _, cx| crate::pacote::abrir(&format!("{SITE}/pro"), cx))),
             )
             .children(self.ch.as_ref().map(|ch| {
                 coluna().mt(px(12.)).gap(px(2.)).child(secao("Em chamada", &c).px(px(10.)).pb(px(4.))).child(
@@ -821,7 +821,7 @@ impl Janela {
                         linha()
                             .gap(px(10.))
                             .child(botao("codigo", "Ver o código", false, &c).on_click(
-                                cx.listener(|_, _, _, cx| cx.open_url("https://github.com/coopas/group-sharescreen")),
+                                cx.listener(|_, _, _, cx| crate::pacote::abrir("https://github.com/coopas/group-sharescreen", cx)),
                             ))
                             .child(
                                 div()
@@ -1477,7 +1477,7 @@ impl Janela {
                         d.child(botao("parceiro", rotulo, true, &c).mt(px(6.)).on_click(cx.listener(
                             move |j, _, _, cx| {
                                 j.pedir(Pedido::ParceiroClicado { id: id.clone(), onde: "card" });
-                                cx.open_url(&link);
+                                crate::pacote::abrir(&link, cx);
                                 j.fechar_parceiro(cx);
                             },
                         )))
@@ -1531,13 +1531,13 @@ impl Janela {
                 linha()
                     .gap(px(8.))
                     .child(botao("sem-anuncio", "Sem anúncios com o Pro", false, &c).on_click(cx.listener(
-                        |_, _, _, cx| cx.open_url(&format!("{SITE}/pro")),
+                        |_, _, _, cx| crate::pacote::abrir(&format!("{SITE}/pro"), cx),
                     )))
                     .children(parceiro.filter(|p| !p.link.is_empty()).map(|p| {
                         let rotulo = if p.botao.is_empty() { p.titulo } else { p.botao };
                         botao("pausa-link", rotulo, false, &c).on_click(cx.listener(move |j, _, _, cx| {
                             j.pedir(Pedido::ParceiroClicado { id: p.id.clone(), onde: "gate" });
-                            cx.open_url(&p.link);
+                            crate::pacote::abrir(&p.link, cx);
                         }))
                     }))
                     .child(div().flex_1())
@@ -1670,7 +1670,7 @@ impl Janela {
                                 .cursor_pointer()
                                 .underline()
                                 .child("Criar conta no site")
-                                .on_click(cx.listener(|_, _, _, cx| cx.open_url(SITE))),
+                                .on_click(cx.listener(|_, _, _, cx| crate::pacote::abrir(SITE, cx))),
                         )
                         .child(cancela(cx))
                         .child(

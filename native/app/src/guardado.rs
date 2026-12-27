@@ -145,14 +145,23 @@ impl Guardado {
     }
 }
 
-pub fn pasta() -> PathBuf {
+fn pasta_em(no_windows: &str, var_linux: &str, no_linux: &str) -> PathBuf {
     let var = |v: &str| std::env::var_os(v).filter(|v| !v.is_empty()).map(PathBuf::from);
     let base = if cfg!(windows) {
-        var("APPDATA")
+        var(no_windows)
     } else {
-        var("XDG_CONFIG_HOME").or_else(|| var("HOME").map(|h| h.join(".config")))
+        var(var_linux).or_else(|| var("HOME").map(|h| h.join(no_linux)))
     };
     base.unwrap_or_else(|| ".".into()).join("golive-rust")
+}
+
+pub fn pasta() -> PathBuf {
+    pasta_em("APPDATA", "XDG_CONFIG_HOME", ".config")
+}
+
+/// O que dá para apagar sem perder nada.
+pub fn cache() -> PathBuf {
+    pasta_em("LOCALAPPDATA", "XDG_CACHE_HOME", ".cache")
 }
 
 /// Arquivo estragado ou de outra versão vira o padrão, sem impedir o app de abrir.

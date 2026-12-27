@@ -225,7 +225,9 @@ mod linux {
     }
 
     fn pw_dump() -> Command {
-        let mut c = Command::new("pw-dump");
+        // O app baixado traz o seu, para funcionar em quem só tem a biblioteca do PipeWire.
+        let junto = std::env::current_exe().ok().map(|e| e.with_file_name("pw-dump")).filter(|p| p.is_file());
+        let mut c = Command::new(junto.unwrap_or_else(|| "pw-dump".into()));
         c.arg("--no-colors").stderr(Stdio::null());
         c
     }

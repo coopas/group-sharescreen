@@ -9,6 +9,10 @@ fn programa() -> Result<PathBuf> {
 }
 
 fn ler(r: Output) -> Result<String> {
+    // O carregador do Linux sai com 127 quando falta uma biblioteca.
+    if cfg!(target_os = "linux") && r.status.code() == Some(127) {
+        bail!("Falta o WebKitGTK 4.1 neste computador. Instale o pacote webkit2gtk-4.1 e tente de novo.");
+    }
     if !r.status.success() {
         bail!("a verificação não terminou");
     }
@@ -20,6 +24,7 @@ fn ler(r: Output) -> Result<String> {
 pub fn pedir(acao: &str) -> Result<String> {
     let mut c = std::process::Command::new(programa()?);
     c.args(["--action", acao, "--lang", "pt"]);
+    crate::pacote::limpar(&mut c);
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut c, SEM_TERMINAL);
     ler(c.output().context("não consegui abrir a verificação")?)
@@ -31,6 +36,7 @@ pub fn da_sala() -> Captcha {
         Box::pin(async {
             let mut c = tokio::process::Command::new(programa()?);
             c.args(["--action", "join_room", "--lang", "pt"]).kill_on_drop(true);
+            crate::pacote::limpar(c.as_std_mut());
             #[cfg(windows)]
             c.creation_flags(SEM_TERMINAL);
             ler(c.output().await.context("não consegui abrir a verificação")?)

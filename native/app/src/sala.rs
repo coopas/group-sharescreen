@@ -487,7 +487,9 @@ impl Centro {
             voltando: false,
         });
         let (api, manda) = (self.api.clone(), self.manda.clone());
-        tokio::task::spawn_blocking(move || manda.send(Interno::Pausa(api.anuncio_da_pausa().ok().flatten())));
+        tokio::task::spawn_blocking(move || {
+            let _ = manda.send(Interno::Pausa(api.anuncio_da_pausa().ok().flatten()));
+        });
         self.avisar(Aviso::Pausa(Some(Pausa { faltam: ESPERA.as_secs(), ..Default::default() })));
     }
 
@@ -750,7 +752,7 @@ mod testes {
 
     impl Janela {
         fn pede(&self, p: Pedido) {
-            self.pede.send(p).ok().expect("centro de pé");
+            assert!(self.pede.send(p).is_ok(), "centro de pé");
         }
 
         async fn ate(&self, f: impl Fn(&Aviso) -> bool) -> Aviso {

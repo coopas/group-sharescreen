@@ -7,6 +7,7 @@ mod captcha;
 mod cores;
 mod guardado;
 mod janela;
+mod pacote;
 mod sala;
 mod sons;
 mod telas;
@@ -16,6 +17,7 @@ use motor::api::{Api, OFICIAL};
 use sala::{Centro, Meios, Quadros};
 
 fn main() -> anyhow::Result<()> {
+    pacote::preparar(&guardado::cache());
     let sala = std::env::args().nth(1).filter(|a| !a.starts_with('-'));
     // Só para desenvolver contra um servidor local; quem baixa o app nunca precisa disto.
     let teste = std::env::var_os("GOLIVE_TESTE").is_some();
@@ -49,8 +51,7 @@ fn main() -> anyhow::Result<()> {
         cx.on_app_quit(move |cx| {
             let _ = sai.send(sala::Pedido::Sair);
             let _ = &linha;
-            let t = cx.background_executor().timer(std::time::Duration::from_millis(400));
-            async move { t.await }
+            cx.background_executor().timer(std::time::Duration::from_millis(400))
         })
         .detach();
         let tamanho = Bounds::centered(None, size(px(1180.), px(760.)), cx);

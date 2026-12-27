@@ -33,7 +33,7 @@ RUN git clone -q --depth 1 -b $GST https://gitlab.freedesktop.org/gstreamer/gstr
        -Dgst-plugins-base:pbtypes=enabled -Dgst-plugins-base:playback=enabled -Dgst-plugins-base:typefind=enabled \
        -Dgst-plugins-base:videoconvertscale=enabled -Dgst-plugins-base:videorate=enabled \
        -Dgst-plugins-base:videotestsrc=enabled -Dgst-plugins-base:volume=enabled \
-       -Dgst-plugins-good:audioparsers=enabled -Dgst-plugins-good:isomp4=enabled -Dgst-plugins-good:matroska=enabled \
+       -Dgst-plugins-good:autodetect=enabled -Dgst-plugins-good:audioparsers=enabled -Dgst-plugins-good:isomp4=enabled -Dgst-plugins-good:matroska=enabled \
        -Dgst-plugins-good:multifile=enabled -Dgst-plugins-good:pulse=enabled -Dgst-plugins-good:rtp=enabled \
        -Dgst-plugins-good:rtpmanager=enabled -Dgst-plugins-good:level=enabled \
        -Dgst-plugins-bad:webrtc=enabled -Dgst-plugins-bad:webrtcdsp=enabled -Dgst-plugins-bad:dtls=enabled \

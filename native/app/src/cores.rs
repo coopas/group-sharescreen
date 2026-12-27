@@ -38,6 +38,7 @@ struct Paleta {
     preto: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 const fn p(nome: &'static str, h: f32, k: f32, l: f32, c: f32, ah: f32, h1: f32, h2: f32) -> Paleta {
     Paleta { nome, h, k, a: (l, c, ah), h1, h2, preto: false }
 }

@@ -502,11 +502,11 @@ impl Plateia {
     pub fn qualidade(&self, id: &str, canal: &str, n: Nivel, parado: bool) {
         let mut d = tranca(&self.dentro);
         let c = (id.to_owned(), canal.to_owned());
-        if let Some(v) = d.canais.get_mut(&c) {
-            if v.pedido != (n, parado) {
-                v.pedido = (n, parado);
-                d.dizer_qualidade(&c);
-            }
+        if let Some(v) = d.canais.get_mut(&c)
+            && v.pedido != (n, parado)
+        {
+            v.pedido = (n, parado);
+            d.dizer_qualidade(&c);
         }
     }
 

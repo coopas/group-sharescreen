@@ -1,0 +1,64 @@
+name: Go Live Rust
+
+on:
+  push:
+    branches: [rust, spike/rust-gpui]
+    paths: ["native/**", ".github/workflows/golive-rust.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: golive-rust-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GST: 1.28.10
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: native
+    steps:
+      - uses: actions/checkout@v4
+      - name: GStreamer
+        run: |
+          $u = "https://gstreamer.freedesktop.org/data/pkg/windows/$env:GST/msvc/gstreamer-1.0-msvc-x86_64-$env:GST.exe"
+          Invoke-WebRequest $u -OutFile gst.exe
+          $esperado = ((Invoke-WebRequest "$u.sha256sum").Content | Out-String).Trim().Split()[0]
+          if ($u -and (Get-FileHash gst.exe).Hash -ne $esperado) { throw "arquivo diferente do publicado" }
+          Start-Process .\gst.exe -Wait -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/TYPE=full','/DIR=C:\gst'
+          Remove-Item gst.exe
+          $raiz = (Get-ChildItem C:\gst -Recurse -Filter gstreamer-1.0-0.dll | Select-Object -First 1).Directory.Parent.FullName
+          "raiz: $raiz"
+          Get-ChildItem $raiz, "$raiz\lib\gstreamer-1.0" -Name
+          "GST_RAIZ=$raiz" >> $env:GITHUB_ENV
+          "PKG_CONFIG_PATH=$raiz\lib\pkgconfig" >> $env:GITHUB_ENV
+          "$raiz\bin" >> $env:GITHUB_PATH
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            native/target
+          key: win-${{ hashFiles('native/Cargo.lock') }}
+          restore-keys: win-
+      - name: Compilar
+        run: cargo build --release --locked -p golive-rust -p golive-captcha
+      - name: Testes
+        run: cargo test --release --locked -p motor --lib -p golive-rust -p golive-captcha
+        env:
+          GOLIVE_MUDO: 1
+      - name: Juntar
+        run: |
+          pip install --quiet pefile
+          python pacotes/windows/juntar.py $env:GST_RAIZ target/release pronto
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-pasta
+          path: native/pronto
+          retention-days: 3

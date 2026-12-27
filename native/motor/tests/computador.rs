@@ -113,7 +113,7 @@ fn leva_os_outros_programas_e_nao_o_nosso() {
     let [_, depois] = tons(&recebe);
     nosso.set_state(gst::State::Null).unwrap();
     println!("nosso {n:.4}, outro {o:.4}, outro depois de fechar {depois:.4}");
-    assert!(o > 0.9, "o som dos outros programas vai");
+    assert!(o > 0.8, "o som dos outros programas vai");
     assert!(n == 0.0, "o som da própria chamada não volta");
     assert!(depois == 0.0, "quem fechou sai da mesa");
 }

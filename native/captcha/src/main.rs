@@ -1,5 +1,6 @@
 //! Abre a página oficial de captcha do Go Live e imprime o token que ela entrega.
 //! Não resolve, não repete e não guarda nada.
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod mensagem;
 mod prazo;
@@ -11,12 +12,17 @@ use tao::{
     dpi::LogicalSize,
     event::{Event, StartCause, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder},
-    platform::unix::WindowExtUnix,
     window::WindowBuilder,
 };
-use wry::{WebViewBuilder, WebViewBuilderExtUnix};
+#[cfg(target_os = "linux")]
+use tao::platform::unix::WindowExtUnix;
+use wry::{WebContext, WebViewBuilder};
+#[cfg(target_os = "linux")]
+use wry::WebViewBuilderExtUnix;
 
 const PAGINA: &str = "https://golive.nemtudo.me/desktop/captcha";
+/// A página fala com o WebView2; no Linux esta ponte faz o papel dele.
+#[cfg(target_os = "linux")]
 const PONTE: &str = "window.chrome = window.chrome || {};
 window.chrome.webview = { postMessage: (m) => window.ipc.postMessage(m) };";
 
@@ -62,12 +68,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_inner_size(LogicalSize::new(420.0, 220.0))
         .build(&laco)?;
     let aviso = laco.create_proxy();
-    let caixa = janela
-        .default_vbox()
-        .ok_or("janela sem área para a página")?;
-    let pagina = WebViewBuilder::new()
-        .with_incognito(true)
-        .with_initialization_script(PONTE)
+    // O WebView2 guardaria isto ao lado do programa, onde não dá para escrever.
+    let pasta = std::env::temp_dir().join("golive-verificacao");
+    let mut contexto = WebContext::new(cfg!(windows).then_some(pasta));
+    let pagina = WebViewBuilder::new_with_web_context(&mut contexto).with_incognito(true);
+    #[cfg(target_os = "linux")]
+    let pagina = pagina.with_initialization_script(PONTE);
+    let pagina = pagina
         .with_ipc_handler(move |req| {
             if let Some(m) = ler(req.body()) {
                 let _ = aviso.send_event(m);
@@ -80,8 +87,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             pode
         })
-        .with_url(format!("{PAGINA}?action={acao}&lang={lingua}&theme={tema}"))
-        .build_gtk(caixa)?;
+        .with_url(format!("{PAGINA}?action={acao}&lang={lingua}&theme={tema}"));
+    #[cfg(target_os = "linux")]
+    let pagina = pagina.build_gtk(janela.default_vbox().ok_or("janela sem área para a página")?)?;
+    #[cfg(windows)]
+    let pagina = pagina.build(&janela)?;
 
     let mut prazo = Prazo::novo(Instant::now());
     laco.run(move |evento, _, fluxo| {

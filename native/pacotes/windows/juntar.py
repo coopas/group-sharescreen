@@ -1,0 +1,50 @@
+"""Junta o app, os plugins do GStreamer que ele usa e as bibliotecas de que eles precisam."""
+import pathlib
+import shutil
+import sys
+
+import pefile
+
+PLUGINS = """app audiobuffersplit audioconvert audiomixer audioparsers audioresample audiotestsrc autodetect
+amfcodec coreelements d3d11 dtls isomp4 level matroska mediafoundation nice nvcodec openh264 opus opusparse pbtypes
+playback qsv reqwest rsrtp rtp rtpmanager sctp srtp typefindfunctions videoconvertscale videoparsersbad videorate
+videotestsrc volume vpx wasapi2 webrtc webrtcdsp""".split()
+
+gst, feitos, saida = map(pathlib.Path, sys.argv[1:4])
+bin_, plug = saida / "bin", saida / "lib/gstreamer-1.0"
+scan = saida / "libexec/gstreamer-1.0"
+for p in (bin_, plug, scan):
+    p.mkdir(parents=True, exist_ok=True)
+
+fila = [shutil.copy2(feitos / n, bin_) for n in ("golive-rust.exe", "golive-captcha.exe")]
+fila.append(shutil.copy2(gst / "libexec/gstreamer-1.0/gst-plugin-scanner.exe", scan))
+faltam = []
+for nome in PLUGINS:
+    achado = [p for p in (gst / "lib/gstreamer-1.0").glob("*.dll") if p.stem.removeprefix("lib") == f"gst{nome}"]
+    if achado:
+        fila.append(shutil.copy2(achado[0], plug))
+    else:
+        faltam.append(nome)
+
+nossas = {p.name.lower(): p for p in (gst / "bin").glob("*.dll")}
+vistas, fora = set(), set()
+while fila:
+    pe = pefile.PE(str(fila.pop()), fast_load=True)
+    pe.parse_data_directories([pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"],
+                               pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT"]])
+    for i in getattr(pe, "DIRECTORY_ENTRY_IMPORT", []) + getattr(pe, "DIRECTORY_ENTRY_DELAY_IMPORT", []):
+        nome = i.dll.decode().lower()
+        if nome in vistas:
+            continue
+        vistas.add(nome)
+        if nome in nossas:
+            fila.append(shutil.copy2(nossas[nome], bin_))
+        else:
+            fora.add(nome)
+    pe.close()
+
+# O scanner roda de outra pasta e precisa achar as mesmas bibliotecas.
+print("do sistema:", *sorted(fora))
+print("plugins que não vieram:", *faltam)
+print(f"{sum(p.stat().st_size for p in saida.rglob('*') if p.is_file()) / 1e6:.0f} MB")
+sys.exit(bool(faltam))
