@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 const CARENCIA: Duration = Duration::from_secs(8);
 const PERDENDO: Duration = Duration::from_secs(4);
 const PERDENDO_TEXTO: Duration = Duration::from_secs(8);
-/// Medições seguidas abaixo da metade do necessário, sem sinal de melhora.
+/// Medições abaixo do necessário que não passaram da melhor delas.
 const SEM_BANDA: u32 = 3;
 /// Sem pedido de imagem por este tempo, a perda acabou.
 const LIMPO: Duration = Duration::from_secs(3);
@@ -46,7 +46,7 @@ pub struct Adaptacao {
     /// Primeiro e último pedido de imagem da perda em curso.
     perda: Option<(Instant, Instant)>,
     folga: Option<Instant>,
-    /// Quantas medições ruins seguidas, e a última delas.
+    /// Quantas medições ruins sem melhora desde que a banda ficou curta, e a melhor delas.
     curta: (u32, u32),
     espera: Duration,
     subiu: Option<Instant>,
@@ -131,10 +131,9 @@ impl Adaptacao {
                 .is_some_and(|(d, _)| agora.duration_since(d) >= limite_tempo);
         let falta = piso_kbps(self.escada[nivel], self.codec) * 5 / 6;
         self.curta = match banda_kbps {
-            Some(b) if b < falta && (self.curta.0 == 0 || b <= self.curta.1) => {
-                (self.curta.0 + 1, b)
-            }
-            Some(b) if b < falta => (1, b),
+            // Subir um pouco depois de cair não é melhora: em rede estreita a estimativa oscila assim sem parar.
+            Some(b) if b < falta && self.curta.0 > 0 && b > self.curta.1 => (self.curta.0, b),
+            Some(b) if b < falta => (self.curta.0 + 1, b.max(self.curta.1)),
             _ => (0, 0),
         };
         if perdendo || self.curta.0 >= SEM_BANDA {
@@ -370,6 +369,22 @@ mod testes {
     fn banda_baixa_que_esta_crescendo_nao_desce() {
         let mut c = Cena::nova(false);
         for b in (1000..5000).step_by(150) {
+            assert_eq!(c.passa(1, Some(b), false), 0, "{b} kbps");
+        }
+    }
+
+    #[test]
+    fn banda_baixa_em_dente_de_serra_desce() {
+        // Medido em uma rede de 1,5 Mbps: a estimativa sobe um pouco, cai de novo e nunca chega ao necessário.
+        let mut c = Cena::nova(false);
+        let medidas = [1100, 643, 782, 951, 1092, 1179, 1273, 1136];
+        assert!(medidas.iter().any(|b| c.passa(1, Some(*b), false) > 0));
+    }
+
+    #[test]
+    fn um_tropeco_que_se_recupera_nao_desce() {
+        let mut c = Cena::nova(false);
+        for b in [8000, 1500, 1620, 1750, 1890, 2040, 2200, 2380, 2570] {
             assert_eq!(c.passa(1, Some(b), false), 0, "{b} kbps");
         }
     }
