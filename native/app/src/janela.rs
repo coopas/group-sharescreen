@@ -267,7 +267,8 @@ impl Janela {
         self.dialogo = Some(Dialogo::Queda { relato: q.relato, sala });
         #[cfg(windows)]
         {
-            let busca = cx.background_spawn(async { motor::diario::do_windows() });
+            let desde = q.desde;
+            let busca = cx.background_spawn(async move { motor::diario::do_windows(desde) });
             cx.spawn(async move |j: WeakEntity<Self>, cx: &mut AsyncApp| {
                 let Some(mais) = busca.await else { return };
                 let _ = j.update(cx, |j, cx| {

@@ -1022,6 +1022,54 @@ mod testes_de_folego {
         assert!(n > 20, "a imagem ficou parada: {n} quadros em 2,5 s");
     }
 
+    /// O que sai do decodificador tem de chegar à janela, e não só ser contado.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_janela_recebe_quadros_sem_parar() {
+        let _so_eu = crate::VEZ.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ruins = vec![];
+        for vez in 0..2 {
+            let serv = Servidor::abrir("127.0.0.1", 0).await.unwrap();
+            let (s, e) = sessao(&serv, "Bia").await;
+            let p = Plateia::abrir(s, e, Ice::default(), Tempos::default());
+            let vistos = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let pretos = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let (v, pr) = (vistos.clone(), pretos.clone());
+            p.mostrar_em(Arc::new(move |_, _, i| {
+                v.fetch_add(1, Relaxed);
+                pr.fetch_add(i.bgra.chunks_exact(4).step_by(97).all(|p| p[..3] == [0, 0, 0]) as u64, Relaxed);
+            }));
+            let (s, e) = sessao(&serv, "Ana").await;
+            let o = Opcoes {
+                canal: "screen".into(),
+                fonte: Some(Fonte::Teste),
+                som: Some(crate::encoder::FonteAudio::Teste),
+                escolhido: por_nome("720p60").unwrap(),
+                teto_kbps: None,
+                texto: false,
+                codec: Default::default(),
+                ice: Ice::default(),
+                tempos: Tempos::default(),
+                parados: Default::default(),
+            };
+            let _t = Transmissao::abrir(s, e, o).unwrap();
+            let mut n = 0;
+            for _ in 0..120 {
+                sleep(Duration::from_millis(50)).await;
+                let quem = p.pessoas().into_iter().find(|x| x.name == "Ana").map(|x| x.id);
+                if let Some(id) = quem {
+                    p.tamanho(&id, "screen", 1378 - (n % 2) as u32 * 200, 774);
+                    n = p.numeros(&id, "screen").map_or(0, |n| n.quadros);
+                }
+            }
+            let (v, pr) = (vistos.load(Relaxed), pretos.load(Relaxed));
+            println!("{vez}: decodificados {n}, na janela {v}, pretos {pr}");
+            if v * 10 < n * 7 || pr > 0 || n < 60 {
+                ruins.push((vez, n, v, pr));
+            }
+        }
+        assert!(ruins.is_empty(), "{ruins:?}");
+    }
+
     /// A conexão de quem mostra com o servidor cai e volta, com verificação ou sem. A imagem não passa por ele.
     #[tokio::test(flavor = "multi_thread")]
     async fn quem_mostra_volta_ao_servidor_sem_parar_a_imagem() {

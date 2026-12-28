@@ -39,6 +39,8 @@ pub struct Queda {
     pub relato: String,
     /// Estava em uma sala.
     pub na_sala: bool,
+    /// Quando aquela abertura começou, em segundos desde 1970.
+    pub desde: u64,
 }
 
 impl Queda {
@@ -115,6 +117,10 @@ fn quedas(pasta: &Path, ligado: u64) -> Option<Queda> {
         let mut b = vec![];
         let _ = f.read_to_end(&mut b);
         achada = queda_em(&String::from_utf8_lossy(&b), ligado);
+        if let Some(q) = &mut achada {
+            let nome = n.file_stem().unwrap_or_default().to_string_lossy();
+            q.desde = nome.split('-').next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        }
         if achada.is_some() {
             // Contada uma vez só.
             let _ = f.seek(std::io::SeekFrom::End(0)).and_then(|_| writeln!(f, "queda vista\n{FIM}"));
@@ -138,7 +144,7 @@ fn queda_em(texto: &str, ligado: u64) -> Option<Queda> {
     let na_sala = linhas.iter().rev().find(|l| l.ends_with(ENTROU) || l.ends_with(SAIU)).is_some_and(|l| l.ends_with(ENTROU));
     let corte = linhas.len().saturating_sub(80).max(2);
     let relato = [linhas.get(1).copied().unwrap_or_default()].into_iter().chain(linhas.iter().skip(corte).copied());
-    Some(Queda { relato: relato.collect::<Vec<_>>().join("\n"), na_sala })
+    Some(Queda { relato: relato.collect::<Vec<_>>().join("\n"), na_sala, desde: 0 })
 }
 
 pub fn anotar(a: fmt::Arguments) {
@@ -251,14 +257,18 @@ fn pilha() -> String {
     }
 }
 
-/// O que o próprio Windows anotou da última queda. Vê também as que não passam pelo app, como memória
+/// O que o próprio Windows anotou de uma queda que aconteceu depois de `desde`: sem esse limite, quem fechou o app à
+/// força recebia como novidade uma queda de horas antes. Vê também as que não passam pelo app, como memória
 /// estragada. Demora: chame fora da linha da janela.
 #[cfg(windows)]
-pub fn do_windows() -> Option<String> {
+pub fn do_windows(desde: u64) -> Option<String> {
     use std::os::windows::process::CommandExt;
     let s = std::process::Command::new("wevtutil")
         .args(["qe", "Application", "/c:12", "/rd:true", "/f:xml"])
-        .arg("/q:*[System[Provider[@Name='Application Error'] and TimeCreated[timediff(@SystemTime) <= 86400000]]]")
+        .arg(format!(
+            "/q:*[System[Provider[@Name='Application Error'] and TimeCreated[timediff(@SystemTime) <= {}]]]",
+            agora().saturating_sub(desde).min(86400) * 1000
+        ))
         .creation_flags(0x0800_0000)
         .output()
         .ok()?;
@@ -412,6 +422,7 @@ mod testes {
         assert_eq!(quedas(&p, 1000), None, "fechou direito");
         fs::write(p.join("2-1.txt"), "ligado 1000\nGo Live Rust 1\n10:00:00 entrou na sala\n10:00:05 tela no ar\n").unwrap();
         let q = quedas(&p, 1010).expect("caiu");
+        assert!(q.desde == 0 || q.desde < agora() + 1, "{q:?}");
         assert!(q.na_sala && q.relato.starts_with("Go Live Rust 1\n") && q.relato.ends_with("tela no ar"), "{q:?}");
         assert_eq!(quedas(&p, 1010), None, "só uma vez");
         fs::write(p.join("3-1.txt"), "ligado 1000\nGo Live Rust 1\n10:00:00 entrou na sala\n").unwrap();
