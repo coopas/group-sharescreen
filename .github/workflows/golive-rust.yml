@@ -50,7 +50,7 @@ jobs:
       - name: Compilar
         run: cargo build --release --locked -p golive-rust -p golive-captcha
       - name: Testes
-        run: cargo test --release --locked -p motor -p golive-rust -p golive-captcha --lib --bins
+        run: cargo test --release --locked -p motor -p golive-rust -p golive-captcha --lib --bin golive-rust --bin golive-captcha
         env:
           GOLIVE_MUDO: 1
       - name: Achar o teste
