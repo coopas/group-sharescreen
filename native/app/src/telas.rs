@@ -19,7 +19,7 @@ use gpui::{
     img, point, prelude::FluentBuilder, px, relative, svg,
 };
 use motor::{links, proto::Pessoa, saude::{Lado, Saude}};
-use std::{cell::Cell, collections::HashSet, rc::Rc, sync::Arc};
+use std::{cell::Cell, rc::Rc, sync::Arc};
 
 const LATERAL: f32 = 248.;
 /// Só com os ícones.
@@ -31,12 +31,17 @@ pub type Cx<'a> = Context<'a, Janela>;
 /// Um ícone de aviso que se vê sobre qualquer etiqueta escura.
 const MUDO_NO_VIDEO: Hsla = Hsla { h: 0.02, s: 1., l: 0.75, a: 1. };
 
-fn suave(t: f32) -> f32 {
+pub fn suave(t: f32) -> f32 {
     1. - (1. - t).powi(5)
 }
 
+/// O desenho de um tema com código entra no lugar do de fábrica.
 pub fn icone(nome: &'static str, cor: Hsla) -> gpui::Svg {
-    svg().path(nome).size(px(19.)).flex_none().text_color(cor)
+    let s = match crate::roteiro::icone(nome) {
+        Some(b) => svg().data(&b),
+        None => svg().path(nome),
+    };
+    s.size(px(19.)).flex_none().text_color(cor)
 }
 
 /// O nome de um botão que só mostra o ícone.
@@ -152,19 +157,26 @@ fn chave(id: &'static str, ligada: bool, c: &Cores) -> Stateful<Div> {
 }
 
 fn retrato(nome: &str, lado: f32, c: &Cores) -> Div {
+    rosto_com(None, nome, lado, canto(lado * 0.33), c)
+}
+
+fn bicho_em(nome: &str, lado: f32, raio: Pixels, c: &Cores) -> Div {
     div()
         .size(px(lado))
         .flex_none()
         .p(px(lado * 0.07))
-        .rounded(canto(lado * 0.33))
+        .rounded(raio)
         .bg([c.destaque_leve, c.mata.opacity(0.26), c.noite.opacity(0.24)][fundo(nome)])
         .child(img(bicho(nome)).size_full().object_fit(ObjectFit::Contain))
 }
 
 /// A foto da pessoa; sem ela, o bicho do nome.
 fn rosto(foto: Option<Arc<RenderImage>>, nome: &str, lado: f32, c: &Cores) -> Div {
-    let Some(f) = foto else { return retrato(nome, lado, c) };
-    let raio = canto(lado * 0.33);
+    rosto_com(foto, nome, lado, canto(lado * 0.33), c)
+}
+
+pub fn rosto_com(foto: Option<Arc<RenderImage>>, nome: &str, lado: f32, raio: Pixels, c: &Cores) -> Div {
+    let Some(f) = foto else { return bicho_em(nome, lado, raio, c) };
     div()
         .size(px(lado))
         .flex_none()
@@ -217,7 +229,7 @@ pub fn caixa(campo: &Entity<Campo>, c: &Cores) -> Div {
         .child(div().flex_1().min_w_0().child(campo.clone()))
 }
 
-fn ha_quanto(quando: u64) -> String {
+pub fn ha_quanto(quando: u64) -> String {
     match agora().saturating_sub(quando) {
         0..=119 => "Agora há pouco".into(),
         s @ 120..=3599 => format!("Há {} min", s / 60),
@@ -230,6 +242,10 @@ fn ha_quanto(quando: u64) -> String {
     }
 }
 
+fn parece_sala(busca: &str) -> bool {
+    busca.contains(['/', '.']) || busca.starts_with("priv-")
+}
+
 fn contar(n: usize, um: &str, muitos: &str) -> String {
     if n == 1 { format!("1 {um}") } else { format!("{n} {muitos}") }
 }
@@ -239,38 +255,25 @@ impl Render for Janela {
         let c = self.cores;
         let sem_moldura = matches!(window.window_decorations(), Decorations::Client { .. });
         let em_sala = self.pagina == Pagina::Chamada && self.ch.is_some();
-        if !em_sala {
-            self.a_vista(HashSet::new(), cx);
-        }
-        let dentro: AnyElement = match self.pagina {
-            Pagina::Chamada if em_sala => self.chamada(window, cx),
-            Pagina::Ajustes if self.editor.is_some() => self.editor_de_tema(cx),
-            Pagina::Ajustes => self.ajustes(cx),
-            _ => self.inicio(cx),
-        };
+        self.mostrando.clear();
+        self.olhar_para_o_tema(sem_moldura, window, cx);
         let cheia = self.cheia && em_sala;
-        let pagina = self.pagina as usize;
-        let corpo = div()
-            .size_full()
-            .flex()
-            .gap(px(12.))
-            .when(!cheia, |d| d.px(px(16.)).pb(px(68.)).pt(px(if sem_moldura { 0. } else { 16. })))
-            .when(!cheia, |d| d.child(self.lateral(cx)))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .overflow_hidden()
-                    .when(!cheia, |d| d.rounded(canto(22.)).bg(degrade(estilo(|e| e.angulo_folha), c.folha)).shadow(sombra(&c)))
-                    .child(
-                        div().size_full().relative().child(dentro).with_animation(
-                            ("pagina", pagina),
-                            Animation::new(dura(240)).with_easing(suave),
-                            |d, t| d.opacity(t).left(px((1. - t) * 22.)),
-                        ),
-                    ),
-            );
+        // Em tela cheia só o vídeo importa: o tema fica de fora.
+        let fundo_do_tema = if cheia { None } else { self.parte("fundo", None, window, cx) };
+        let moldura = (sem_moldura && !cheia)
+            .then(|| self.parte("moldura", None, window, cx).unwrap_or_else(|| self.moldura().into_any_element()));
+        let tudo = if cheia { None } else { self.parte("tela", None, window, cx) };
+        let corpo = match tudo {
+            // O pé fica livre para a faixa do Go Live original.
+            Some(t) => div().size_full().pb(px(68.)).child(div().size_full().relative().overflow_hidden().child(t)),
+            None => self.corpo(sem_moldura, cheia, window, cx),
+        };
+        let mostrando = std::mem::take(&mut self.mostrando);
+        self.a_vista(mostrando, cx);
+        let recado = self.recado.clone().map(|r| match self.parte("recado", None, window, cx) {
+            Some(e) => div().absolute().left_0().right_0().top(px(28.)).flex().justify_center().child(e).into_any_element(),
+            None => recado(r, &c).into_any_element(),
+        });
         div()
             .id("janela")
             .size_full()
@@ -297,16 +300,123 @@ impl Render for Janela {
                             .opacity(estilo(|e| e.imagem_opacidade))
                             .child(img(i).size_full().object_fit(ObjectFit::Cover))
                     }))
-                    .when(sem_moldura && !cheia, |d| d.child(self.moldura()))
+                    .children(fundo_do_tema.map(|f| div().absolute().inset_0().overflow_hidden().child(f)))
+                    .children(moldura)
+                    .children(self.faixa_do_erro(cx))
                     .child(div().flex_1().min_h_0().child(corpo))
                     .children(self.cartao_do_parceiro(cx))
-                    .children(self.recado.clone().map(|r| recado(r, &c)))
+                    .children(recado)
                     .children(self.dialogo(window, cx))
                     .children(self.pausa(window, cx)),
             )
             // Por último: nada fica na frente dela.
             .child(marca(cx))
             .when(sem_moldura && !cheia && !window.is_maximized(), |d| d.children(bordas()))
+    }
+}
+
+impl Janela {
+    /// A barra lateral e a página, do jeito do app.
+    fn corpo(&mut self, sem_moldura: bool, cheia: bool, window: &mut Window, cx: &mut Cx) -> Div {
+        let c = self.cores;
+        let (nome, pagina) = match self.pagina {
+            Pagina::Chamada if self.ch.is_some() => ("chamada", 2usize),
+            Pagina::Ajustes => ("ajustes", 1),
+            _ => ("inicio", 0),
+        };
+        let lateral = (!cheia).then(|| match self.parte("lateral", None, window, cx) {
+            Some(l) => l,
+            None => self.lateral(cx).into_any_element(),
+        });
+        let dentro = match self.parte(nome, None, window, cx) {
+            Some(d) if !cheia => d,
+            _ => self.pagina_do_app(nome, window, cx),
+        };
+        div()
+            .size_full()
+            .flex()
+            .gap(px(12.))
+            .when(!cheia, |d| d.px(px(16.)).pb(px(68.)).pt(px(if sem_moldura { 0. } else { 16. })))
+            .children(lateral)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .overflow_hidden()
+                    .when(!cheia, |d| d.rounded(canto(22.)).bg(degrade(estilo(|e| e.angulo_folha), c.folha)).shadow(sombra(&c)))
+                    .child(
+                        div().size_full().relative().child(dentro).with_animation(
+                            ("pagina", pagina),
+                            Animation::new(dura(240)).with_easing(suave),
+                            |d, t| d.opacity(t).left(px((1. - t) * 22.)),
+                        ),
+                    ),
+            )
+    }
+
+    fn pagina_do_app(&mut self, nome: &str, window: &mut Window, cx: &mut Cx) -> AnyElement {
+        match nome {
+            "chamada" => self.chamada(window, cx),
+            "ajustes" if self.editor.is_some() => self.editor_de_tema(cx),
+            "ajustes" => self.ajustes(cx),
+            _ => self.inicio(cx),
+        }
+    }
+
+    /// Um pedaço do app para o código de um tema colocar onde quiser.
+    pub fn peca_do_app(&mut self, nome: &str, em_sala: bool, window: &mut Window, cx: &mut Cx) -> Option<AnyElement> {
+        let c = self.cores;
+        let busca = self.campos.busca.read(cx).texto();
+        let parece = parece_sala(&busca);
+        let cheia = |d: Div| d.size_full().into_any_element();
+        Some(match nome {
+            "moldura" => self.moldura().into_any_element(),
+            "lateral" => self.lateral(cx).into_any_element(),
+            "inicio" | "ajustes" => self.pagina_do_app(nome, window, cx),
+            "entrada" => self.cartao_de_entrada(&busca, parece, cx).into_any_element(),
+            "salas" => cheia(coluna().child(self.lista_de_salas(&busca, parece, cx))),
+            "ultimas" => self.coluna_do_inicio(cx).into_any_element(),
+            "pessoa" => self.cartao_da_pessoa(cx).into_any_element(),
+            "versao" => self.cartao_da_versao(cx)?.into_any_element(),
+            "recado" => recado(self.recado.clone()?, &c).into_any_element(),
+            _ if !em_sala => return None,
+            "chamada" => self.chamada(window, cx),
+            "topo" => self.topo(cx).into_any_element(),
+            "palco" => self.palco(window, cx),
+            "controles" => self.controles(&c, self.ha_imagem(), cx).into_any_element(),
+            "conversa" => self.conversa(cx).into_any_element(),
+            "fechadas" => self.fechadas(cx)?.into_any_element(),
+            "ouvintes" => {
+                let nome = self.nome();
+                let l = lugares(self.ch.as_ref()?, &nome, self.g.previa).into_iter().filter(|l| !l.imagem()).collect();
+                self.faixa(l, cx).into_any_element()
+            }
+            _ => return None,
+        })
+    }
+
+    /// O código do tema errou: diz onde, e dá a saída.
+    fn faixa_do_erro(&self, cx: &mut Cx) -> Option<impl IntoElement + use<>> {
+        let c = self.cores;
+        let e = self.erro_do_tema()?;
+        Some(
+            linha()
+                .flex_none()
+                .mx(px(16.))
+                .my(px(8.))
+                .px(px(14.))
+                .py(px(8.))
+                .gap(px(10.))
+                .rounded(canto(12.))
+                .bg(c.folha[0].alpha(1.))
+                .border_1()
+                .border_color(c.perigo)
+                .text_color(c.tinta)
+                .child(div().flex_1().min_w_0().truncate().child(format!("O código do tema tem um erro: {e}")))
+                .child(botao("tema-erro", "Copiar erros", false, &c).h(px(32.)).on_click(cx.listener(|j, _, _, cx| j.copiar_erros_do_tema(cx))))
+                .child(botao("tema-volta", "Tirar o tema", false, &c).h(px(32.)).on_click(cx.listener(|j, _, _, cx| j.tema_padrao(cx)))),
+        )
     }
 }
 
@@ -564,11 +674,10 @@ impl Janela {
     fn cartao_da_versao(&self, cx: &mut Cx) -> Option<impl IntoElement + use<>> {
         let c = self.cores;
         let (v, acao) = match &self.versao {
-            Versao::Pronta(v) => (v, "Reiniciar agora"),
+            Versao::Pronta(v) => (v, self.acao_de_atualizar()),
             Versao::AMao(v) => (v, "Baixar"),
             _ => return None,
         };
-        let a_mao = matches!(self.versao, Versao::AMao(_));
         let curta = self.g.lateral_curta;
         let nome = format!("Versão {v}");
         Some(
@@ -592,9 +701,7 @@ impl Janela {
                             .child(div().text_size(letra(12.)).text_color(c.destaque_texto).child(acao)),
                     )
                 })
-                .on_click(cx.listener(move |j, _, _, cx| {
-                    if a_mao { crate::pacote::abrir(motor::atualiza::PAGINA, cx) } else { j.reiniciar(cx) }
-                })),
+                .on_click(cx.listener(|j, _, _, cx| j.atualizar_agora(cx))),
         )
     }
 
@@ -631,7 +738,7 @@ impl Janela {
             .on_click(cx.listener(move |j, _, _, cx| j.entrar_ou_voltar(s2.clone(), cx)))
     }
 
-    fn entrar_ou_voltar(&mut self, sala: String, cx: &mut Cx) {
+    pub fn entrar_ou_voltar(&mut self, sala: String, cx: &mut Cx) {
         if self.ch.as_ref().is_some_and(|c| c.sala == sala) {
             return self.ir(Pagina::Chamada, cx);
         }
@@ -692,7 +799,7 @@ impl Janela {
 
     fn inicio(&self, cx: &mut Cx) -> AnyElement {
         let busca = self.campos.busca.read(cx).texto();
-        let parece_sala = busca.contains(['/', '.']) || busca.starts_with("priv-");
+        let parece_sala = parece_sala(&busca);
         linha()
             .size_full()
             .items_start()
@@ -1163,14 +1270,13 @@ impl Janela {
                                     Versao::Atual => (String::new(), Some("Procurar versão nova")),
                                     Versao::Procurando => ("Procurando".into(), None),
                                     Versao::Baixando(v) => (format!("Baixando a versão {v}"), None),
-                                    Versao::Pronta(v) => (format!("Versão {v} pronta"), Some("Reiniciar agora")),
+                                    Versao::Pronta(v) => (format!("Versão {v} pronta"), Some(self.acao_de_atualizar())),
                                     Versao::AMao(v) => (format!("Saiu a versão {v}"), Some("Baixar")),
                                     Versao::Falhou => ("Não consegui procurar agora".into(), Some("Tentar de novo")),
                                 };
                                 d.child(div().text_color(c.fraca).child(texto)).children(botao_.map(|b| {
                                     botao("versao", b, false, &c).on_click(cx.listener(|j, _, _, cx| match j.versao {
-                                        Versao::Pronta(_) => j.reiniciar(cx),
-                                        Versao::AMao(_) => crate::pacote::abrir(motor::atualiza::PAGINA, cx),
+                                        Versao::Pronta(_) | Versao::AMao(_) => j.atualizar_agora(cx),
                                         _ => j.procurar_versao(cx),
                                     }))
                                 }))
@@ -1267,18 +1373,18 @@ pub fn amostra(p: &Cores, aqui: bool, c: &Cores) -> Div {
 
 /// Um lugar na sala: a tela ou a câmera de alguém, ou a própria pessoa.
 #[derive(Clone)]
-struct Lugar {
-    id: String,
-    canal: &'static str,
-    nome: String,
+pub struct Lugar {
+    pub id: String,
+    pub canal: &'static str,
+    pub nome: String,
     foto: Option<String>,
-    mic: bool,
-    fala: bool,
-    eu: bool,
+    pub mic: bool,
+    pub fala: bool,
+    pub eu: bool,
 }
 
 impl Lugar {
-    fn imagem(&self) -> bool {
+    pub fn imagem(&self) -> bool {
         self.canal != "mic"
     }
 
@@ -1288,7 +1394,7 @@ impl Lugar {
     }
 
     /// De qual canal vem o som deste quadro. Câmera extra não tem som.
-    fn som(&self) -> Option<&'static str> {
+    pub fn som(&self) -> Option<&'static str> {
         match self.canal {
             "mic" | "camera" => Some("mic"),
             c if c.starts_with("camera") => None,
@@ -1296,7 +1402,7 @@ impl Lugar {
         }
     }
 
-    fn rotulo(&self) -> String {
+    pub fn rotulo(&self) -> String {
         if self.eu {
             return if self.canal == "screen" { "Sua tela" } else { "Você" }.into();
         }
@@ -1308,7 +1414,7 @@ impl Lugar {
 }
 
 /// "Tela 2", "Câmera 3", "Arquivo". Vazio para a própria pessoa.
-fn nome_do_canal(canal: &str) -> Option<String> {
+pub fn nome_do_canal(canal: &str) -> Option<String> {
     let n = canal.trim_start_matches(|c: char| c.is_ascii_alphabetic());
     let nome = match canal.trim_end_matches(|c: char| c.is_ascii_digit()) {
         "screen" => "Tela",
@@ -1328,7 +1434,7 @@ fn colunas_para(n: usize, largura: f32, altura: f32) -> usize {
     (1..=n.clamp(1, 6)).max_by(|a, b| lado(*a).total_cmp(&lado(*b)).then(b.cmp(a))).unwrap_or(1)
 }
 
-fn lugares(ch: &Chamada, eu: &str, previa: bool) -> Vec<Lugar> {
+pub fn lugares(ch: &Chamada, eu: &str, previa: bool) -> Vec<Lugar> {
     let mut l = vec![];
     let de = |p: &Pessoa, canal| Lugar {
         id: p.id.clone(),
@@ -1357,47 +1463,71 @@ fn lugares(ch: &Chamada, eu: &str, previa: bool) -> Vec<Lugar> {
     l
 }
 
+/// O quadro em destaque: o que a pessoa escolheu ou a primeira tela de alguém.
+pub fn grande(ch: &Chamada, todos: &[Lugar]) -> Option<usize> {
+    let escolhido = ch.foco.as_ref().and_then(|(id, canal)| todos.iter().position(|l| l.id == *id && l.canal == *canal));
+    let tela = || todos.iter().position(|l| l.imagem() && !l.rosto() && (!l.eu || ch.pessoas.is_empty())).filter(|_| !ch.grade);
+    escolhido.or_else(tela)
+}
+
 impl Janela {
+    fn ha_imagem(&self) -> bool {
+        self.ch.as_ref().is_some_and(|ch| lugares(ch, "", self.g.previa).iter().any(Lugar::imagem))
+    }
+
+    /// Os quadros e, à parte, quem ficou de fora deles.
+    fn separar(&self) -> (Vec<Lugar>, Vec<Lugar>) {
+        let nome = self.nome();
+        let Some(ch) = &self.ch else { return (vec![], vec![]) };
+        let mut todos = lugares(ch, &nome, self.g.previa);
+        let so = self.g.so_transmissoes && todos.iter().any(Lugar::imagem);
+        let ouvintes = if so { todos.extract_if(.., |l| !l.imagem()).collect() } else { vec![] };
+        (todos, ouvintes)
+    }
+
+    fn palco(&mut self, window: &mut Window, cx: &mut Cx) -> AnyElement {
+        let (todos, _) = self.separar();
+        let Some(ch) = &self.ch else { return div().into_any_element() };
+        if ch.eu.is_empty() {
+            return self.entrando(cx).into_any_element();
+        }
+        match grande(ch, &todos) {
+            Some(g) => self.com_foco(todos, g, window, cx),
+            None => self.em_grade(todos, window, cx),
+        }
+    }
+
+    pub fn trocar_grade(&mut self, cx: &mut Cx) {
+        if let Some(ch) = &mut self.ch {
+            ch.grade = !ch.grade;
+            ch.foco = None;
+        }
+        cx.notify();
+    }
+
     fn chamada(&mut self, window: &mut Window, cx: &mut Cx) -> AnyElement {
         let c = self.cores;
-        let nome = self.nome();
-        let Some(ch) = &self.ch else { return div().into_any_element() };
-        let entrou = !ch.eu.is_empty();
-        let mut todos = lugares(ch, &nome, self.g.previa);
-        let ha_imagem = todos.iter().any(Lugar::imagem);
-        let ouvintes: Vec<Lugar> = if self.g.so_transmissoes && ha_imagem {
-            todos.extract_if(.., |l| !l.imagem()).collect()
-        } else {
-            vec![]
-        };
-        let grande = ch
-            .foco
-            .as_ref()
-            .and_then(|(id, canal)| todos.iter().position(|l| l.id == *id && l.canal == *canal))
-            .or_else(|| todos.iter().position(|l| l.imagem() && !l.rosto() && (!l.eu || ch.pessoas.is_empty())).filter(|_| !ch.grade));
-        let visiveis: HashSet<_> = todos
-            .iter()
-            .enumerate()
-            .filter(|(i, l)| l.imagem() && (!self.cheia || grande.is_none_or(|g| g == *i)))
-            .map(|(_, l)| (l.id.clone(), l.canal))
-            .collect();
-        self.a_vista(visiveis, cx);
-        let palco = if !entrou {
-            self.entrando(cx).into_any_element()
-        } else if let Some(g) = grande {
-            self.com_foco(todos, g, window, cx)
-        } else {
-            self.em_grade(todos, window, cx)
-        };
+        if self.ch.is_none() {
+            return div().into_any_element();
+        }
+        let (_, ouvintes) = self.separar();
+        let palco = self.parte("palco", None, window, cx).filter(|_| !self.cheia).unwrap_or_else(|| self.palco(window, cx));
         if self.cheia {
             return div().size_full().bg(c.video).child(palco).into_any_element();
         }
-        let conversa = self.ch.as_ref().is_some_and(|c| c.conversa_aberta);
+        let aberta = self.ch.as_ref().is_some_and(|c| c.conversa_aberta);
+        let topo = self.parte("topo", None, window, cx).unwrap_or_else(|| self.topo(cx).into_any_element());
+        let conversa = aberta
+            .then(|| self.parte("conversa", None, window, cx).unwrap_or_else(|| self.conversa(cx).into_any_element()));
+        let ha_imagem = self.ha_imagem();
+        let controles = self
+            .parte("controles", None, window, cx)
+            .unwrap_or_else(|| self.controles(&c, ha_imagem, cx).into_any_element());
         coluna()
             .size_full()
             .p(px(18.))
             .gap(px(12.))
-            .child(self.topo(cx))
+            .child(topo)
             .child(
                 linha()
                     .flex_1()
@@ -1405,11 +1535,11 @@ impl Janela {
                     .gap(px(12.))
                     .items_start()
                     .child(div().flex_1().min_w_0().h_full().child(palco))
-                    .when(conversa, |d| d.child(self.conversa(cx))),
+                    .children(conversa),
             )
             .when(!ouvintes.is_empty(), |d| d.child(self.faixa(ouvintes, cx)))
             .children(self.fechadas(cx))
-            .child(self.controles(&c, ha_imagem, cx))
+            .child(controles)
             .into_any_element()
     }
 
@@ -1547,17 +1677,17 @@ impl Janela {
             .child(botao("desistir", "Cancelar", false, &c).on_click(cx.listener(|j, _, _, cx| j.sair(cx))))
     }
 
-    fn com_foco(&self, todos: Vec<Lugar>, g: usize, window: &mut Window, cx: &mut Cx) -> AnyElement {
+    fn com_foco(&mut self, todos: Vec<Lugar>, g: usize, window: &mut Window, cx: &mut Cx) -> AnyElement {
         let grande = todos[g].clone();
         if self.cheia {
-            return self.quadro(grande, true, window, cx).into_any_element();
+            return self.quadro_ou_do_tema(grande, true, window, cx);
         }
         let outros: Vec<_> = todos.into_iter().enumerate().filter(|(i, _)| *i != g).map(|(_, l)| l).collect();
         linha()
             .size_full()
             .gap(px(10.))
             .items_start()
-            .child(div().flex_1().min_w_0().h_full().child(self.quadro(grande, true, window, cx)))
+            .child(div().flex_1().min_w_0().h_full().child(self.quadro_ou_do_tema(grande, true, window, cx)))
             .child(
                 coluna()
                     .id("fila")
@@ -1567,13 +1697,13 @@ impl Janela {
                     .gap(px(10.))
                     .overflow_y_scroll()
                     .children(outros.into_iter().map(|l| {
-                        div().h(px(127.)).w_full().flex_none().child(self.quadro(l, false, window, cx))
+                        div().h(px(127.)).w_full().flex_none().child(self.quadro_ou_do_tema(l, false, window, cx))
                     })),
             )
             .into_any_element()
     }
 
-    fn em_grade(&self, todos: Vec<Lugar>, window: &mut Window, cx: &mut Cx) -> AnyElement {
+    fn em_grade(&mut self, todos: Vec<Lugar>, window: &mut Window, cx: &mut Cx) -> AnyElement {
         let n = todos.len();
         if n == 1 && !todos[0].imagem() {
             return self.sozinho(cx).into_any_element();
@@ -1593,7 +1723,7 @@ impl Janela {
             .children(linhas.into_iter().map(|l| {
                 let sobra = (colunas - l.len()) as f32 / colunas as f32 / 2.;
                 linha().flex_1().min_h(px(140.)).w_full().px(relative(sobra)).gap(px(10.)).children(
-                    l.into_iter().map(|x| div().flex_1().min_w_0().h_full().child(self.quadro(x, false, window, cx))),
+                    l.into_iter().map(|x| div().flex_1().min_w_0().h_full().child(self.quadro_ou_do_tema(x, false, window, cx))),
                 )
             }))
             .into_any_element()
@@ -1630,10 +1760,47 @@ impl Janela {
             )
     }
 
-    fn quadro(&self, l: Lugar, grande: bool, window: &mut Window, cx: &mut Cx) -> impl IntoElement {
+    /// A imagem de alguém, sem nada em cima.
+    pub fn so_a_imagem(&mut self, l: &Lugar, window: &mut Window, cx: &mut Cx) -> Vec<AnyElement> {
+        if !l.imagem() {
+            return vec![];
+        }
+        self.mostrando.insert((l.id.clone(), l.canal));
+        self.imagem_de_alguem(l, window, cx)
+    }
+
+    fn imagem_de_alguem(&self, l: &Lugar, window: &mut Window, cx: &mut Cx) -> Vec<AnyElement> {
+        let c = self.cores;
+        let video = self.videos.get(&(l.id.clone(), l.canal.to_owned())).cloned();
+        let (quem, canal, v, pede) = (l.id.clone(), l.canal, video.clone(), self.canal());
+        // Quem envia recebe o tamanho deste quadro: não chega imagem maior do que se vê.
+        let mede = canvas(
+            move |b, window, cx: &mut App| {
+                let e = window.scale_factor();
+                let m: (f32, f32) = ((b.size.width * e).into(), (b.size.height * e).into());
+                let m = (m.0 as u32, m.1 as u32);
+                let muda = match &v {
+                    Some(v) => v.update(cx, |v, _| std::mem::replace(&mut v.medida, m) != m),
+                    None => true,
+                };
+                if muda {
+                    let _ = pede.send(Pedido::Cabe { id: quem.clone(), canal, largura: m.0, altura: m.1 });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
+        let imagem = match video {
+            Some(v) => img_do_video(&v, window, cx),
+            None => div().text_color(c.texto_video.opacity(0.75)).child("A imagem está chegando").into_any_element(),
+        };
+        vec![imagem, mede.into_any_element()]
+    }
+
+    pub fn quadro(&self, l: Lugar, grande: bool, window: &mut Window, cx: &mut Cx) -> impl IntoElement {
         let c = self.cores;
         let ch = self.ch.as_ref().expect("em chamada");
-        let video = self.videos.get(&(l.id.clone(), l.canal.to_owned())).cloned();
         let tom = [c.destaque, c.mata, c.noite][fundo(&l.nome)];
         let atras = if l.imagem() { c.video } else { tom.opacity(0.22) };
         let rotulo = l.rotulo();
@@ -1643,7 +1810,6 @@ impl Janela {
         let (id, canal, id2) = (l.id.clone(), l.canal, l.id.clone());
         let chave = SharedString::from(format!("q-{}-{}", l.id, l.canal));
         let (id5, grupo) = (l.id.clone(), chave.clone());
-        let pede = self.canal();
         div()
             .id(chave.clone())
             .group(chave.clone())
@@ -1656,38 +1822,8 @@ impl Janela {
             .items_center()
             .justify_center()
             .when(l.imagem(), |d| {
-                let (quem, v) = (l.id.clone(), video.clone());
                 d.cursor_pointer()
-                    .children(video.clone().map(|v| img_do_video(&v, window, cx)))
-                    .when(video.is_none(), |d| {
-                        d.child(div().text_color(c.texto_video.opacity(0.75)).child("A imagem está chegando"))
-                    })
-                    // Quem envia recebe o tamanho deste quadro: não chega imagem maior do que se vê.
-                    .child(
-                        canvas(
-                            move |b, window, cx: &mut App| {
-                                let e = window.scale_factor();
-                                let m = ((b.size.width * e).into(), (b.size.height * e).into());
-                                let m: (f32, f32) = m;
-                                let m = (m.0 as u32, m.1 as u32);
-                                let muda = match &v {
-                                    Some(v) => v.update(cx, |v, _| std::mem::replace(&mut v.medida, m) != m),
-                                    None => true,
-                                };
-                                if muda {
-                                    let _ = pede.send(Pedido::Cabe {
-                                        id: quem.clone(),
-                                        canal,
-                                        largura: m.0,
-                                        altura: m.1,
-                                    });
-                                }
-                            },
-                            |_, _, _, _| {},
-                        )
-                        .absolute()
-                        .size_full(),
-                    )
+                    .children(self.imagem_de_alguem(&l, window, cx))
                     .on_click(cx.listener(move |j, e: &ClickEvent, w, cx| {
                         if e.click_count() == 2 {
                             if !j.cheia {
@@ -1892,13 +2028,7 @@ impl Janela {
                 )
             })
             .child(b("b-org", "grade", if ch.grade { "Destacar" } else { "Grade" }, c.suave).on_click(cx.listener(
-                |j, _, _, cx| {
-                    if let Some(ch) = &mut j.ch {
-                        ch.grade = !ch.grade;
-                        ch.foco = None;
-                    }
-                    cx.notify();
-                },
+                |j, _, _, cx| j.trocar_grade(cx),
             )))
             .when(ha_imagem || self.g.so_transmissoes, |d| {
                 let so = self.g.so_transmissoes;
@@ -2245,7 +2375,10 @@ impl Janela {
                 (
                     "d-apagar-tema",
                     base("Apagar este tema?")
-                        .child(texto(&format!("“{nome}” sai deste computador e não dá para trazer de volta.")))
+                        .child(texto(&format!(
+                            "“{nome}” sai deste computador{} e não dá para trazer de volta.",
+                            if temas::pasta_de(&self.pasta, &id).is_some() { ", com a pasta inteira dele," } else { "" }
+                        )))
                         .child(pe().child(cancela(cx)).child(
                             botao("ok-apagar-tema", "Apagar", true, &c)
                                 .on_click(cx.listener(move |j, _, _, cx| j.apagar_tema(&id, cx))),

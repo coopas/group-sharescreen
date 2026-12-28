@@ -196,6 +196,8 @@ struct Ramo {
     saida: gst::Pad,
     /// Tamanho da fonte quando o ramo nasceu.
     fonte: (u32, u32),
+    /// O último valor dado ao codificador.
+    kbps: u32,
 }
 
 struct Degrau {
@@ -446,9 +448,15 @@ impl Codificador {
         let g = &mut self.0.degraus.trancar()[nivel];
         let mudou = std::mem::replace(&mut g.kbps, v) != v;
         // Nesta placa, até repetir o valor custa um quadro inteiro.
-        if let Some(r) = g.ramo.as_ref().filter(|_| g.aquecido && mudou) {
+        if let Some(r) = g.ramo.as_mut().filter(|_| g.aquecido && mudou) {
             self.0.bits(&r.enc, v);
+            r.kbps = v;
         }
+    }
+
+    /// O que o codificador deste nível tem mesmo aplicado, se ele existe.
+    pub fn kbps_aplicado(&self, nivel: usize) -> Option<u32> {
+        self.0.degraus.trancar()[nivel].ramo.as_ref().map(|r| r.kbps)
     }
 
     /// Bits em uso neste nível.
@@ -543,6 +551,7 @@ impl Dentro {
             enc,
             saida,
             fonte,
+            kbps,
         })
     }
 
@@ -662,9 +671,11 @@ fn aquecer(d: Weak<Dentro>, nivel: usize, vez: u64) {
         std::thread::sleep(SUBIR_EM);
         let Some(d) = d.upgrade() else { return };
         let g = &mut d.degraus.trancar()[nivel];
-        if let Some(r) = g.ramo.as_ref().filter(|_| g.vez == vez) {
-            if g.kbps > KBPS_INICIAL {
+        if let Some(r) = g.ramo.as_mut().filter(|_| g.vez == vez) {
+            // Enquanto aquecia, o valor pode ter subido ou descido. Repetir o mesmo custaria um quadro inteiro.
+            if g.kbps != r.kbps {
                 d.bits(&r.enc, g.kbps);
+                r.kbps = g.kbps;
             }
             g.aquecido = true;
         }

@@ -273,6 +273,27 @@ fn repetir_os_mesmos_bits_nao_gera_quadro_inteiro() {
     }
 }
 
+/// O que mudou enquanto o codificador aquecia vale depois. Antes, 900 ficava só anotado e ele seguia em 1500.
+#[test]
+fn bits_pedidos_no_aquecimento_valem_depois() {
+    let _so_eu = PLACA.lock().unwrap_or_else(|e| e.into_inner());
+    gst::init().unwrap();
+    for (nasce, pede) in [(1500, 900), (600, 1200), (900, 900), (5000, 5000)] {
+        let hub = Hub::novo(1);
+        let c = Codificador::novo(Fonte::Teste, &[por_nome("720p30").unwrap()], hub.clone()).unwrap();
+        let _saida = hub.assinar(0);
+        c.kbps(0, nasce);
+        while c.codificados(0) == 0 {
+            c.ativar(0, true).unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        c.kbps(0, pede);
+        assert_eq!(c.kbps_aplicado(0), Some(nasce.min(1500)), "ainda aquecendo");
+        std::thread::sleep(Duration::from_secs(2));
+        assert_eq!(c.kbps_aplicado(0), Some(pede), "{nasce} e depois {pede}");
+    }
+}
+
 /// Quem mostra a tela vê o que está indo, no tamanho do quadro, sem gastar com o que não aparece.
 #[test]
 fn previa_segue_o_quadro_e_para_fora_da_vista() {

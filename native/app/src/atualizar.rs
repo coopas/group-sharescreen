@@ -1,5 +1,5 @@
 //! Mantém o app na última versão: procura sozinho, baixa fora de chamada e troca quando o app fecha ou quando a
-//! pessoa toca em "Reiniciar agora".
+//! pessoa toca em "Atualizar agora".
 
 use crate::janela::Janela;
 use gpui::{AppContext, AsyncApp, Context, WeakEntity};
@@ -24,7 +24,7 @@ pub enum Versao {
     Baixando(String),
     /// Baixada e conferida: entra quando o app fechar.
     Pronta(String),
-    /// Existe, mas quem troca é a pessoa: pacote do sistema ou troca que não deu certo.
+    /// Existe, mas quem troca é a pessoa: nem pelo botão deu certo.
     AMao(String),
     Falhou,
 }
@@ -51,8 +51,12 @@ fn pasta() -> PathBuf {
 pub fn ao_fechar() {
     let Some(p) = pronta().take() else { return };
     // Outra janela do app aberta ainda usa os arquivos daqui; ela troca quando fechar.
-    if motor::diario::sozinho() && atualiza::vale_tentar(&pasta(), &p.versao) {
-        match atualiza::aplicar(&p.jeito, &p.arquivo, p.depois) {
+    // Pedido no botão, vale tentar mesmo depois de a troca sozinha ter desistido.
+    let pediu = p.depois == Depois::Aberto;
+    let vai = motor::diario::sozinho() && (pediu || !p.jeito.com_senha());
+    let ja = if vai { atualiza::mais_uma(&pasta(), &p.versao) } else { 0 };
+    if vai && (pediu || !atualiza::cansou(ja)) {
+        match atualiza::aplicar(&p.jeito, &p.arquivo, p.depois, atualiza::cansou(ja)) {
             Ok(()) => return motor::anota!("trocando para a versão {}", p.versao),
             Err(e) => motor::anota!("não consegui trocar para a versão {}: {e:#}", p.versao),
         }
@@ -72,6 +76,11 @@ fn buscar(jeito: &Jeito) -> anyhow::Result<Option<Nova>> {
 }
 
 impl Janela {
+    /// O que o botão da versão pronta faz agora.
+    pub fn acao_de_atualizar(&self) -> &'static str {
+        if self.ch.is_some() { "Sair da chamada e atualizar" } else { "Atualizar agora" }
+    }
+
     pub fn acompanhar_versoes(&self, cx: &mut Context<Self>) {
         let Some(jeito) = self.jeito.clone() else { return };
         cx.spawn(async move |j: WeakEntity<Self>, cx: &mut AsyncApp| {
@@ -88,7 +97,7 @@ impl Janela {
                 }
                 // Só na bandeja e fora de chamada ninguém percebe a troca.
                 let _ = j.update(cx, |j, cx| {
-                    if quer && !j.aberta && j.ch.is_none() && matches!(j.versao, Versao::Pronta(_)) {
+                    if quer && !j.aberta && j.ch.is_none() && matches!(j.versao, Versao::Pronta(_)) && !jeito.com_senha() {
                         j.trocar_agora(Depois::Escondido, cx);
                     }
                 });
@@ -131,7 +140,7 @@ impl Janela {
             }
         };
         let versao = nova.versao.clone();
-        if jeito == Jeito::Sistema || !atualiza::ainda_vale(&pasta(), &versao) {
+        if jeito == Jeito::AMao || !atualiza::ainda_vale(&pasta(), &versao, &jeito) {
             return mostrar(Versao::AMao(versao), cx);
         }
         if !matches!(&antes, Versao::Pronta(v) if *v == versao) {
@@ -149,9 +158,19 @@ impl Janela {
         }
     }
 
+    /// Onde quer que esteja, o botão da versão nova passa por aqui.
+    pub fn atualizar_agora(&mut self, cx: &mut Context<Self>) {
+        match self.versao {
+            Versao::Pronta(_) => self.reiniciar(cx),
+            Versao::AMao(_) => crate::pacote::abrir(atualiza::PAGINA, cx),
+            _ => {}
+        }
+    }
+
+    /// Em chamada, sai dela antes: quem tocou no botão já decidiu, e o texto dele avisa.
     pub fn reiniciar(&mut self, cx: &mut Context<Self>) {
         if self.ch.is_some() {
-            return self.recado("Saia da chamada antes de reiniciar.", cx);
+            self.sair(cx);
         }
         self.trocar_agora(Depois::Aberto, cx);
     }

@@ -3,6 +3,7 @@
 use crate::{
     cores,
     janela::{Dialogo, Janela},
+    roteiro,
     telas::{Cx, amostra, botao, botao_icone, caixa, coluna, dica, icone, linha, regua, secao, titulo},
     temas::{self, CORES, Estilo, MEDIDAS, Tema, canto, letra},
 };
@@ -55,12 +56,18 @@ impl Janela {
         let base = self.pasta.clone();
         cx.spawn(async move |j: WeakEntity<Self>, cx: &mut AsyncApp| {
             let mut antes = temas::marca_da_pasta(&base);
+            let mut minuto = Duration::ZERO;
             loop {
                 cx.background_executor().timer(OLHAR).await;
                 match j.update(cx, |j, _| j.aberta) {
                     Ok(true) => {}
                     Ok(false) => continue,
                     Err(_) => return,
+                }
+                minuto += OLHAR;
+                if minuto >= crate::no_tema::MINUTO / 6 {
+                    minuto = Duration::ZERO;
+                    let _ = j.update(cx, |j, cx| j.virou_o_minuto(cx));
                 }
                 let b = base.clone();
                 let agora = cx.background_spawn(async move { temas::marca_da_pasta(&b) }).await;
@@ -72,6 +79,7 @@ impl Janela {
                     j.ler_temas();
                     // A imagem pode ter mudado com o mesmo nome.
                     j.imagem_de = None;
+                    j.do_tema.de = None;
                     j.pintar(cx);
                 });
                 if certo.is_err() {
@@ -83,6 +91,7 @@ impl Janela {
     }
 
     pub fn buscar_imagem_do_tema(&mut self, e: &Estilo, cx: &mut Context<Self>) {
+        let id = self.g.tema.clone().unwrap_or_default();
         let quer = e.imagem.clone().map(|n| (n, e.imagem_desfoque as u32));
         if quer == self.imagem_de {
             return;
@@ -101,7 +110,7 @@ impl Janela {
             if !matches!(j.update(cx, |j, _| j.imagem_de == quer), Ok(true)) {
                 return;
             }
-            let i = cx.background_spawn(async move { temas::imagem(&base, &nome, desfoque as f32) }).await;
+            let i = cx.background_spawn(async move { temas::imagem(&base, &id, &nome, desfoque as f32) }).await;
             let _ = j.update(cx, |j, cx| {
                 if j.imagem_de != quer {
                     return;
@@ -118,7 +127,7 @@ impl Janela {
 
     // --- o que cada botão faz ---
 
-    fn usar_tema(&mut self, id: Option<String>, cx: &mut Context<Self>) {
+    pub fn usar_tema(&mut self, id: Option<String>, cx: &mut Context<Self>) {
         self.g.tema = id;
         self.gravar();
         self.pintar(cx);
@@ -238,6 +247,15 @@ impl Janela {
     }
 
     fn copiar_tema(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(p) = temas::pasta_de(&self.pasta, id) {
+            return match roteiro::juntar(&p) {
+                Ok(t) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(t));
+                    self.recado("Tema copiado inteiro. Quem receber usa \"Colar tema\".", cx);
+                }
+                Err(e) => self.recado(format!("Não deu para copiar: {e:#}. Mande a pasta dele, em \"Abrir pasta\"."), cx),
+            };
+        }
         let Some((_, t)) = self.temas.iter().find(|(i, _)| i == id) else { return };
         let imagem = t.estilo.imagem.is_some();
         cx.write_to_clipboard(ClipboardItem::new_string(t.escrever()));
@@ -257,6 +275,25 @@ impl Janela {
             return self.recado("Copie o texto de um tema e toque aqui de novo.", cx);
         }
         let aviso = |titulo: &str, texto: String| Some(Dialogo::Aviso { titulo: titulo.into(), texto });
+        match roteiro::separar(&texto) {
+            Ok(l) if l.is_empty() => {}
+            Ok(l) => {
+                self.dialogo = match self.instalar_codigo(&l, cx) {
+                    Ok(nome) => aviso(
+                        &format!("\"{nome}\" em uso"),
+                        "Este tema tem código: ele decide onde fica cada coisa e o que está escrito em cada botão. Não abre arquivos nem usa \
+                         a internet, mas use só os de quem você confia. Ctrl+Shift+T tira o tema a qualquer momento."
+                            .into(),
+                    ),
+                    Err(e) => aviso("Não consegui usar esse tema", format!("{e:#}")),
+                };
+                return cx.notify();
+            }
+            Err(e) => {
+                self.dialogo = aviso("Não consegui usar esse tema", format!("{e:#}"));
+                return cx.notify();
+            }
+        }
         match Tema::ler(&texto) {
             Err(e) => self.dialogo = aviso("Não consegui usar esse tema", format!("{e:#}")),
             Ok((t, avisos)) => {
@@ -279,6 +316,53 @@ impl Janela {
             }
         }
         cx.notify();
+    }
+
+    /// Põe um tema com código em uma pasta nova e passa a usar.
+    fn instalar_codigo(&mut self, arquivos: &[(impl AsRef<str>, impl AsRef<[u8]>)], cx: &mut Context<Self>) -> anyhow::Result<String> {
+        let ficha = arquivos.iter().find(|(n, _)| n.as_ref() == roteiro::FICHA).map(|(_, b)| String::from_utf8_lossy(b.as_ref()));
+        let (t, _) = Tema::ler(&ficha.unwrap_or_default())?;
+        let p = temas::preparar(&self.pasta)?;
+        let nome = temas::apelido_livre(&self.pasta, &t.nome);
+        roteiro::gravar(&p.join(&nome), arquivos)?;
+        self.ler_temas();
+        self.usar_tema(Some(temas::id_da_pasta(&nome)), cx);
+        Ok(t.nome)
+    }
+
+    /// Um dos que vêm no app. O que já está na pasta não é copiado de novo: a pessoa pode ter mudado.
+    fn usar_pronto(&mut self, p: &'static roteiro::Pronto, cx: &mut Context<Self>) {
+        self.som(crate::sons::Som::Toque);
+        let nome = Tema::ler(p.texto(roteiro::FICHA)).map(|(t, _)| t.nome).unwrap_or_default();
+        if let Some((id, _)) = self.temas.iter().find(|(id, t)| t.nome == nome && temas::pasta_de(&self.pasta, id).is_some()) {
+            let id = id.clone();
+            return self.usar_tema(Some(id), cx);
+        }
+        match self.instalar_codigo(p.arquivos, cx) {
+            Ok(n) => self.recado(format!("\"{n}\" em uso. Ctrl+Shift+T volta ao normal."), cx),
+            Err(e) => self.recado(format!("Não consegui copiar o tema: {e:#}"), cx),
+        }
+    }
+
+    fn comecar_codigo(&mut self, cx: &mut Context<Self>) {
+        match self.instalar_codigo(roteiro::PRONTOS[0].arquivos, cx) {
+            Ok(_) => {
+                if let Some(p) = self.g.tema.as_ref().and_then(|id| temas::pasta_de(&self.pasta, id)) {
+                    crate::pacote::abrir_pasta(&p, cx);
+                }
+                self.recado("Modelo criado e em uso. Mude o arquivo tela.rhai e veja o app mudar.", cx);
+            }
+            Err(e) => self.recado(format!("Não consegui criar o tema: {e:#}"), cx),
+        }
+    }
+
+    fn copiar_guia_do_codigo(&mut self, cx: &mut Context<Self>) {
+        let pedido = "Crie um tema com código para o aplicativo Go Live Rust seguindo os dois guias abaixo. Antes, pergunte como eu \
+                      quero o app, se eu ainda não disse. Responda com todos os arquivos em um texto só, cada um começando com uma \
+                      linha \"=== nome ===\".\n\n";
+        let ficha = "\n\n---\n\nO formato do tema.json:\n\n";
+        cx.write_to_clipboard(ClipboardItem::new_string(format!("{pedido}{}{ficha}{}", temas::GUIA_CODIGO, temas::GUIA)));
+        self.recado("Guia copiado. Cole em uma IA, diga como quer o app e volte com a resposta em \"Colar tema\".", cx);
     }
 
     fn copiar_guia(&mut self, cx: &mut Context<Self>) {
@@ -397,6 +481,42 @@ impl Janela {
                     .child(
                         botao("tema-pasta", "Abrir pasta", false, &c)
                             .on_click(cx.listener(|j, _, _, cx| j.abrir_pasta_dos_temas(cx))),
+                    ),
+            )
+            .child(self.temas_com_codigo(cx))
+    }
+
+    fn temas_com_codigo(&self, cx: &mut Cx) -> impl IntoElement + use<> {
+        let c = self.cores;
+        let prontos = roteiro::PRONTOS[1..].iter().filter_map(|p| Some((p, Tema::ler(p.texto(roteiro::FICHA)).ok()?.0)));
+        let prontos: Vec<_> = prontos
+            .map(|(p, t)| {
+                coluna()
+                    .id(p.id)
+                    .w(px(136.))
+                    .gap(px(6.))
+                    .cursor_pointer()
+                    .child(amostra(&t.cores, false, &c))
+                    .child(div().text_center().truncate().text_size(letra(13.)).child(t.nome))
+                    .on_click(cx.listener(move |j, _, _, cx| j.usar_pronto(p, cx)))
+            })
+            .collect();
+        coluna()
+            .gap(px(10.))
+            .pt(px(10.))
+            .child(secao("Temas com código", &c))
+            .child(div().text_size(letra(13.)).text_color(c.fraca).child(
+                "Mudam tudo: onde fica cada coisa, os ícones, a interface inteira. Use um destes, mexa na cópia que fica na sua pasta, ou peça um a uma IA. Ctrl+Shift+T volta ao normal.",
+            ))
+            .child(linha().items_start().flex_wrap().gap(px(10.)).children(prontos))
+            .child(
+                linha()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .child(botao("codigo-novo", "Começar um tema", false, &c).on_click(cx.listener(|j, _, _, cx| j.comecar_codigo(cx))))
+                    .child(
+                        botao("codigo-guia", "Copiar guia do código para IA", false, &c)
+                            .on_click(cx.listener(|j, _, _, cx| j.copiar_guia_do_codigo(cx))),
                     ),
             )
     }

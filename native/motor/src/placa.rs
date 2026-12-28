@@ -8,7 +8,10 @@ use gstreamer as gst;
 use std::{
     path::PathBuf,
     process::{Command, Stdio},
-    sync::{Mutex, OnceLock},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
     time::{Duration, Instant},
 };
 
@@ -359,6 +362,14 @@ const LEITURAS: &[Leitura] = &[
         recurso: Some("memory:D3D11Memory"),
         descer: "! d3d11download ",
     },
+    // Em placa AMD: o redutor do driver (VideoProcessorBlt) derruba o app. A placa decodifica e o processador reduz.
+    #[cfg(windows)]
+    Leitura {
+        decodificador: "d3d11h264dec",
+        converter: "d3d11download ! videoconvertscale n-threads=2",
+        recurso: None,
+        descer: "",
+    },
     Leitura {
         decodificador: "avdec_h264",
         converter: "videoconvertscale",
@@ -373,9 +384,43 @@ const LEITURAS: &[Leitura] = &[
     },
 ];
 
+/// O driver de vídeo já derrubou o app: a placa não recebe mais nada.
+static SEM_PLACA: AtomicBool = AtomicBool::new(false);
+
+pub fn receber_sem_placa() {
+    SEM_PLACA.store(true, Relaxed);
+}
+
+/// O relato de uma queda que aconteceu dentro do caminho da placa de vídeo.
+pub fn foi_o_video(relato: &str) -> bool {
+    // Em ordem: AMD, NVIDIA, Intel e o próprio Direct3D do GStreamer.
+    const DRIVERS: [&str; 9] =
+        ["amdxx64", "atidxx64", "amdxc64", "nvwgf2um", "nvd3dum", "igd10", "igd11", "igc64", "gstd3d11"];
+    let r = relato.to_lowercase();
+    // Só com o GStreamer na pilha: a janela também usa o driver, e receber pelo processador não a ajudaria.
+    r.contains("queda") && r.contains("gst") && DRIVERS.iter().any(|d| r.contains(d))
+}
+
+const AMD: u32 = 0x1002;
+
+/// O fabricante da placa que decodifica no Windows.
+fn fabricante() -> u32 {
+    static F: OnceLock<u32> = OnceLock::new();
+    *F.get_or_init(|| {
+        let e = gst::ElementFactory::make("d3d11h264dec").build().ok();
+        e.filter(|e| e.find_property("vendor-id").is_some_and(|p| p.value_type() == u32::static_type()))
+            .map_or(0, |e| e.property("vendor-id"))
+    })
+}
+
+/// O redutor da placa só serve onde o driver o aguenta.
+fn serve(l: &Leitura, fabricante: impl Fn() -> u32) -> bool {
+    l.decodificador != "d3d11h264dec" || l.recurso.is_none() == (fabricante() == AMD)
+}
+
 /// O do processador, para quando o da placa quebra.
 pub fn leitura_reserva() -> &'static Leitura {
-    let da_placa = |l: &&Leitura| l.recurso.is_some() || l.decodificador.starts_with("va");
+    let da_placa = |l: &&Leitura| l.decodificador.starts_with("va") || l.decodificador.starts_with("d3d11");
     LEITURAS
         .iter()
         .filter(|l| !da_placa(l))
@@ -384,11 +429,14 @@ pub fn leitura_reserva() -> &'static Leitura {
 }
 
 pub fn leitura() -> &'static Leitura {
+    if SEM_PLACA.load(Relaxed) {
+        return leitura_reserva();
+    }
     let pedida = std::env::var("GOLIVE_DECODIFICADOR").ok();
     let mut ha = LEITURAS
         .iter()
         .filter(|l| pedida.as_deref().is_none_or(|q| q == l.decodificador));
-    ha.find(|l| gst::ElementFactory::find(l.decodificador).is_some())
+    ha.find(|l| gst::ElementFactory::find(l.decodificador).is_some() && serve(l, fabricante))
         .unwrap_or(&LEITURAS[LEITURAS.len() - 1])
 }
 
@@ -396,6 +444,39 @@ pub fn leitura() -> &'static Leitura {
 mod testes {
     use super::*;
     use crate::niveis::por_nome;
+
+    /// A queda de quem tem uma RX 7800 XT, como o diário a contou.
+    #[test]
+    fn placa_amd_nao_usa_o_redutor_do_driver() {
+        gst::init().unwrap();
+        let l = |recurso| Leitura { decodificador: "d3d11h264dec", converter: "", recurso, descer: "" };
+        let (na_placa, no_processador) = (l(Some("memory:D3D11Memory")), l(None));
+        assert!(!serve(&na_placa, || AMD) && serve(&no_processador, || AMD));
+        assert!(serve(&na_placa, || 0x10de) && !serve(&no_processador, || 0x10de));
+        assert!(serve(&LEITURAS[LEITURAS.len() - 1], || AMD));
+        assert!(foi_o_video("QUEDA 0xc0000005 em amdxx64.dll+0x1c11ef ()\n  d3d11.dll+0x167bc\n  gstd3d11.dll+0xe20f"));
+        assert!(!foi_o_video("QUEDA 0xc0000005 em amdxx64.dll+0x1 ()\n  golive-rust.exe+0x1"), "foi a janela");
+        assert!(!foi_o_video("PÂNICO em main (x): y"));
+        assert!(!leitura_reserva().decodificador.starts_with("d3d11"));
+    }
+
+    /// O caminho das placas AMD, sem o decodificador: a máquina que testa não tem placa.
+    #[cfg(windows)]
+    #[test]
+    fn a_imagem_desce_da_placa_e_e_reduzida_no_processador() {
+        gst::init().unwrap();
+        let amd = LEITURAS.iter().find(|l| l.decodificador == "d3d11h264dec" && l.recurso.is_none()).unwrap();
+        let p = gst::parse::launch(&format!(
+            "videotestsrc num-buffers=10 ! video/x-raw,format=NV12,width=1920,height=1080 ! d3d11upload name=imagem \
+             ! queue ! {} name=converte ! video/x-raw,format=BGRA,width=642,height=361 ! fakesink",
+            amd.converter
+        ))
+        .unwrap();
+        p.set_state(gst::State::Playing).unwrap();
+        let fim = p.bus().unwrap().timed_pop_filtered(gst::ClockTime::from_seconds(20), &[gst::MessageType::Eos, gst::MessageType::Error]);
+        let _ = p.set_state(gst::State::Null);
+        assert!(matches!(fim.unwrap().view(), gst::MessageView::Eos(_)));
+    }
 
     #[test]
     fn processador_so_vai_ate_720p30() {

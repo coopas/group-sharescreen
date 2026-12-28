@@ -24,4 +24,9 @@ O código usado é o publicado pelos próprios projetos, sem mudanças:
 O `gpui_renderer_d3d11` 0.3.0 (Windows, Apache-2.0) vai com uma mudança nossa: quando a placa de vídeo se perde, o
 desenho recomeça em vez de derrubar o app. O código está em `native/terceiros/gpui_renderer_d3d11`.
 
+## Fontes
+
+A Outfit e as fontes dos temas prontos (Rye, Crimson Text, Rajdhani e Placa Neon, que é a Orbitron com outro nome)
+seguem a SIL Open Font License 1.1. O texto dela vai na pasta `fontes` de cada tema.
+
 A receita completa dos pacotes está em `native/pacotes`, em https://github.com/coopas/group-sharescreen.

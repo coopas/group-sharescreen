@@ -8,7 +8,7 @@ use crate::{
     emissor::Emissor,
     encoder::{Codificador, CodificadorAudio, Fonte, FonteAudio, Previa},
     hub::Hub,
-    niveis::{Codec, Nivel, com_teto, escada, por_nome},
+    niveis::{Codec, Nivel, escada, por_nome},
     placa::placa,
     proto::{Midia, Papel, Tipo},
     rede::Rede,
@@ -68,7 +68,7 @@ pub struct Transmissao {
 impl Transmissao {
     pub fn abrir(s: Sessao, eventos: mpsc::Receiver<Evento>, o: Opcoes) -> Result<Self> {
         let escada = if o.fonte.is_some() {
-            com_teto(escada(placa()?.limitar(o.escolhido), o.texto), o.teto_kbps)
+            escada(placa()?.limitar(o.escolhido), o.texto)
         } else {
             vec![]
         };
@@ -98,6 +98,7 @@ impl Transmissao {
             hub_som: som.is_some().then_some(hub_som),
             _som: som.clone(),
             texto: o.texto,
+            teto_kbps: o.teto_kbps,
             codec: o.codec,
             bits: vec![],
             codificador: codificador.clone(),
@@ -252,6 +253,7 @@ struct Sala {
     hub_som: Option<Hub>,
     _som: Option<Arc<CodificadorAudio>>,
     texto: bool,
+    teto_kbps: Option<u32>,
     codec: Codec,
     bits: Vec<Bits>,
     codificador: Option<Arc<Codificador>>,
@@ -318,11 +320,11 @@ impl Sala {
     }
 
     fn chegou(&mut self, id: String) {
-        let (escada, texto, codec) = (&self.escada, self.texto, self.codec);
+        let (escada, texto, codec, maximo) = (&self.escada, self.texto, self.codec, self.teto_kbps);
         let parada = self.parados.trancar().contains(&id);
         self.pessoas.entry(id).or_insert_with(|| Quem {
             vez: if parada { Vez::Parada } else { Vez::Fila(Instant::now()) },
-            adaptacao: Adaptacao::nova(escada.clone(), texto, codec, Instant::now().into_std()),
+            adaptacao: Adaptacao::nova(escada.clone(), texto, codec, Instant::now().into_std()).com_maximo(maximo),
             pedido: escada
                 .first()
                 .copied()
@@ -454,19 +456,28 @@ impl Sala {
             .enumerate()
             .zip(self.codificador.iter().cycle())
         {
-            codificador.ativar(n, self.hub.pessoas(n) > 0)?;
+            let tem_gente = self.hub.pessoas(n) > 0;
+            codificador.ativar(n, tem_gente)?;
+            if !tem_gente {
+                // Quem vier depois não herda o valor de quem saiu.
+                self.bits[n] = Bits::novo(agora.into_std());
+                continue;
+            }
             let bandas: Vec<_> = self
                 .pessoas
                 .values()
-                .filter_map(|q| q.banda_em(n))
+                .filter_map(|q| q.banda_em(n).flatten())
                 .collect();
             let alvo = alvo_kbps(
                 *nivel,
                 self.codec,
+                self.teto_kbps,
                 n >= fundo(&self.escada, self.texto),
                 &bandas,
             );
-            if self.bits[n].seguir(alvo, agora.into_std()) {
+            if let Some(alvo) = alvo
+                && self.bits[n].seguir(alvo, agora.into_std())
+            {
                 codificador.kbps(n, alvo);
             }
         }

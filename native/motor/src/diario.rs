@@ -396,7 +396,12 @@ mod testes {
         assert!(!so_um(&p, 10), "a 20 está aberta");
         assert!(so_um(&p, 20), "a 10 já fechou");
         drop(outra);
-        assert!(so_um(&p, 10));
+        // Um processo que outro teste abra agora mesmo leva a trava junto até começar.
+        let fim = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !so_um(&p, 10) {
+            assert!(std::time::Instant::now() < fim);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         fs::remove_dir_all(p).unwrap();
     }
 

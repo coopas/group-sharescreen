@@ -213,6 +213,9 @@ pub struct Janela {
     /// Abrir a escolha da tela assim que entrar: veio do botão "Mostrar minha tela".
     mostrar_ao_entrar: bool,
     vistos: HashSet<(String, &'static str)>,
+    /// O que este desenho da janela está mostrando.
+    pub mostrando: HashSet<(String, &'static str)>,
+    pub do_tema: crate::no_tema::DoTema,
     pede: Sender<Pedido>,
     pub api: Api,
     pub pasta: PathBuf,
@@ -350,6 +353,8 @@ impl Janela {
             codificadores: vec![],
             mostrar_ao_entrar: false,
             vistos: HashSet::new(),
+            mostrando: HashSet::new(),
+            do_tema: Default::default(),
             pede: l.pede,
             api: l.api,
             pasta: l.pasta,
@@ -385,7 +390,21 @@ impl Janela {
         }
         motor::placa::preferir(j.g.codificador.clone());
         if let Some(q) = l.queda.filter(Queda::importa) {
+            let video = motor::placa::foi_o_video(&q.relato);
+            // Quem fecha o app à força também deixa a marca, e o tema não tem culpa disso.
+            let defeito = q.relato.contains("PÂNICO") || q.relato.contains("QUEDA");
             j.contar_queda(q, cx);
+            if video {
+                j.g.sem_placa = esta.into();
+                j.gravar();
+                j.recado("O driver de vídeo derrubou o app. Agora as telas chegam pelo processador, para não cair de novo.", cx);
+            } else if defeito && j.largar_codigo(cx) {
+                j.recado("O tema com código ficou de fora porque o app caiu. Ele continua em Ajustes.", cx);
+            }
+        }
+        if j.g.sem_placa == esta {
+            motor::anota!("recebendo pelo processador: o driver de vídeo já caiu nesta versão");
+            motor::placa::receber_sem_placa();
         }
         // Só serve para voltar de uma queda: em outro fim, ninguém precisa saber onde a pessoa estava.
         if j.g.ultima.take().is_some() {
@@ -403,6 +422,13 @@ impl Janela {
     /// O que só existe enquanto há janela.
     pub fn ligar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self._da_janela = vec![
+            // A saída de um tema que deixou a janela sem botões: vale com qualquer coisa em foco, e até sem nada.
+            cx.observe_keystrokes(|j, e, _, cx| {
+                let k = &e.keystroke;
+                if k.key == "t" && k.modifiers.secondary(cx) && k.modifiers.shift {
+                    j.tema_padrao(cx);
+                }
+            }),
             cx.subscribe_in(&self.campos.busca, window, |j, _, _: &Enviou, w, cx| j.entrar_do_campo(w, cx)),
             cx.subscribe_in(&self.campos.sala, window, |j, _, _: &Enviou, w, cx| j.criar_sala(w, cx)),
             cx.observe_window_bounds(window, |j, w, _| {
@@ -852,6 +878,7 @@ impl Janela {
         if let Some(t) = tema {
             self.escuro = t.escuro;
         }
+        self.vestir_codigo(cx);
         self.buscar_imagem_do_tema(&e, cx);
         temas::vestir(e);
         let c = self.cores;

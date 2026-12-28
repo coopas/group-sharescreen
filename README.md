@@ -33,9 +33,10 @@ Cliente nativo e **não oficial** do [Go Live](https://golive.nemtudo.me), feito
 - **Cala só o que você quiser.** O botão "Vozes" cala as pessoas de uma vez, e as telas continuam com som. Cada tela, voz ou arquivo tem o seu botão de som e o seu volume, até 300%, lembrado na próxima chamada.
 - **Edita o seu perfil.** Foto, nome, usuário e frase, os mesmos do site.
 - **Continua no ícone perto do relógio.** Fechar a janela não derruba a chamada; o botão direito no ícone fecha de vez. Também pode abrir com o computador.
-- **Se atualiza sozinho.** Baixa a versão nova fora das chamadas, confere e troca quando ninguém está usando.
+- **Se atualiza sozinho.** Baixa a versão nova fora das chamadas, confere e troca quando ninguém está usando. No botão "Atualizar agora", ele mesmo sai da chamada, troca e volta aberto.
 - **Se vira em rede ruim.** Quando a imagem de alguém trava, o app percebe e pede outra sozinho, e espera mais pelos pedaços que se perdem. O botão direito em uma tela diz como ela está chegando e de que lado está o problema.
 - **Tem a sua cara.** 12 paletas claras, 12 escuras e os [**seus próprios temas**](native/docs/temas.md): cada cor, cantos, fonte, tamanho do texto, degradês, animações e imagem de fundo, em um editor dentro do app. Também dá para copiar um guia, pedir o tema a uma IA e colar a resposta.
+- **Muda por inteiro, se você quiser.** Com [**temas com código**](native/docs/temas-com-codigo.md), você refaz a interface toda: onde fica cada coisa, ícones, fontes, botões e menus. Já vêm três prontos para usar e mexer, e a janela muda enquanto você salva o arquivo.
 
 | | |
 | --- | --- |
@@ -43,6 +44,8 @@ Cliente nativo e **não oficial** do [Go Live](https://golive.nemtudo.me), feito
 | ![Só as telas, com as pessoas em uma faixa](docs/rust/so-telas.webp) | ![Edição do perfil](docs/rust/perfil.webp) |
 | ![Barra encolhida e uma transmissão fechada](docs/rust/barra-curta.webp) | ![Tela inicial clara](docs/rust/inicio-claro.webp) |
 | ![Editor de temas](docs/rust/editor-de-temas.webp) | ![Temas feitos pela pessoa](docs/rust/temas.webp) |
+| ![Tema com código: Cyberpunk](docs/rust/tema-cyberpunk.webp) | ![Tema com código: Velho Oeste](docs/rust/tema-velho-oeste.webp) |
+| ![Tema com código: Mensageiro azul](docs/rust/tema-mensageiro.webp) | ![Onde escolher um tema com código](docs/rust/temas-com-codigo.webp) |
 
 ## Instalar
 
@@ -66,7 +69,7 @@ Baixe na página de [**versões**](https://github.com/coopas/group-sharescreen/r
 ### Atualizações
 
 A partir da 0.2, o instalador do Windows, o .zip, o AppImage e o .tar.gz se atualizam sozinhos pelas versões deste repositório. Dá para desligar em Ajustes.
-Quem usa .deb, .rpm ou o pacote do Arch recebe um aviso no app e instala a nova do mesmo jeito que a primeira, porque isso pede a senha do sistema.
+A partir da 0.4, quem usa .deb, .rpm ou o pacote do Arch também atualiza pelo botão do app: ele baixa, confere e o sistema pede a sua senha para instalar.
 Se você tem a 0.1, instale a versão nova por cima uma vez.
 
 ## Comparação com o app oficial
@@ -144,6 +147,8 @@ Para provar que um pacote captura a tela em um KDE de verdade, use `native/pacot
 | --- | --- |
 | [`native/app`](native/app) | Janela, telas, cores e temas (GPUI) |
 | [`native/docs/temas.md`](native/docs/temas.md) | Guia de temas, para pessoas e para IAs |
+| [`native/docs/temas-com-codigo.md`](native/docs/temas-com-codigo.md) | Guia dos temas com código |
+| [`native/app/temas-prontos`](native/app/temas-prontos) | Os temas com código que vêm no app |
 | [`native/motor`](native/motor) | Conversa com o servidor, captura, som, vídeo e adaptação à rede (GStreamer) |
 | [`native/captcha`](native/captcha) | Janela do login e da verificação oficiais |
 | [`native/pacotes`](native/pacotes) | Receitas dos pacotes e a prova em cada distro |

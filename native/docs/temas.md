@@ -131,7 +131,7 @@ Copiar um tema copia só o texto. A imagem de fundo precisa ser mandada à parte
 
 ## O que o tema não muda
 
-A posição das coisas na janela e a faixa com o link para o Go Live original, que faz parte da licença do projeto.
+Um tema deste formato não muda a posição das coisas nem os ícones. Para isso há os **temas com código**, que refazem a interface inteira: veja `LEIA-ME-CODIGO.md`. A faixa com o link para o Go Live original faz parte da licença do projeto e fica como está em qualquer tema.
 
 ## Exemplo completo
 

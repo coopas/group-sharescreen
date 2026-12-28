@@ -18,6 +18,8 @@ use std::{
 
 /// O guia completo, para pessoas e para IAs.
 pub const GUIA: &str = include_str!("../../docs/temas.md");
+/// O guia de quem refaz a interface com código.
+pub const GUIA_CODIGO: &str = include_str!("../../docs/temas-com-codigo.md");
 const FORMATO: u64 = 1;
 const ARQUIVO_MAX: u64 = 256 << 10;
 const IMAGEM_MAX: u64 = 30 << 20;
@@ -369,21 +371,43 @@ fn apelido(nome: &str) -> String {
 /// Um apelido que nenhum outro tema usa.
 pub fn apelido_livre(base: &Path, nome: &str) -> String {
     let a = apelido(nome);
-    let livre = |a: &String| !pasta(base).join(format!("{a}.json")).exists();
+    let livre = |a: &String| !pasta(base).join(format!("{a}.json")).exists() && !pasta(base).join(a).exists();
     std::iter::once(a.clone()).chain((2..).map(|n| format!("{a}-{n}"))).find(livre).unwrap_or(a)
+}
+
+/// A pasta de um tema com código. Vazio quando ele é um arquivo só.
+pub fn pasta_de(base: &Path, id: &str) -> Option<PathBuf> {
+    id.strip_suffix("/tema").map(|n| pasta(base).join(n))
+}
+
+/// O nome de um tema que mora em uma pasta.
+pub fn id_da_pasta(nome: &str) -> String {
+    format!("{nome}/tema")
+}
+
+/// Os arquivos `.json` e as pastas com `tema.json`.
+fn fichas(base: &Path) -> Vec<(String, PathBuf)> {
+    fs::read_dir(pasta(base))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|a| {
+            let f = a.path();
+            let nome = a.file_name().to_str()?.to_owned();
+            if f.is_dir() {
+                let f = f.join("tema.json");
+                return (!nome.ends_with(".novo") && f.is_file()).then(|| (id_da_pasta(&nome), f));
+            }
+            Some((nome.strip_suffix(".json")?.to_owned(), f))
+        })
+        .collect()
 }
 
 /// Todos os temas da pasta, em ordem de nome, e o que não deu para ler.
 pub fn todos(base: &Path) -> (Vec<(String, Tema)>, Vec<String>) {
     let (mut l, mut erros) = (vec![], vec![]);
-    for a in fs::read_dir(pasta(base)).into_iter().flatten().flatten() {
-        let f = a.path();
-        if f.extension().is_none_or(|e| e != "json") {
-            continue;
-        }
-        let Some(id) = f.file_stem().and_then(|n| n.to_str()).map(str::to_owned) else { continue };
-        let lido = a
-            .metadata()
+    for (id, f) in fichas(base) {
+        let lido = fs::metadata(&f)
             .map_err(anyhow::Error::from)
             .and_then(|m| {
                 ensure!(m.len() <= ARQUIVO_MAX, "O arquivo é grande demais para um tema.");
@@ -402,26 +426,33 @@ pub fn todos(base: &Path) -> (Vec<(String, Tema)>, Vec<String>) {
     (l, erros)
 }
 
-/// Muda quando qualquer arquivo da pasta muda.
-pub fn marca_da_pasta(base: &Path) -> BTreeSet<(String, u64, Option<SystemTime>)> {
-    fs::read_dir(pasta(base))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|a| {
-            let m = a.metadata().ok()?;
-            Some((a.file_name().to_string_lossy().into_owned(), m.len(), m.modified().ok()))
-        })
-        .collect()
+/// Muda quando qualquer arquivo da pasta muda, até dentro das pastas dos temas.
+pub fn marca_da_pasta(base: &Path) -> BTreeSet<(PathBuf, u64, Option<SystemTime>)> {
+    fn olhar(p: &Path, fundo: usize, l: &mut BTreeSet<(PathBuf, u64, Option<SystemTime>)>) {
+        for a in fs::read_dir(p).into_iter().flatten().flatten() {
+            let Ok(m) = a.metadata() else { continue };
+            if m.is_dir() && fundo < 2 {
+                olhar(&a.path(), fundo + 1, l);
+            // Quem escreve os erros é o próprio app.
+            } else if m.is_file() && a.file_name() != crate::roteiro::ERROS && l.len() < 5000 {
+                l.insert((a.path(), m.len(), m.modified().ok()));
+            }
+        }
+    }
+    let mut l = BTreeSet::new();
+    olhar(&pasta(base), 0, &mut l);
+    l
 }
 
 /// Cria a pasta com o guia dentro: quem abrir com uma IA já tem as regras ali.
 pub fn preparar(base: &Path) -> Result<PathBuf> {
     let p = pasta(base);
     fs::create_dir_all(&p)?;
-    let guia = p.join("LEIA-ME.md");
-    if fs::read_to_string(&guia).ok().as_deref() != Some(GUIA) {
-        fs::write(guia, GUIA)?;
+    for (nome, texto) in [("LEIA-ME.md", GUIA), ("LEIA-ME-CODIGO.md", GUIA_CODIGO)] {
+        let guia = p.join(nome);
+        if fs::read_to_string(&guia).ok().as_deref() != Some(texto) {
+            fs::write(guia, texto)?;
+        }
     }
     Ok(p)
 }
@@ -437,7 +468,10 @@ pub fn gravar(base: &Path, id: &str, t: &Tema) -> Result<()> {
 const COPIADA: &str = "fundo-";
 
 pub fn apagar(base: &Path, id: &str) -> Result<()> {
-    fs::remove_file(pasta(base).join(format!("{id}.json")))?;
+    match pasta_de(base, id) {
+        Some(p) => fs::remove_dir_all(p)?,
+        None => fs::remove_file(pasta(base).join(format!("{id}.json")))?,
+    }
     limpar_imagens(base);
     Ok(())
 }
@@ -448,7 +482,7 @@ pub fn limpar_imagens(base: &Path) {
     let arquivos = fs::read_dir(pasta(base)).into_iter().flatten().flatten();
     let nomes: Vec<String> = arquivos.map(|a| a.file_name().to_string_lossy().into_owned()).collect();
     let (temas, _) = todos(base);
-    if temas.len() != nomes.iter().filter(|n| n.ends_with(".json")).count() {
+    if temas.len() != fichas(base).len() {
         return;
     }
     let usadas: BTreeSet<_> = temas.into_iter().filter_map(|(_, t)| t.estilo.imagem).collect();
@@ -475,11 +509,17 @@ pub fn trazer_imagem(base: &Path, de: &Path) -> Result<String> {
 }
 
 /// A imagem de fundo pronta para desenhar.
-pub fn imagem(base: &Path, nome: &str, desfoque: f32) -> Result<Arc<RenderImage>> {
+pub fn imagem(base: &Path, id: &str, nome: &str, desfoque: f32) -> Result<Arc<RenderImage>> {
     ensure!(so_o_nome(nome), "nome de imagem inválido");
-    let f = pasta(base).join(nome);
+    // A do próprio tema vale mais que a da pasta de todos.
+    let dele = pasta_de(base, id).map(|p| p.join("imagens").join(nome)).filter(|f| f.is_file());
+    let f = dele.unwrap_or_else(|| pasta(base).join(nome));
     ensure!(fs::metadata(&f)?.len() <= IMAGEM_MAX, "a imagem passa de 30 MB");
-    let i = crate::perfil::abrir_imagem(&fs::read(f)?)?;
+    pronta(&fs::read(f)?, desfoque)
+}
+
+pub fn pronta(b: &[u8], desfoque: f32) -> Result<Arc<RenderImage>> {
+    let i = crate::perfil::abrir_imagem(b)?;
     let i = if i.width().max(i.height()) > IMAGEM_LADO {
         i.resize(IMAGEM_LADO, IMAGEM_LADO, image::imageops::FilterType::Triangle)
     } else {
@@ -583,7 +623,7 @@ mod testes {
         let foto = b.join("foto.png");
         image::RgbaImage::from_fn(300, 200, |x, _| image::Rgba([x as u8, 0, 0, 255])).save(&foto).unwrap();
         let nome = trazer_imagem(&b, &foto).unwrap();
-        assert_eq!(imagem(&b, &nome, 5.).unwrap().size(0).width.0, 300);
+        assert_eq!(imagem(&b, "", &nome, 5.).unwrap().size(0).width.0, 300);
         let mut t = Tema { nome: "A".into(), autor: String::new(), escuro: true, cores: cores::paleta(true, 0), estilo: Estilo::default() };
         t.estilo.imagem = Some(nome.clone());
         gravar(&b, "a", &t).unwrap();

@@ -54,6 +54,8 @@ pub struct Guardado {
     pub ultima: Option<String>,
     /// A barra da esquerda só com os ícones.
     pub lateral_curta: bool,
+    /// A versão em que um driver de vídeo derrubou o app: nela, a imagem dos outros chega pelo processador.
+    pub sem_placa: String,
 }
 
 /// Como a tela vai para a sala.
@@ -247,6 +249,7 @@ impl Default for Guardado {
             lembrar_salas: true,
             ultima: None,
             lateral_curta: false,
+            sem_placa: String::new(),
         }
     }
 }

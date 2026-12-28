@@ -65,8 +65,19 @@ pub enum Jeito {
     AppImage(PathBuf),
     /// Linux, do `.tar.gz`.
     Pasta(PathBuf),
-    /// Do sistema (.deb, .rpm, Arch), que pede senha: só avisa.
-    Sistema,
+    /// Do sistema: quem instala é o gerenciador de pacotes, com a senha da pessoa.
+    Pacote(Gerente),
+    /// Um dos outros, em uma pasta que só o administrador muda.
+    ComSenha(Box<Jeito>),
+    /// Não há como trocar daqui: só avisa.
+    AMao,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gerente {
+    Deb,
+    Rpm,
+    Arch,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,6 +102,35 @@ pub fn jeito() -> Option<Jeito> {
     jeito_de(&exe, imagem.map(PathBuf::from))
 }
 
+fn existe(p: &str) -> bool {
+    Path::new(p).exists()
+}
+
+/// Quem instalou o app nas pastas do sistema.
+fn gerente(raiz: &Path) -> Option<Gerente> {
+    if !cfg!(target_os = "linux") || raiz != Path::new("/usr/lib/golive-rust") {
+        return None;
+    }
+    let do_arch = |a: fs::DirEntry| a.file_name().to_string_lossy().starts_with("golive-rust");
+    if existe("/var/lib/dpkg/info/golive-rust.list") {
+        Some(Gerente::Deb)
+    } else if fs::read_dir("/var/lib/pacman/local").is_ok_and(|l| l.flatten().any(do_arch)) {
+        Some(Gerente::Arch)
+    } else {
+        existe("/usr/bin/rpm").then_some(Gerente::Rpm)
+    }
+}
+
+/// Quem já é administrador não precisa de senha.
+fn administrador() -> bool {
+    da_para_escrever(Path::new("/usr"))
+}
+
+/// Há como pedir a senha da pessoa.
+fn pede_senha() -> bool {
+    cfg!(windows) || existe("/usr/bin/pkexec") || administrador()
+}
+
 fn jeito_de(exe: &Path, imagem: Option<PathBuf>) -> Option<Jeito> {
     let raiz = exe.parent()?.parent()?;
     if !raiz.join("lib/gstreamer-1.0").is_dir() {
@@ -104,7 +144,12 @@ fn jeito_de(exe: &Path, imagem: Option<PathBuf>) -> Option<Jeito> {
         None if cfg!(windows) => (raiz.to_owned(), Jeito::Zip(raiz.into())),
         None => (raiz.parent()?.to_owned(), Jeito::Pasta(raiz.into())),
     };
-    Some(if da_para_escrever(&onde) { j } else { Jeito::Sistema })
+    let j = match gerente(raiz) {
+        Some(g) if matches!(j, Jeito::Pasta(_)) => Jeito::Pacote(g),
+        _ if da_para_escrever(&onde) => return Some(j),
+        _ => Jeito::ComSenha(j.into()),
+    };
+    Some(if pede_senha() { j } else { Jeito::AMao })
 }
 
 fn numeros(v: &str) -> Option<[u32; 3]> {
@@ -113,18 +158,27 @@ fn numeros(v: &str) -> Option<[u32; 3]> {
 }
 
 impl Jeito {
+    /// A troca abre um pedido de senha: só quando a pessoa toca no botão.
+    pub fn com_senha(&self) -> bool {
+        matches!(self, Jeito::Pacote(_) | Jeito::ComSenha(_))
+    }
+
     fn arquivo(&self, v: &str) -> Option<String> {
         Some(match self {
             Jeito::Instalador => format!("Go_Live_Rust-{v}-windows-x64-instalador.exe"),
             Jeito::Zip(_) => format!("Go_Live_Rust-{v}-windows-x64.zip"),
             Jeito::AppImage(_) => format!("Go_Live_Rust-{v}-x86_64.AppImage"),
             Jeito::Pasta(_) => format!("golive-rust-{v}-linux-x86_64.tar.gz"),
-            Jeito::Sistema => return None,
+            Jeito::Pacote(Gerente::Deb) => format!("golive-rust_{v}_amd64.deb"),
+            Jeito::Pacote(Gerente::Rpm) => format!("golive-rust-{v}-1.x86_64.rpm"),
+            Jeito::Pacote(Gerente::Arch) => format!("golive-rust-bin-{v}-1-x86_64.pkg.tar.zst"),
+            Jeito::ComSenha(j) => return j.arquivo(v),
+            Jeito::AMao => return None,
         })
     }
 }
 
-/// A versão publicada, se for mais nova. `Sistema` recebe só o número.
+/// A versão publicada, se for mais nova. `AMao` recebe só o número.
 fn escolher(v: &Value, jeito: &Jeito, atual: &str, de: &str) -> Option<Nova> {
     let versao = v["tag_name"].as_str()?.strip_prefix("rust-v")?;
     if numeros(versao)? <= numeros(atual)? {
@@ -200,16 +254,21 @@ fn tentativas(pasta: &Path, versao: &str) -> u32 {
     t.split_once(' ').filter(|(v, _)| *v == versao).and_then(|(_, n)| n.trim().parse().ok()).unwrap_or(0)
 }
 
-/// Falso depois de várias trocas por esta versão que não deram certo.
-pub fn ainda_vale(pasta: &Path, versao: &str) -> bool {
-    tentativas(pasta, versao) < TENTATIVAS
+/// Falso quando nem o pedido da pessoa resolveu: aí ela baixa à mão.
+pub fn ainda_vale(pasta: &Path, versao: &str, jeito: &Jeito) -> bool {
+    tentativas(pasta, versao) < if jeito.com_senha() { TENTATIVAS } else { 2 * TENTATIVAS }
 }
 
-/// O mesmo, contando mais uma tentativa. Chame logo antes de `aplicar`.
-pub fn vale_tentar(pasta: &Path, versao: &str) -> bool {
+/// Conta mais uma tentativa e diz quantas já houve. Chame logo antes de `aplicar`.
+pub fn mais_uma(pasta: &Path, versao: &str) -> u32 {
     let n = tentativas(pasta, versao);
     let _ = fs::write(pasta.join("tentativas"), format!("{versao} {}", n + 1));
-    n < TENTATIVAS
+    n
+}
+
+/// Sozinha a troca não está dando certo.
+pub fn cansou(tentativas: u32) -> bool {
+    tentativas >= TENTATIVAS
 }
 
 fn extrair(arquivo: &Path, em: &Path) -> Result<()> {
@@ -242,9 +301,70 @@ pub fn reabrir(jeito: &Jeito, depois: Depois) -> Result<()> {
     }
 }
 
-/// Troca a versão. Chame com o app já fechando.
-pub fn aplicar(jeito: &Jeito, arquivo: &Path, depois: Depois) -> Result<()> {
+/// O app novo, onde o pacote foi aberto.
+fn dentro_de(em: &Path) -> Result<PathBuf> {
+    let raizes = fs::read_dir(em)?.flatten().map(|d| d.path().join("golive-rust"));
+    raizes.chain([em.to_owned()]).find(|d| d.join("bin").join(EXE).is_file()).context("pacote sem o app")
+}
+
+/// O comando que instala o pacote do sistema.
+fn instalar(g: Gerente, arquivo: &Path) -> Vec<std::ffi::OsString> {
+    let partes: &[&str] = match g {
+        // Espera a vez, se o sistema estiver se atualizando.
+        Gerente::Deb => &["apt-get", "-o", "DPkg::Lock::Timeout=120", "install", "-y"],
+        Gerente::Arch => &["pacman", "-U", "--noconfirm"],
+        Gerente::Rpm if existe("/usr/bin/dnf") => &["dnf", "install", "-y"],
+        Gerente::Rpm if existe("/usr/bin/zypper") => &["zypper", "-n", "--no-gpg-checks", "install", "--allow-unsigned-rpm"],
+        Gerente::Rpm => &["rpm", "-U"],
+    };
+    partes.iter().map(Into::into).chain([arquivo.into()]).collect()
+}
+
+/// Faz como administrador e abre o app de novo, sem ser administrador. Negada a senha, volta a versão de antes.
+#[cfg(unix)]
+fn com_senha(faz: Vec<std::ffi::OsString>, app: &Path, depois: Depois) -> Result<()> {
+    let mut c = Command::new("/bin/sh");
+    c.args(["-c", r#"app=$1 modo=$2; shift 2; "$@"
+case $modo in 1) exec "$app" --voltou;; 2) exec "$app" --voltou --escondido;; esac"#, "sh"]);
+    c.arg(app).arg(depois.numero());
+    if !administrador() {
+        c.arg("/usr/bin/pkexec");
+    }
+    soltar(c.args(faz))
+}
+
+#[cfg(windows)]
+fn com_senha(faz: Vec<std::ffi::OsString>, app: &Path, depois: Depois) -> Result<()> {
+    let [exe, _, raiz, _] = &faz[..] else { bail!("troca desconhecida") };
+    let mut c = Command::new("powershell.exe");
+    c.args(["-NoProfile", "-NonInteractive", "-Command", concat!(
+        "Start-Process -FilePath $env:GOLIVE_NOVO -ArgumentList ('--trocar \"{0}\" 0' -f $env:GOLIVE_RAIZ) -Verb RunAs -Wait;",
+        "if ($env:GOLIVE_MODO -eq '1') { Start-Process -FilePath $env:GOLIVE_APP -ArgumentList '--voltou' };",
+        "if ($env:GOLIVE_MODO -eq '2') { Start-Process -FilePath $env:GOLIVE_APP -ArgumentList '--voltou --escondido' }",
+    )]);
+    c.env("GOLIVE_NOVO", exe).env("GOLIVE_RAIZ", raiz).env("GOLIVE_APP", app).env("GOLIVE_MODO", depois.numero());
+    std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000);
+    soltar(&mut c)
+}
+
+/// Troca a versão. Chame com o app já fechando. `mostrar` abre o instalador à vista: em silêncio não funcionou.
+pub fn aplicar(jeito: &Jeito, arquivo: &Path, depois: Depois, mostrar: bool) -> Result<()> {
     let abre = match jeito {
+        Jeito::Pacote(g) => return com_senha(instalar(*g, arquivo), &std::env::current_exe()?, depois),
+        Jeito::ComSenha(j) => {
+            let (faz, app) = match &**j {
+                Jeito::AppImage(i) => (["install", "-m755"].map(Into::into).into_iter().chain([arquivo.into(), i.into()]).collect(), i.clone()),
+                Jeito::Pasta(raiz) | Jeito::Zip(raiz) => {
+                    let nova = arquivo.with_file_name("nova");
+                    extrair(arquivo, &nova)?;
+                    let exe = dentro_de(&nova)?.join("bin").join(EXE);
+                    (vec![exe.into(), TROCAR.into(), raiz.into(), "0".into()], raiz.join("bin").join(EXE))
+                }
+                _ => bail!("não há o que trocar"),
+            };
+            return com_senha(faz, &app, depois);
+        }
+        Jeito::Instalador if mostrar => return soltar(&mut Command::new(arquivo)),
         Jeito::Instalador => {
             let mut c = Command::new(arquivo);
             c.args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS", "/NORESTARTAPPLICATIONS"]);
@@ -271,13 +391,12 @@ pub fn aplicar(jeito: &Jeito, arquivo: &Path, depois: Depois) -> Result<()> {
             let pai = raiz.parent().context("pasta do app")?;
             let em = pai.join(".golive-rust-nova");
             extrair(arquivo, &em)?;
-            let nova = fs::read_dir(&em)?.flatten().map(|d| d.path().join("golive-rust")).find(|d| d.join("bin").join(EXE).is_file());
-            let r = nova.context("pacote sem o app").and_then(|n| trocar_pasta(&n, raiz));
+            let r = dentro_de(&em).and_then(|n| trocar_pasta(&n, raiz));
             let _ = fs::remove_dir_all(&em);
             r?;
             raiz.join("bin").join(EXE)
         }
-        Jeito::Sistema => bail!("quem atualiza é o sistema"),
+        Jeito::AMao => bail!("não há como trocar daqui"),
     };
     depois.abrir(&abre)
 }
@@ -397,7 +516,7 @@ mod testes {
         assert_eq!(v("rust-v0.3.0-teste", "0.2.0"), None);
         let de_fora = escolher(&publicada("https://outro", "rust-v1.0.0", b"abc"), &j, "0.2.0", "https://certo/");
         assert_eq!(de_fora, None, "o arquivo tem que ser do repositório");
-        let s = escolher(&publicada("https://certo", "rust-v1.0.0", b"abc"), &Jeito::Sistema, "0.2.0", "x").unwrap();
+        let s = escolher(&publicada("https://certo", "rust-v1.0.0", b"abc"), &Jeito::AMao, "0.2.0", "x").unwrap();
         assert!(s.versao == "1.0.0" && s.nome.is_empty());
     }
 
@@ -425,9 +544,17 @@ mod testes {
     #[test]
     fn desiste_do_que_nao_da_certo() {
         let p = pasta("tenta");
-        let r: Vec<_> = (0..5).map(|_| vale_tentar(&p, "0.3.0")).collect();
-        assert_eq!(r, [true, true, true, false, false]);
-        assert!(vale_tentar(&p, "0.3.1"), "outra versão recomeça");
+        let (normal, senha) = (Jeito::Instalador, Jeito::Pacote(Gerente::Deb));
+        let r: Vec<_> = (0..7)
+            .map(|_| {
+                let v = (ainda_vale(&p, "0.3.0", &normal), ainda_vale(&p, "0.3.0", &senha));
+                (cansou(mais_uma(&p, "0.3.0")), v.0, v.1)
+            })
+            .collect();
+        assert_eq!(r[..3], [(false, true, true); 3]);
+        assert_eq!(r[3..6], [(true, true, false); 3], "sozinho parou, mas o botão ainda tenta");
+        assert_eq!(r[6], (true, false, false));
+        assert_eq!(mais_uma(&p, "0.3.1"), 0, "outra versão recomeça");
         fs::remove_dir_all(p).unwrap();
     }
 
@@ -454,7 +581,7 @@ mod testes {
         let i = p.join("App.AppImage");
         por(&i, "velho");
         por(&p.join("baixado"), "novo");
-        aplicar(&Jeito::AppImage(i.clone()), &p.join("baixado"), Depois::Fechado).unwrap();
+        aplicar(&Jeito::AppImage(i.clone()), &p.join("baixado"), Depois::Fechado, false).unwrap();
         assert_eq!(fs::read_to_string(&i).unwrap(), "novo");
         assert_ne!(std::os::unix::fs::PermissionsExt::mode(&fs::metadata(&i).unwrap().permissions()) & 0o100, 0);
 
@@ -464,14 +591,27 @@ mod testes {
         por(&p.join("monta/golive-rust-9/golive-rust/bin").join(EXE), "novo");
         let t = p.join("novo.tar.gz");
         assert!(Command::new("tar").arg("-czf").arg(&t).arg("-C").arg(p.join("monta")).arg("golive-rust-9").status().unwrap().success());
-        aplicar(&Jeito::Pasta(raiz.clone()), &t, Depois::Fechado).unwrap();
+        aplicar(&Jeito::Pasta(raiz.clone()), &t, Depois::Fechado, false).unwrap();
         assert_eq!(fs::read_to_string(raiz.join("bin").join(EXE)).unwrap(), "novo");
         assert!(!raiz.join("lib").exists(), "nada da versão velha fica");
         assert_eq!(fs::read_dir(p.join("lib")).unwrap().count(), 1, "nem sobras ao lado");
         por(&t, "não é um pacote");
-        assert!(aplicar(&Jeito::Pasta(raiz.clone()), &t, Depois::Fechado).is_err());
+        assert!(aplicar(&Jeito::Pasta(raiz.clone()), &t, Depois::Fechado, false).is_err());
         assert_eq!(fs::read_to_string(raiz.join("bin").join(EXE)).unwrap(), "novo", "pacote ruim não estraga o app");
         fs::remove_dir_all(p).unwrap();
+    }
+
+    #[test]
+    fn pacote_do_sistema_baixa_o_arquivo_dele() {
+        let nome = |j: Jeito| j.arquivo("0.4.0").unwrap();
+        assert_eq!(nome(Jeito::Pacote(Gerente::Deb)), "golive-rust_0.4.0_amd64.deb");
+        assert_eq!(nome(Jeito::Pacote(Gerente::Rpm)), "golive-rust-0.4.0-1.x86_64.rpm");
+        assert_eq!(nome(Jeito::Pacote(Gerente::Arch)), "golive-rust-bin-0.4.0-1-x86_64.pkg.tar.zst");
+        let zip = Jeito::ComSenha(Jeito::Zip("C:/x".into()).into());
+        assert!(zip.com_senha() && nome(zip).ends_with("windows-x64.zip"));
+        assert_eq!(gerente(Path::new("/home/x/.local/lib/golive-rust")), None);
+        let i = instalar(Gerente::Arch, Path::new("/a b/c.zst"));
+        assert_eq!(i.last().unwrap(), "/a b/c.zst", "o caminho vai inteiro, sem passar por um shell");
     }
 
     #[test]
