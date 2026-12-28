@@ -5,7 +5,7 @@ use flume::{Receiver, Sender};
 use motor::{
     anuncio::{Anuncio, ESPERA, Situacao},
     api::{Api, Parceiro},
-    captura::{Alvo, Lembranca},
+    captura::{Alvo, Lembranca, Vigia},
     computador::Escolha,
     conexao::Ice,
     encoder::{Fonte, FonteAudio, Previa},
@@ -212,6 +212,7 @@ struct Chamada {
     som_novo: Option<Option<Escolha>>,
     /// O que está no ar, para recomeçar sem perguntar.
     alvo: Option<Lembranca>,
+    vigia: Option<Vigia>,
     surdo: bool,
     volumes: HashMap<(String, &'static str), f64>,
     cabem: HashMap<(String, &'static str), (u32, u32)>,
@@ -424,6 +425,7 @@ impl Centro {
             saindo: None,
             som_novo: None,
             alvo: None,
+            vigia: None,
             surdo: false,
             volumes: HashMap::new(),
             cabem: HashMap::new(),
@@ -529,10 +531,7 @@ impl Centro {
                         }
                         if let Some(g) = guardar.clone() {
                             let manda = self.manda.clone();
-                            tokio::spawn(async move {
-                                g.fechar().await;
-                                let _ = manda.send(Interno::Fechou(vez));
-                            });
+                            c.vigia = Some(g.vigiar(move || drop(manda.send(Interno::Fechou(vez)))));
                         }
                         c.alvo = guardar;
                         let pausada = c.anuncio;
@@ -750,7 +749,7 @@ fn por_que_parou(m: &str) -> String {
 
 impl Chamada {
     fn largar_tela(&mut self) {
-        (self.tela, self.saindo, self.alvo, self.gate) = (None, None, None, None);
+        (self.tela, self.saindo, self.alvo, self.vigia, self.gate) = (None, None, None, None, None);
     }
 
     /// Entrega o evento a quem recebe e a quem envia.

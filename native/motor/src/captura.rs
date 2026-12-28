@@ -5,6 +5,25 @@ pub use linux::{Alvo, Lembranca, escolher};
 #[cfg(windows)]
 pub use windows::{Alvo, Lembranca, escolher, opcoes};
 
+/// Quem espera a pessoa parar pelo sistema. Soltar desiste de esperar e solta a captura: esquecido, ele a segurava, e
+/// o sistema continuava gravando a tela depois de a transmissão parar.
+pub struct Vigia(tokio::task::JoinHandle<()>);
+
+impl Drop for Vigia {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl Lembranca {
+    pub fn vigiar(self, avisa: impl FnOnce() + Send + 'static) -> Vigia {
+        Vigia(tokio::spawn(async move {
+            self.fechar().await;
+            avisa();
+        }))
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use anyhow::{Context, Result};
@@ -29,6 +48,8 @@ mod linux {
         portal: Screencast,
         /// A captura termina quando a sessão fecha.
         sessao: Option<Session<Screencast>>,
+        /// O último a soltar a captura pode ser uma linha do GStreamer, que não sabe fechar a sessão sozinha.
+        onde: tokio::runtime::Handle,
     }
 
     impl Alvo {
@@ -52,7 +73,7 @@ mod linux {
 
     impl Lembranca {
         /// Termina quando a pessoa manda parar pelo sistema.
-        pub async fn fechar(self) {
+        pub(super) async fn fechar(self) {
             use futures_util::StreamExt;
             if let Some(s) = &self.0.sessao
                 && let Ok(mut fechou) = s.receive_closed().await
@@ -74,8 +95,8 @@ mod linux {
     impl Drop for Escolhida {
         /// Tira o aviso de "tela sendo compartilhada" do sistema.
         fn drop(&mut self) {
-            if let (Some(s), Ok(r)) = (self.sessao.take(), tokio::runtime::Handle::try_current()) {
-                r.spawn(async move { drop(s.close().await) });
+            if let Some(s) = self.sessao.take() {
+                self.onde.spawn(async move { drop(s.close().await) });
             }
         }
     }
@@ -104,7 +125,48 @@ mod linux {
             .first()
             .context("nenhuma tela escolhida")?
             .pipe_wire_node_id();
-        Lembranca(Arc::new(Escolhida { no, portal, sessao: Some(sessao) })).abrir().await
+        Lembranca(Arc::new(Escolhida { no, portal, sessao: Some(sessao), onde: tokio::runtime::Handle::current() })).abrir().await
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod testes {
+    use super::*;
+    use std::{path::Path, time::Duration};
+
+    /// Precisa do portal de mentira: `dbus-run-session motor/tests/portal.sh`.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "precisa do portal de mentira"]
+    async fn parar_fecha_a_captura_do_sistema() {
+        let marca = std::env::var("PORTAL_FECHOU").unwrap();
+        let fechou = || Path::new(&marca).exists();
+        let alvo = escolher(true).await.unwrap();
+        let guardada = alvo.lembrar();
+        let vigia = guardada.clone().vigiar(|| ());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // Quem solta por último não é do tokio, como o GStreamer.
+        std::thread::spawn(move || drop(alvo)).join().unwrap();
+        drop(guardada);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!fechou(), "o vigia ainda segura a captura");
+        drop(vigia);
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if fechou() {
+                return;
+            }
+        }
+        panic!("o sistema continuou capturando");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "precisa do portal de mentira"]
+    async fn a_ultima_ponta_fora_do_tokio_tambem_fecha() {
+        let marca = std::env::var("PORTAL_FECHOU").unwrap();
+        let alvo = escolher(true).await.unwrap();
+        std::thread::spawn(move || drop(alvo)).join().unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(Path::new(&marca).exists(), "o sistema continuou capturando");
     }
 }
 
@@ -159,7 +221,7 @@ mod windows {
         }
 
         /// Aqui quem avisa é a própria captura.
-        pub async fn fechar(self) {
+        pub(super) async fn fechar(self) {
             std::future::pending().await
         }
     }
