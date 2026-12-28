@@ -35,6 +35,8 @@ const ESPERA_VOZ: u32 = 60;
 const PEDIR_MAX: Duration = Duration::from_secs(30);
 /// Decodificador que quebrou esta quantidade de vezes dá lugar ao do processador.
 const QUEBRAS: u32 = 2;
+/// Alguém diz que está mostrando e a oferta não vem.
+const SEM_OFERTA: Duration = Duration::from_secs(3);
 /// Sem quebrar por este tempo, a placa volta a ter crédito.
 const PERDOAR: Duration = Duration::from_secs(300);
 
@@ -685,7 +687,16 @@ impl Dentro {
                     .retain(|(de, _), _| self.pessoas.contains_key(de));
             }
             Evento::Chegou(p) => {
-                self.canais.retain(|(de, _), _| *de != p.id);
+                // Quem só perdeu o servidor por um instante volta com o mesmo id, sem aviso de saída, e a imagem dela
+                // nunca parou: jogar fora congelava a tela, porque para ela a conexão ainda servia.
+                let agora = Instant::now();
+                for (c, v) in self.canais.iter_mut().filter(|((de, _), _)| *de == p.id) {
+                    let boa = v.r.as_ref().is_some_and(|r| r.c.estado() == Estado::Ligado) && v.folego.ouvindo(agora.into_std());
+                    if !boa {
+                        v.falhas = 0;
+                        v.refazer(c, &self.s, agora);
+                    }
+                }
                 self.pessoas.insert(p.id.clone(), p);
             }
             Evento::Saiu(id) => {
@@ -693,7 +704,17 @@ impl Dentro {
                 self.pessoas.remove(&id);
                 self.em_anuncio.remove(&id);
             }
-            Evento::Mostra { id, anuncio, .. } => {
+            Evento::Mostra { id, ligado, anuncio } => {
+                // Quem saiu e voltou acha que a conexão velha ainda serve e não manda outra oferta: sem uma em 3 s, pedimos.
+                for (canal, sim) in [("screen", ligado.screen), ("camera", ligado.camera)] {
+                    let c = (id.clone(), canal.to_owned());
+                    if sim && self.pessoas.contains_key(&id) && !self.canais.contains_key(&c) {
+                        let mut v = Vindo::novo();
+                        let ja = self.tempos.conectar.saturating_sub(SEM_OFERTA);
+                        v.desde = v.desde.checked_sub(ja).unwrap_or(v.desde);
+                        self.canais.insert(c, v);
+                    }
+                }
                 if anuncio { self.em_anuncio.insert(id) } else { self.em_anuncio.remove(&id) };
             }
             Evento::Midia { de, dado } if dado.role == Papel::Broadcaster => self.midia(de, dado),
@@ -999,6 +1020,43 @@ mod testes_de_folego {
         sleep(Duration::from_millis(2500)).await;
         let n = quadros(&p, &c) - antes;
         assert!(n > 20, "a imagem ficou parada: {n} quadros em 2,5 s");
+    }
+
+    /// A conexão de quem mostra com o servidor cai e volta, com verificação ou sem. A imagem não passa por ele.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn quem_mostra_volta_ao_servidor_sem_parar_a_imagem() {
+        let _so_eu = crate::VEZ.lock().unwrap_or_else(|e| e.into_inner());
+        let serv = Servidor::abrir("127.0.0.1", 0).await.unwrap();
+        let (_t, p, c) = vendo(&serv).await;
+        let velha = webrtc(&p, &c);
+        serv.derrubar("Ana");
+        for _ in 0..100 {
+            sleep(Duration::from_millis(50)).await;
+            if serv.recebidas("join").len() >= 3 { break }
+        }
+        sleep(Duration::from_millis(500)).await;
+        let antes = quadros(&p, &c);
+        assert!(antes > 0, "a imagem que ainda chegava foi jogada fora");
+        sleep(Duration::from_secs(2)).await;
+        assert!(quadros(&p, &c) > antes + 20, "a imagem parou");
+        assert!(webrtc(&p, &c) == velha, "nem precisava refazer a conexão");
+    }
+
+    /// A queda durou, e o servidor chegou a dizer que ela saiu. Quem mostra acha que a conexão velha ainda serve.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn quem_mostra_saiu_e_voltou_e_a_imagem_volta() {
+        let _so_eu = crate::VEZ.lock().unwrap_or_else(|e| e.into_inner());
+        let serv = Servidor::abrir("127.0.0.1", 0).await.unwrap();
+        let (_t, p, c) = vendo(&serv).await;
+        serv.derrubar("Ana");
+        serv.mandar("Bia", serde_json::json!({"type":"peer-left","id":c.0}));
+        for _ in 0..160 {
+            sleep(Duration::from_millis(50)).await;
+            if serv.recebidas("join").len() >= 3 && quadros(&p, &c) > 10 {
+                return;
+            }
+        }
+        panic!("a imagem não voltou em 8 s");
     }
 
     /// O decodificador que quebra (placa ocupada com um jogo, driver que reinicia) não pode deixar a tela parada.

@@ -390,7 +390,8 @@ impl Janela {
         }
         motor::placa::preferir(j.g.codificador.clone());
         if let Some(q) = l.queda.filter(Queda::importa) {
-            let video = motor::placa::foi_o_video(&q.relato);
+            // A queda de uma versão antiga, contada na primeira abertura da nova, não diz nada sobre o caminho de agora.
+            let video = motor::placa::foi_o_video(&q.relato) && q.relato.starts_with(&format!("Go Live Rust {esta},"));
             // Quem fecha o app à força também deixa a marca, e o tema não tem culpa disso.
             let defeito = q.relato.contains("PÂNICO") || q.relato.contains("QUEDA");
             j.contar_queda(q, cx);

@@ -48,6 +48,11 @@ impl Folego {
         *self = Self { sumicos: self.sumicos, ..Self::novo(agora) };
     }
 
+    /// Ainda chega alguma coisa.
+    pub fn ouvindo(&self, agora: Instant) -> bool {
+        agora.duration_since(self.ouviu) < QUIETA
+    }
+
     /// `quer` é falso quando a falta de imagem é esperada: fora da vista, ou pausa de anúncio de quem transmite.
     pub fn olhar(&mut self, agora: Instant, pacotes: u64, quadros: u64, quer: bool) -> Acao {
         let ouve = std::mem::replace(&mut self.pacotes, pacotes) != pacotes;

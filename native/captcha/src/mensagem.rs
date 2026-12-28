@@ -10,6 +10,8 @@ pub enum Msg {
     Erro(String),
     Expirou,
     SemChave,
+    /// Não vem da página: é a hora de olhar o prazo.
+    Relogio,
 }
 
 /// Lê uma mensagem da página. `None` para tudo que não for dela.

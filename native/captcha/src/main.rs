@@ -8,12 +8,12 @@ mod prazo;
 
 use mensagem::{Msg, ler, pode_navegar, so_o_site};
 use prazo::Prazo;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tao::{
     dpi::LogicalSize,
     event::{Event, StartCause, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder},
-    window::WindowBuilder,
+    window::{UserAttentionType, WindowBuilder},
 };
 #[cfg(target_os = "linux")]
 use tao::platform::unix::WindowExtUnix;
@@ -26,6 +26,10 @@ const PAGINA: &str = "https://golive.nemtudo.me/desktop/captcha";
 #[cfg(target_os = "linux")]
 const PONTE: &str = "window.chrome = window.chrome || {};
 window.chrome.webview = { postMessage: (m) => window.ipc.postMessage(m) };";
+
+/// A verificação quase sempre termina sozinha, e a janela cobria o jogo de quem estava transmitindo. Ela só aparece
+/// quando a página pede um clique ou demora mais que isto.
+const ESCONDIDA: Duration = Duration::from_secs(12);
 
 const SAIDA_ERRO: i32 = 2;
 const SAIDA_EXPIROU: i32 = 3;
@@ -85,6 +89,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let janela = WindowBuilder::new()
         .with_title(titulo)
         .with_inner_size(tamanho)
+        .with_visible(entrar)
+        .with_focused(entrar)
         .build(&laco)?;
     let aviso = laco.create_proxy();
     // O WebView2 guardaria isto ao lado do programa, onde não dá para escrever.
@@ -114,12 +120,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(windows)]
     let pagina = pagina.build(&janela)?;
 
+    // No Linux o `tao` não acorda sozinho na hora marcada por `WaitUntil`: sem isto uma página muda esperaria para sempre.
+    let relogio = laco.create_proxy();
+    std::thread::spawn(move || {
+        while relogio.send_event(Msg::Relogio).is_ok() {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    });
+
     let mut prazo = Prazo::novo(Instant::now());
+    let mut mostrar_em = (!entrar).then(|| Instant::now() + ESCONDIDA);
     laco.run(move |evento, _, fluxo| {
-        let _ = (&janela, &pagina);
+        let _ = &pagina;
+        let pede = matches!(evento, Event::UserEvent(Msg::Interativo));
+        if mostrar_em.is_some_and(|m| pede || Instant::now() >= m) {
+            mostrar_em = None;
+            janela.set_visible(true);
+            janela.request_user_attention(Some(UserAttentionType::Informational));
+        }
+        let acordar = |p: &Prazo| ControlFlow::WaitUntil(mostrar_em.map_or(p.fim(), |m| m.min(p.fim())));
         let saida = match evento {
-            Event::NewEvents(StartCause::ResumeTimeReached { .. })
-                if Instant::now() >= prazo.fim() =>
+            Event::NewEvents(StartCause::ResumeTimeReached { .. }) | Event::UserEvent(Msg::Relogio)
+                if !entrar && Instant::now() >= prazo.fim() =>
             {
                 match prazo.motivo() {
                     Some(c) => {
@@ -147,9 +169,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Msg::Interativo => {
                     eprintln!("a página pediu um clique");
                     prazo.interativo();
-                    *fluxo = ControlFlow::WaitUntil(prazo.fim());
+                    *fluxo = acordar(&prazo);
                     return;
                 }
+                Msg::Relogio => return,
                 Msg::InterativoFim => return eprintln!("clique feito"),
                 Msg::Expirou => {
                     eprintln!("a verificação expirou");
@@ -158,7 +181,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Msg::Erro(c) => {
                     eprintln!("erro da página: {c}; esperando ela tentar de novo");
                     prazo.erro(c, Instant::now());
-                    *fluxo = ControlFlow::WaitUntil(prazo.fim());
+                    *fluxo = acordar(&prazo);
                     return;
                 }
                 Msg::SemChave => {
@@ -168,7 +191,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             },
             _ => {
                 // Digitar a senha leva o tempo que levar; a verificação, não.
-                *fluxo = if entrar { ControlFlow::Wait } else { ControlFlow::WaitUntil(prazo.fim()) };
+                *fluxo = if entrar { ControlFlow::Wait } else { acordar(&prazo) };
                 return;
             }
         };

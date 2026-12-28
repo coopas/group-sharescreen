@@ -1672,7 +1672,7 @@ impl Janela {
             .child(div().max_w(px(400.)).text_center().text_color(c.fraca).child(if demora {
                 "O Go Live está demorando para responder. Continuo tentando."
             } else {
-                "Se aparecer uma janela de verificação do Go Live, conclua nela para entrar."
+                "Estou fazendo a verificação do Go Live. Se uma janela aparecer, é só concluir nela."
             }))
             .child(botao("desistir", "Cancelar", false, &c).on_click(cx.listener(|j, _, _, cx| j.sair(cx))))
     }
