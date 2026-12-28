@@ -2197,7 +2197,7 @@ dependencies = [
 
 [[package]]
 name = "golive-captcha"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "serde_json",
  "tao",
@@ -2206,7 +2206,7 @@ dependencies = [
 
 [[package]]
 name = "golive-rust"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "flume",
@@ -3860,7 +3860,7 @@ dependencies = [
 
 [[package]]
 name = "motor"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "ashpd 0.14.3",
