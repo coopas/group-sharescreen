@@ -126,7 +126,8 @@ jobs:
           $env:GOLIVE_URL = 'ws://127.0.0.1:9/ws'
           $env:GOLIVE_ATUALIZA = 'http://127.0.0.1:7300'
           function Provar($nome, $raiz) {
-            Get-Process golive-rust -ErrorAction SilentlyContinue | Stop-Process -Force
+            # O app que voltou tenta atualizar de novo, e o instalador dele reabriria o app no meio desta prova.
+            Get-Process golive-rust, Go_Live_Rust* -ErrorAction SilentlyContinue | Stop-Process -Force
             Start-Sleep 2
             Get-ChildItem $env:LOCALAPPDATA -Recurse -Filter tentativas -ErrorAction SilentlyContinue | Remove-Item
             $exe = "$raiz\bin\golive-rust.exe"
