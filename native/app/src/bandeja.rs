@@ -43,7 +43,7 @@ impl Estado {
         if self.na_sala {
             v.extend([
                 m("Microfone ligado", Toque::Microfone, self.mic),
-                m("Ouvindo a sala", Toque::Ouvir, !self.surdo),
+                m("Ouvindo as vozes", Toque::Ouvir, !self.surdo),
                 l("Sair da sala", Toque::SairDaSala),
                 risco(),
             ]);

@@ -940,6 +940,10 @@ impl Janela {
             conta: self.conta.as_ref().map(|c| c.token.clone()),
             confirmar,
             mic: self.g.mic_ao_entrar,
+            // Com o perfil ainda por chegar, vale o que a pessoa escolheu: o servidor só atende quem tem direito.
+            pelo_servidor: self.g.pelo_servidor
+                && self.conta.is_some()
+                && (self.perfil.is_none() || self.tem(guardado::PRO_SERVIDOR)),
         }));
         self.ch = Some(Chamada {
             sala,
@@ -1227,6 +1231,15 @@ impl Janela {
             self.g.recentes.clear();
         }
         self.gravar();
+        cx.notify();
+    }
+
+    pub fn trocar_pelo_servidor(&mut self, cx: &mut Context<Self>) {
+        self.g.pelo_servidor = !self.g.pelo_servidor;
+        self.gravar();
+        if self.ch.is_some() {
+            self.recado("Vale a partir da próxima chamada.", cx);
+        }
         cx.notify();
     }
 

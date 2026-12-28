@@ -47,7 +47,7 @@ pub enum Pedido {
     Entrar(Entrada),
     Sair,
     Mic(bool),
-    /// Não ouvir ninguém.
+    /// Não ouvir a voz de ninguém. As telas continuam com som: cada uma tem o seu botão.
     Surdo(bool),
     Mostrar(Tela),
     PararTela,
@@ -73,6 +73,19 @@ pub struct Entrada {
     pub conta: Option<String>,
     pub confirmar: bool,
     pub mic: bool,
+    /// Nunca conectar direto: tudo passa pelo servidor do Go Live. Só para a conta que tem direito.
+    pub pelo_servidor: bool,
+}
+
+/// O volume que vale agora. "Sem vozes" cala só o microfone dos outros.
+fn volume_de(canal: &str, v: f64, surdo: bool) -> f64 {
+    if surdo && canal == "mic" { 0.0 } else { v }
+}
+
+/// Sem servidor de passagem não há como obrigar o caminho: ninguém se conectaria.
+fn obrigar_servidor(ice: &mut Ice, pedido: bool) -> bool {
+    ice.so_turn = pedido && !ice.turn.is_empty();
+    ice.so_turn == pedido
 }
 
 pub struct Tela {
@@ -364,6 +377,9 @@ impl Centro {
                 ice.turn = turn.unwrap_or_default();
                 parceiros = quer.unwrap_or(true);
             }
+        }
+        if !obrigar_servidor(&mut ice, e.pelo_servidor) {
+            self.recado("O servidor do Go Live não está disponível agora. A chamada vai por conexão direta.");
         }
         // Antes do microfone, que procura nela o que foi tocado.
         let destino = if self.meios.mudo { Destino::Nenhum } else { Destino::Alto };
@@ -790,7 +806,7 @@ impl Chamada {
         let anunciados = self.pessoas.iter().flat_map(|p| ["mic", "screen", "camera"].map(|c| (p.id.clone(), c)));
         for chave in anunciados.chain(self.extras.iter().cloned()) {
             let v = self.volumes.get(&chave).copied().unwrap_or(1.0);
-            self.plateia.volume(&chave.0, chave.1, if self.surdo { 0.0 } else { v });
+            self.plateia.volume(&chave.0, chave.1, volume_de(chave.1, v, self.surdo));
         }
         if let Some(t) = &self.tela {
             t.previa(self.cabem.get(&(EU.into(), "screen")).copied().unwrap_or_default(), &self.previa);
@@ -909,6 +925,7 @@ mod testes {
             conta: None,
             confirmar: false,
             mic,
+            pelo_servidor: false,
         }));
         j.ate(|a| matches!(a, Aviso::Entrou { .. })).await;
         j
@@ -942,6 +959,26 @@ mod testes {
             };
             p.into_iter().find(f).unwrap()
         }
+    }
+
+    #[test]
+    fn sem_ouvir_cala_so_as_vozes() {
+        assert_eq!(volume_de("mic", 0.7, true), 0.0);
+        for canal in ["screen", "camera", "file1", "screen2"] {
+            assert_eq!(volume_de(canal, 0.7, true), 0.7, "{canal}");
+        }
+        assert_eq!(volume_de("mic", 0.7, false), 0.7);
+    }
+
+    #[test]
+    fn so_obriga_o_servidor_quando_ha_um() {
+        let com = || Ice { turn: vec!["turn://a:b@c:1".into()], ..Default::default() };
+        let mut i = com();
+        assert!(obrigar_servidor(&mut i, true) && i.so_turn);
+        let mut i = com();
+        assert!(obrigar_servidor(&mut i, false) && !i.so_turn, "quem não pediu tenta o direto antes");
+        let mut i = Ice::default();
+        assert!(!obrigar_servidor(&mut i, true) && !i.so_turn, "sem servidor, avisa e vai direto");
     }
 
     fn tela(som: bool) -> Pedido {
@@ -1128,7 +1165,7 @@ mod testes {
             video: None,
         };
         tokio::spawn(Centro::novo(meios, avisos, Quadros::novo().0).rodar(pedidos));
-        let e = Entrada { sala: "s".into(), nome: "Ana".into(), conta: None, confirmar: false, mic: false };
+        let e = Entrada { sala: "s".into(), nome: "Ana".into(), conta: None, confirmar: false, mic: false, pelo_servidor: false };
         pede.send(Pedido::Entrar(e)).ok().unwrap();
         let espera = async { while ouve.recv_async().await.unwrap() != Aviso::Fora("full".into()) {} };
         tokio::time::timeout(Duration::from_secs(5), espera).await.unwrap();

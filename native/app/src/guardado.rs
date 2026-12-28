@@ -27,6 +27,8 @@ pub struct Guardado {
     pub versao: String,
     pub sons: bool,
     pub mic_ao_entrar: bool,
+    /// Passar sempre pelo servidor do Go Live. Só conta com o recurso do plano; o ajuste fica se o plano acabar.
+    pub pelo_servidor: bool,
     /// Começar salas públicas, que aparecem na lista do Go Live.
     pub publica: bool,
     /// Ver a própria tela na chamada.
@@ -108,6 +110,8 @@ pub const PRONTAS: [Pronta; 5] = [
 pub const PRO_1440: &str = "quality_1440p";
 pub const PRO_4K: &str = "quality_2160p";
 pub const PRO_120: &str = "fps_120";
+/// Impedir conexões diretas.
+pub const PRO_SERVIDOR: &str = "force_relay";
 pub const PRO_TAXA: &str = "bitrate_maximo";
 /// Até aqui a taxa é de todos.
 const TAXA_LIVRE: u32 = 8000;
@@ -228,6 +232,7 @@ impl Default for Guardado {
             versao: String::new(),
             sons: true,
             mic_ao_entrar: false,
+            pelo_servidor: false,
             publica: false,
             previa: true,
             so_transmissoes: false,

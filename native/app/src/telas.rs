@@ -1111,6 +1111,15 @@ impl Janela {
                         chave("ch-mic", self.g.mic_ao_entrar, &c).on_click(cx.listener(|j, _, _, cx| j.trocar_mic_ao_entrar(cx))),
                     )),
             )
+            // Só aparece para quem tem, como no site.
+            .when(self.tem(crate::guardado::PRO_SERVIDOR), |d| {
+                d.child(bloco("Conexão").child(opcao(
+                    "Passar sempre pelo servidor do Go Live",
+                    "Em vez da conexão direta. Os outros não veem o seu IP, mas pode ter mais atraso e menos qualidade. \
+                     Vale a partir da próxima chamada.",
+                    chave("ch-servidor", self.g.pelo_servidor, &c).on_click(cx.listener(|j, _, _, cx| j.trocar_pelo_servidor(cx))),
+                )))
+            })
             .child(
                 bloco("Privacidade").child(opcao(
                     "Lembrar das salas em que entrei",
@@ -1851,7 +1860,7 @@ impl Janela {
                 b(
                     "b-som",
                     if ch.surdo { "surdo" } else { "som" },
-                    if ch.surdo { "Sem ouvir" } else { "Ouvindo" },
+                    if ch.surdo { "Sem vozes" } else { "Vozes" },
                     if ch.surdo { c.perigo } else { c.suave },
                 )
                 .on_click(cx.listener(|j, _, _, cx| j.trocar_surdo(cx))),
