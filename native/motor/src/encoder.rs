@@ -517,7 +517,7 @@ impl Dentro {
             &format!(
                 "queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream \
                  ! capssetter caps=video/x-raw,framerate={}/1 ! {} \
-                 ! {}{},width={largura},height={altura} \
+                 ! {}{},width={largura},height={altura},pixel-aspect-ratio=1/1 \
                  {}! {codificar} ! appsink name=saida sync=false max-buffers=4",
                 n.fps,
                 m.converter(),
@@ -714,6 +714,8 @@ fn manter_tamanho(p: &gst::Pipeline, memoria: Memoria) -> Result<()> {
         if memoria.recurso().is_some() {
             campos.set("format", "NV12");
         }
+        // Solto, o ponto da imagem absorvia a troca de tamanho da fonte e saía com medidas absurdas no vídeo.
+        campos.set("pixel-aspect-ratio", gst::Fraction::new(1, 1));
         if let Some((l, a)) = c {
             campos.set("width", l);
             campos.set("height", a);
@@ -939,5 +941,47 @@ mod testes {
         c.previa((0, 0), &ver).unwrap();
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(c.parou(), None);
+    }
+
+    /// A janela mostrada muda de tamanho, e o vídeo continua dizendo que o ponto da imagem é quadrado.
+    #[test]
+    fn ponto_da_imagem_fica_quadrado_quando_a_fonte_muda() {
+        let _so_eu = crate::VEZ.lock().unwrap_or_else(|e| e.into_inner());
+        gst::init().unwrap();
+        let nivel = crate::niveis::por_nome("720p30").unwrap();
+        let c = Codificador::novo(Fonte::Teste, &[nivel], Hub::novo(1)).unwrap();
+        while c.codificados(0) == 0 {
+            c.ativar(0, true).unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut vistos = vec![];
+        let mut ver = || {
+            let enc = c.0.pipeline.iterate_recurse().into_iter().flatten().find(|e| e.name() == "enc");
+            let caps = enc.and_then(|e| e.static_pad("sink")?.current_caps());
+            if let Some(s) = caps.as_ref().and_then(|c| c.structure(0)) {
+                let p = s.get::<gst::Fraction>("pixel-aspect-ratio").map_or((1, 1), |p| (p.numer(), p.denom()));
+                let agora = (s.get::<i32>("width").unwrap(), s.get::<i32>("height").unwrap(), p);
+                if vistos.last() != Some(&agora) {
+                    vistos.push(agora);
+                }
+            }
+        };
+        let marca = c.0.pipeline.by_name("marca").unwrap();
+        let filtro = marca.static_pad("sink").unwrap().peer().unwrap().parent_element().unwrap();
+        for (l, a) in [(1920, 1080), (800, 900), (64, 1000), (1600, 64), (1378, 774), (1280, 720)] {
+            let caps = format!("video/x-raw,format=NV12,width={l},height={a},framerate=30/1");
+            filtro.set_property("caps", caps.parse::<gst::Caps>().unwrap());
+            for vez in 0..60 {
+                // O app demora um pouco a refazer o ramo no tamanho novo.
+                if vez > 30 {
+                    let _ = c.ativar(0, true);
+                }
+                ver();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        println!("{vistos:?} {:?}", c.parou());
+        assert_eq!(c.parou(), None);
+        assert!(vistos.len() > 3 && vistos.iter().all(|v| v.2 == (1, 1)), "{vistos:?}");
     }
 }
