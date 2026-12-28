@@ -1251,7 +1251,11 @@ mod testes {
             assert_eq!(volta.len(), p.arquivos.len(), "{}", p.id);
             for (n, b) in &volta {
                 let era = p.arquivos.iter().find(|(x, _)| x == n).unwrap().1;
-                let igual = if n.ends_with(".ttf") || n.ends_with(".jpg") || n.ends_with(".png") { b == era } else { b.trim_ascii() == era.trim_ascii() };
+                // No Windows, o git troca o fim das linhas dos textos.
+                let igual = match (std::str::from_utf8(b), std::str::from_utf8(era)) {
+                    (Ok(b), Ok(era)) => b.trim_end().lines().eq(era.trim_end().lines()),
+                    _ => b == era,
+                };
                 assert!(igual, "{}: {n}", p.id);
             }
             fs::remove_dir_all(&onde).unwrap();
