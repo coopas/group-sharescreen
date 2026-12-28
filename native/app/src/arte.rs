@@ -121,7 +121,7 @@ mod testes {
 
     #[test]
     fn tudo_o_que_se_desenha_existe() {
-        for f in ["janela.rs", "telas.rs"] {
+        for f in ["janela.rs", "telas.rs", "editor.rs"] {
             let fonte = std::fs::read_to_string(format!("{}/src/{f}", env!("CARGO_MANIFEST_DIR"))).unwrap_or_default();
             for p in fonte.split("(icone(\"").skip(1) {
                 let nome = p.split('"').next().unwrap();

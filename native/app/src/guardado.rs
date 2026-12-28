@@ -21,6 +21,8 @@ pub struct Guardado {
     pub escuro: Option<bool>,
     pub clara: usize,
     pub escura: usize,
+    /// O arquivo do tema da pessoa em uso. Vazio usa a paleta.
+    pub tema: Option<String>,
     /// A versão que abriu por último, para contar quando ela muda.
     pub versao: String,
     pub sons: bool,
@@ -64,21 +66,24 @@ pub struct Envio {
     pub texto: bool,
     pub cursor: bool,
     pub som: SomDaTela,
-    /// Os programas escolhidos, guardados mesmo quando vai o som inteiro.
-    pub apps: BTreeSet<String>,
+    /// Os programas que não vão no som. Guardados mesmo quando a tela vai muda.
+    pub fora: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SomDaTela {
+    /// Tudo o que toca, menos o que está em `Envio::fora`.
     Tudo,
-    Apps,
+    /// Até a 0.2 dava para escolher só alguns apps ("apps"). Quem usava começa sem som: virar "tudo" mostraria à sala
+    /// o que a pessoa não escolheu mostrar.
+    #[serde(alias = "apps")]
     Nenhum,
 }
 
 impl Default for Envio {
     fn default() -> Self {
-        Self { altura: 1080, fps: 60, kbps: None, texto: false, cursor: true, som: SomDaTela::Tudo, apps: BTreeSet::new() }
+        Self { altura: 1080, fps: 60, kbps: None, texto: false, cursor: true, som: SomDaTela::Tudo, fora: BTreeSet::new() }
     }
 }
 
@@ -165,8 +170,8 @@ impl Envio {
 
     pub fn escolha(&self) -> Option<Escolha> {
         match self.som {
-            SomDaTela::Tudo => Some(Escolha::Tudo),
-            SomDaTela::Apps => Some(Escolha::So(self.apps.clone())),
+            SomDaTela::Tudo if self.fora.is_empty() => Some(Escolha::Tudo),
+            SomDaTela::Tudo => Some(Escolha::Menos(self.fora.clone())),
             SomDaTela::Nenhum => None,
         }
     }
@@ -219,6 +224,7 @@ impl Default for Guardado {
             escuro: None,
             clara: 0,
             escura: 0,
+            tema: None,
             versao: String::new(),
             sons: true,
             mic_ao_entrar: false,
@@ -338,6 +344,16 @@ mod testes {
                 assert!(motor::niveis::por_nome(&e.nivel()).is_some(), "{}", e.nivel());
             }
         }
+    }
+
+    #[test]
+    fn quem_escolhia_so_alguns_apps_nao_passa_a_mandar_tudo() {
+        let velho: Envio = serde_json::from_str(r#"{"altura":1080,"som":"apps","apps":["Jogo"]}"#).unwrap();
+        assert_eq!(velho.escolha(), None);
+        let mut e = Envio::default();
+        assert_eq!(e.escolha(), Some(Escolha::Tudo), "de fábrica vai tudo");
+        e.fora.insert("Discord".into());
+        assert_eq!(e.escolha(), Some(Escolha::Menos(["Discord".to_owned()].into())));
     }
 
     #[test]

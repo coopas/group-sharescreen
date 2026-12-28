@@ -24,7 +24,7 @@ Cliente nativo e **não oficial** do [Go Live](https://golive.nemtudo.me), feito
 
 - **Entra nas mesmas salas.** Cole um link ou código, procure uma sala ou comece a sua, pública ou privada. Quem está no site vê e ouve você normalmente.
 - **Mostra a tela do seu jeito.** Prontos para jogo, filme, texto ou internet fraca, e ajustes técnicos para quem quiser: resolução, quadros por segundo, limite de Mbps e cursor.
-- **Escolhe de quais apps vai o som.** O computador todo, só alguns programas ou nada. A voz da própria chamada nunca volta para a sala.
+- **Tira do som os apps que você quiser.** Vai tudo o que toca no computador, e você desmarca o que a sala não deve ouvir. Um app que começa a tocar depois entra sozinho. A voz da própria chamada nunca volta para a sala.
 - **Mostra o que está indo.** Você vê a sua própria tela na chamada, e pode esconder.
 - **Usa a sua conta.** O login é na página do próprio Go Live: usuário e senha ou Discord. O app só guarda a sessão.
 - **Troca sem parar.** Mude de janela, de qualidade ou de som com a transmissão no ar.
@@ -34,14 +34,15 @@ Cliente nativo e **não oficial** do [Go Live](https://golive.nemtudo.me), feito
 - **Edita o seu perfil.** Foto, nome, usuário e frase, os mesmos do site.
 - **Continua no ícone perto do relógio.** Fechar a janela não derruba a chamada; o botão direito no ícone fecha de vez. Também pode abrir com o computador.
 - **Se atualiza sozinho.** Baixa a versão nova fora das chamadas, confere e troca quando ninguém está usando.
-- **Tem a sua cara.** 12 paletas claras e 12 escuras, favoritos e últimas chamadas.
+- **Se vira em rede ruim.** Quando a imagem de alguém trava, o app percebe e pede outra sozinho, e espera mais pelos pedaços que se perdem. O botão direito em uma tela diz como ela está chegando e de que lado está o problema.
+- **Tem a sua cara.** 12 paletas claras, 12 escuras e os [**seus próprios temas**](native/docs/temas.md): cada cor, cantos, fonte, tamanho do texto, degradês, animações e imagem de fundo, em um editor dentro do app. Também dá para copiar um guia, pedir o tema a uma IA e colar a resposta.
 
 | | |
 | --- | --- |
 | ![Escolha do que mostrar e de quais apps vai o som](docs/rust/mostrar-tela.webp) | ![Ajustes com a tela no ar](docs/rust/tela-no-ar.webp) |
 | ![Só as telas, com as pessoas em uma faixa](docs/rust/so-telas.webp) | ![Edição do perfil](docs/rust/perfil.webp) |
 | ![Barra encolhida e uma transmissão fechada](docs/rust/barra-curta.webp) | ![Tela inicial clara](docs/rust/inicio-claro.webp) |
-| ![Paletas de cores](docs/rust/paletas.webp) | |
+| ![Editor de temas](docs/rust/editor-de-temas.webp) | ![Temas feitos pela pessoa](docs/rust/temas.webp) |
 
 ## Instalar
 
@@ -66,7 +67,7 @@ Baixe na página de [**versões**](https://github.com/coopas/group-sharescreen/r
 
 A partir da 0.2, o instalador do Windows, o .zip, o AppImage e o .tar.gz se atualizam sozinhos pelas versões deste repositório. Dá para desligar em Ajustes.
 Quem usa .deb, .rpm ou o pacote do Arch recebe um aviso no app e instala a nova do mesmo jeito que a primeira, porque isso pede a senha do sistema.
-Se você tem a 0.1, instale a 0.2 por cima uma vez.
+Se você tem a 0.1, instale a versão nova por cima uma vez.
 
 ## Comparação com o app oficial
 
@@ -107,11 +108,13 @@ São medidas da versão 0.1, de uma rodada, em uma placa só. Repita com `native
 
 ## O que ainda não está pronto
 
-Versão 0.2: funciona, mas é nova. O que você precisa saber antes de usar:
+Versão 0.3: funciona, mas é nova. O que você precisa saber antes de usar:
 
 - **Windows:** nossos testes rodam em uma máquina virtual, sem placa de vídeo. Uma pessoa com RTX 3060 transmite bem, mas a 0.1 fechava sozinha de vez em quando. A 0.2 se recupera de várias falhas de placa e driver que podem causar isso, e ainda falta confirmar que resolveu. Se cair, o app mostra um relatório para você copiar, sem enviar nada sozinho.
 - **Placas NVIDIA e Intel:** nós só testamos em uma AMD. Sem placa compatível, a transmissão vai até 720p30.
 - **Chamadas longas ou cheias:** os testes com pessoas de verdade foram curtos. Microfone real, muita gente e horas de uso ainda precisam de mais prova.
+- **Sem um app no som, no Windows:** tirar um app também tira o programa que o abriu, quando é ele que faz som. É melhor faltar um som do que a sala ouvir o que você tirou.
+- **Rede com perda:** para não travar, a imagem pode chegar até 0,4 s depois do que aconteceu.
 - **Internet muito fraca (1,5 Mbps):** a imagem desce para 576p e pode engasgar de vez em quando.
 - **Login com Google:** o Google pode recusar a janela de login do app. Use usuário e senha ou Discord.
 - **Não tem:** mudar os quadros de lugar arrastando, enviar câmera, mostrar duas telas ao mesmo tempo, escolher o microfone dentro do app, amigos, grupos, conversas diretas, imagens no chat, ferramentas da sala e gravação. Para isso, use o app oficial.
@@ -139,7 +142,8 @@ Para provar que um pacote captura a tela em um KDE de verdade, use `native/pacot
 
 | Pasta | Conteúdo |
 | --- | --- |
-| [`native/app`](native/app) | Janela, telas e cores (GPUI) |
+| [`native/app`](native/app) | Janela, telas, cores e temas (GPUI) |
+| [`native/docs/temas.md`](native/docs/temas.md) | Guia de temas, para pessoas e para IAs |
 | [`native/motor`](native/motor) | Conversa com o servidor, captura, som, vídeo e adaptação à rede (GStreamer) |
 | [`native/captcha`](native/captcha) | Janela do login e da verificação oficiais |
 | [`native/pacotes`](native/pacotes) | Receitas dos pacotes e a prova em cada distro |

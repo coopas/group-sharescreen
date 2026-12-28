@@ -10,6 +10,7 @@ use crate::{
     perfil::Editando,
     sala::{Conexao, EU, PAUSA, Pausa, Pedido},
     sons::Som,
+    temas::{self, canto, dura, estilo, letra},
 };
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Bounds, BoxShadow, ClickEvent, Context, Decorations, Div, Entity, FontWeight,
@@ -17,21 +18,24 @@ use gpui::{
     SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage, Window, canvas, div, hsla,
     img, point, prelude::FluentBuilder, px, relative, svg,
 };
-use motor::{links, proto::Pessoa};
-use std::{cell::Cell, collections::HashSet, rc::Rc, sync::Arc, time::Duration};
+use motor::{links, proto::Pessoa, saude::{Lado, Saude}};
+use std::{cell::Cell, collections::HashSet, rc::Rc, sync::Arc};
 
 const LATERAL: f32 = 248.;
 /// Só com os ícones.
 const LATERAL_CURTA: f32 = 68.;
 const COLUNA: f32 = 236.;
 
-type Cx<'a> = Context<'a, Janela>;
+pub type Cx<'a> = Context<'a, Janela>;
+
+/// Um ícone de aviso que se vê sobre qualquer etiqueta escura.
+const MUDO_NO_VIDEO: Hsla = Hsla { h: 0.02, s: 1., l: 0.75, a: 1. };
 
 fn suave(t: f32) -> f32 {
     1. - (1. - t).powi(5)
 }
 
-fn icone(nome: &'static str, cor: Hsla) -> gpui::Svg {
+pub fn icone(nome: &'static str, cor: Hsla) -> gpui::Svg {
     svg().path(nome).size(px(19.)).flex_none().text_color(cor)
 }
 
@@ -45,48 +49,48 @@ impl Render for Dica {
             .mt(px(14.))
             .px(px(10.))
             .py(px(6.))
-            .rounded(px(9.))
+            .rounded(canto(9.))
             .bg(self.1.tinta)
             .text_color(self.1.folha[0])
-            .font_family("Outfit")
-            .text_size(px(13.))
+            .font_family(estilo(|e| e.fonte.clone()))
+            .text_size(letra(13.))
             .child(self.0.clone())
     }
 }
 
-fn dica(t: impl Into<SharedString>, c: &Cores) -> impl Fn(&mut Window, &mut gpui::App) -> gpui::AnyView + 'static {
+pub fn dica(t: impl Into<SharedString>, c: &Cores) -> impl Fn(&mut Window, &mut gpui::App) -> gpui::AnyView + 'static {
     let (t, c) = (t.into(), *c);
     move |_, cx| gpui::AppContext::new(cx, |_| Dica(t.clone(), c)).into()
 }
 
 fn sombra(c: &Cores) -> Vec<BoxShadow> {
     vec![BoxShadow {
-        color: c.sombra,
-        offset: point(px(0.), px(18.)),
-        blur_radius: px(44.),
+        color: c.sombra.opacity(estilo(|e| e.sombra).min(1.)),
+        offset: point(px(0.), px(18. * estilo(|e| e.sombra))),
+        blur_radius: px(44. * estilo(|e| e.sombra)),
         spread_radius: px(-20.),
         inset: false,
     }]
 }
 
-fn linha() -> Div {
+pub fn linha() -> Div {
     div().flex().items_center()
 }
 
-fn coluna() -> Div {
+pub fn coluna() -> Div {
     div().flex().flex_col()
 }
 
-fn titulo(t: impl Into<SharedString>) -> Div {
-    div().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).child(t.into())
+pub fn titulo(t: impl Into<SharedString>) -> Div {
+    div().text_size(letra(20.)).font_weight(FontWeight::SEMIBOLD).child(t.into())
 }
 
-fn secao(t: impl Into<SharedString>, c: &Cores) -> Div {
-    div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(c.fraca).child(t.into())
+pub fn secao(t: impl Into<SharedString>, c: &Cores) -> Div {
+    div().text_size(letra(12.)).font_weight(FontWeight::SEMIBOLD).text_color(c.fraca).child(t.into())
 }
 
 /// Botão cheio (uma ação por tela) ou claro.
-fn botao(id: impl Into<gpui::ElementId>, rotulo: impl Into<SharedString>, cheio: bool, c: &Cores) -> Stateful<Div> {
+pub fn botao(id: impl Into<gpui::ElementId>, rotulo: impl Into<SharedString>, cheio: bool, c: &Cores) -> Stateful<Div> {
     botao_vazio(id, cheio, c).child(rotulo.into())
 }
 
@@ -103,7 +107,7 @@ fn botao_vazio(id: impl Into<gpui::ElementId>, cheio: bool, c: &Cores) -> Statef
         .gap(px(8.))
         .justify_center()
         .flex_none()
-        .rounded(px(12.))
+        .rounded(canto(12.))
         .bg(fundo)
         .text_color(texto)
         .font_weight(FontWeight::MEDIUM)
@@ -114,14 +118,14 @@ fn botao_vazio(id: impl Into<gpui::ElementId>, cheio: bool, c: &Cores) -> Statef
         .active(|s| s.opacity(0.75))
 }
 
-fn botao_icone(id: impl Into<gpui::ElementId>, nome: &'static str, cor: Hsla, c: &Cores) -> Stateful<Div> {
+pub fn botao_icone(id: impl Into<gpui::ElementId>, nome: &'static str, cor: Hsla, c: &Cores) -> Stateful<Div> {
     let passa = c.ficha;
     linha()
         .id(id.into())
         .size(px(34.))
         .flex_none()
         .justify_center()
-        .rounded(px(10.))
+        .rounded(canto(10.))
         .cursor_pointer()
         .hover(move |s| s.bg(passa))
         .active(|s| s.opacity(0.6))
@@ -152,7 +156,7 @@ fn retrato(nome: &str, lado: f32, c: &Cores) -> Div {
         .size(px(lado))
         .flex_none()
         .p(px(lado * 0.07))
-        .rounded(px(lado * 0.33))
+        .rounded(canto(lado * 0.33))
         .bg([c.destaque_leve, c.mata.opacity(0.26), c.noite.opacity(0.24)][fundo(nome)])
         .child(img(bicho(nome)).size_full().object_fit(ObjectFit::Contain))
 }
@@ -160,18 +164,18 @@ fn retrato(nome: &str, lado: f32, c: &Cores) -> Div {
 /// A foto da pessoa; sem ela, o bicho do nome.
 fn rosto(foto: Option<Arc<RenderImage>>, nome: &str, lado: f32, c: &Cores) -> Div {
     let Some(f) = foto else { return retrato(nome, lado, c) };
-    let canto = px(lado * 0.33);
+    let raio = canto(lado * 0.33);
     div()
         .size(px(lado))
         .flex_none()
-        .rounded(canto)
+        .rounded(raio)
         .overflow_hidden()
         .bg(c.ficha)
-        .child(img(f).size_full().rounded(canto).object_fit(ObjectFit::Cover))
+        .child(img(f).size_full().rounded(raio).object_fit(ObjectFit::Cover))
 }
 
 /// Uma régua de arrastar, de 0 a 1.
-fn regua(id: SharedString, v: f32, c: &Cores, cx: &mut Cx, muda: impl Fn(&mut Janela, f32, &mut Cx) + 'static) -> Stateful<Div> {
+pub fn regua(id: SharedString, v: f32, c: &Cores, cx: &mut Cx, muda: impl Fn(&mut Janela, f32, &mut Cx) + 'static) -> Stateful<Div> {
     let onde: Rc<Cell<Bounds<Pixels>>> = Rc::default();
     let (muda, mede) = (Rc::new(muda), onde.clone());
     let em = move |x: Pixels, onde: Bounds<Pixels>| ((x - onde.left()) / onde.size.width.max(px(1.))).clamp(0., 1.);
@@ -200,12 +204,12 @@ fn regua(id: SharedString, v: f32, c: &Cores, cx: &mut Cx, muda: impl Fn(&mut Ja
         }))
 }
 
-fn caixa(campo: &Entity<Campo>, c: &Cores) -> Div {
+pub fn caixa(campo: &Entity<Campo>, c: &Cores) -> Div {
     linha()
         .h(px(40.))
         .px(px(14.))
         .gap(px(10.))
-        .rounded(px(12.))
+        .rounded(canto(12.))
         .bg(c.campo)
         .border_1()
         .border_color(c.borda)
@@ -240,6 +244,7 @@ impl Render for Janela {
         }
         let dentro: AnyElement = match self.pagina {
             Pagina::Chamada if em_sala => self.chamada(window, cx),
+            Pagina::Ajustes if self.editor.is_some() => self.editor_de_tema(cx),
             Pagina::Ajustes => self.ajustes(cx),
             _ => self.inicio(cx),
         };
@@ -257,11 +262,11 @@ impl Render for Janela {
                     .min_w_0()
                     .h_full()
                     .overflow_hidden()
-                    .when(!cheia, |d| d.rounded(px(22.)).bg(degrade(135., c.folha)).shadow(sombra(&c)))
+                    .when(!cheia, |d| d.rounded(canto(22.)).bg(degrade(estilo(|e| e.angulo_folha), c.folha)).shadow(sombra(&c)))
                     .child(
                         div().size_full().relative().child(dentro).with_animation(
                             ("pagina", pagina),
-                            Animation::new(Duration::from_millis(240)).with_easing(suave),
+                            Animation::new(dura(240)).with_easing(suave),
                             |d, t| d.opacity(t).left(px((1. - t) * 22.)),
                         ),
                     ),
@@ -273,17 +278,32 @@ impl Render for Janela {
             .flex_col()
             .relative()
             .track_focus(&self.foco)
-            .bg(degrade(180., c.fundo))
-            .font_family("Outfit")
+            .bg(degrade(estilo(|e| e.angulo_fundo), c.fundo))
+            .font_family(temas::FONTE)
             .text_size(px(14.))
             .text_color(c.tinta)
             .on_key_down(cx.listener(Self::tecla))
-            .when(sem_moldura && !cheia, |d| d.child(self.moldura()))
-            .child(div().flex_1().min_h_0().child(corpo))
-            .children(self.cartao_do_parceiro(cx))
-            .children(self.recado.clone().map(|r| recado(r, &c)))
-            .children(self.dialogo(window, cx))
-            .children(self.pausa(window, cx))
+            .child(
+                // Só o que está aqui dentro segue a fonte e o tamanho de texto do tema.
+                coluna()
+                    .size_full()
+                    .relative()
+                    .font_family(estilo(|e| e.fonte.clone()))
+                    .text_size(letra(14.))
+                    .children(self.imagem_do_tema.clone().filter(|_| !cheia).map(|i| {
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .opacity(estilo(|e| e.imagem_opacidade))
+                            .child(img(i).size_full().object_fit(ObjectFit::Cover))
+                    }))
+                    .when(sem_moldura && !cheia, |d| d.child(self.moldura()))
+                    .child(div().flex_1().min_h_0().child(corpo))
+                    .children(self.cartao_do_parceiro(cx))
+                    .children(self.recado.clone().map(|r| recado(r, &c)))
+                    .children(self.dialogo(window, cx))
+                    .children(self.pausa(window, cx)),
+            )
             // Por último: nada fica na frente dela.
             .child(marca(cx))
             .when(sem_moldura && !cheia && !window.is_maximized(), |d| d.children(bordas()))
@@ -322,14 +342,14 @@ fn recado(r: SharedString, c: &Cores) -> impl IntoElement {
             .max_w(px(560.))
             .px(px(18.))
             .py(px(12.))
-            .rounded(px(14.))
+            .rounded(canto(14.))
             .bg(c.tinta)
             .text_color(c.folha[0])
             .shadow(sombra(c))
             .child(r.clone())
             .with_animation(
                 SharedString::from(format!("recado-{r}")),
-                Animation::new(Duration::from_millis(220)).with_easing(suave),
+                Animation::new(dura(220)).with_easing(suave),
                 |d, t| d.opacity(t).mt(px((t - 1.) * 16.)),
             ),
     )
@@ -402,8 +422,8 @@ impl Janela {
                 .h(px(40.))
                 .gap(px(12.))
                 .flex_none()
-                .rounded(px(12.))
-                .text_size(px(15.))
+                .rounded(canto(12.))
+                .text_size(letra(15.))
                 .cursor_pointer()
                 .map(|d| if curta { d.justify_center().tooltip(dica(nome, &c)) } else { d.px(px(10.)) })
                 .map(|d| {
@@ -440,7 +460,7 @@ impl Janela {
             .size(px(34.))
             .flex_none()
             .justify_center()
-            .rounded(px(11.))
+            .rounded(canto(11.))
             .bg(c.destaque)
             .child(icone("tela", c.no_destaque));
         coluna()
@@ -449,8 +469,8 @@ impl Janela {
             .h_full()
             .p(px(12.))
             .gap(px(2.))
-            .rounded(px(22.))
-            .bg(degrade(155., c.painel))
+            .rounded(canto(22.))
+            .bg(degrade(estilo(|e| e.angulo_painel), c.painel))
             .shadow(sombra(&c))
             .child(if curta {
                 coluna().items_center().gap(px(6.)).pt(px(7.)).mb(px(6.)).flex_none().child(logo).child(encolhe)
@@ -461,7 +481,7 @@ impl Janela {
                     .mb(px(6.))
                     .gap(px(12.))
                     .flex_none()
-                    .text_size(px(18.))
+                    .text_size(letra(18.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(logo)
                     .child(div().flex_1().min_w_0().truncate().child("Go Live Rust"))
@@ -487,7 +507,7 @@ impl Janela {
                         .id("voltar")
                         .h(px(44.))
                         .gap(px(if curta { 6. } else { 10. }))
-                        .rounded(px(12.))
+                        .rounded(canto(12.))
                         .bg(c.destaque_leve)
                         .cursor_pointer()
                         .map(|d| if curta { d.justify_center().tooltip(dica(sala.clone(), &c)) } else { d.px(px(10.)) })
@@ -520,7 +540,7 @@ impl Janela {
                             div()
                                 .px(px(10.))
                                 .pb(px(8.))
-                                .text_size(px(13.))
+                                .text_size(letra(13.))
                                 .text_color(c.fraca)
                                 .child("Toque na estrela de uma sala para ela ficar aqui."),
                         )
@@ -535,7 +555,7 @@ impl Janela {
             .child(self.cartao_da_pessoa(cx))
             .with_animation(
                 ("lateral", curta as usize),
-                Animation::new(Duration::from_millis(200)).with_easing(suave),
+                Animation::new(dura(200)).with_easing(suave),
                 |d, t| d.opacity(0.35 + 0.65 * t),
             )
     }
@@ -558,7 +578,7 @@ impl Janela {
                 .gap(px(10.))
                 .mt(px(8.))
                 .flex_none()
-                .rounded(px(16.))
+                .rounded(canto(16.))
                 .bg(c.destaque_leve)
                 .cursor_pointer()
                 .when(curta, |d| d.justify_center().tooltip(dica(format!("{nome}: {}", acao.to_lowercase()), &c)))
@@ -569,7 +589,7 @@ impl Janela {
                             .flex_1()
                             .min_w_0()
                             .child(div().truncate().font_weight(FontWeight::SEMIBOLD).child(nome))
-                            .child(div().text_size(px(12.)).text_color(c.destaque_texto).child(acao)),
+                            .child(div().text_size(letra(12.)).text_color(c.destaque_texto).child(acao)),
                     )
                 })
                 .on_click(cx.listener(move |j, _, _, cx| {
@@ -590,7 +610,7 @@ impl Janela {
             .map(|d| if curta { d.justify_center().tooltip(dica(nome.clone(), &c)) } else { d.px(px(10.)) })
             .gap(px(10.))
             .flex_none()
-            .rounded(px(12.))
+            .rounded(canto(12.))
             .cursor_pointer()
             .hover(move |s| s.bg(passa))
             .child(retrato(&sala, 28., &c))
@@ -642,7 +662,7 @@ impl Janela {
             .gap(px(10.))
             .mt(px(8.))
             .flex_none()
-            .rounded(px(16.))
+            .rounded(canto(16.))
             .bg(c.ficha)
             .child(rosto(self.minha_foto(), &nome, 36., &c))
             .child(
@@ -659,7 +679,7 @@ impl Janela {
                     )
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(letra(12.))
                             .text_color(c.fraca)
                             .child(if self.conta.is_some() { "Conta Go Live" } else { "Convidado" }),
                     )
@@ -699,7 +719,7 @@ impl Janela {
             (false, _) => format!("{}000000", links::sala_privada(&nome)),
         };
         let grande = |campo, desenho| {
-            caixa(campo, &c).flex_1().min_w_0().h(px(52.)).rounded(px(15.)).text_size(px(17.)).child(icone(desenho, c.fraca))
+            caixa(campo, &c).flex_1().min_w_0().h(px(52.)).rounded(canto(15.)).text_size(letra(17.)).child(icone(desenho, c.fraca))
         };
         let lado = |id: &'static str, desenho, rotulo: &'static str, esta: bool, cx: &mut Cx| {
             linha()
@@ -707,7 +727,7 @@ impl Janela {
                 .h(px(38.))
                 .px(px(11.))
                 .gap(px(6.))
-                .rounded(px(11.))
+                .rounded(canto(11.))
                 .cursor_pointer()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(if esta { c.destaque_texto } else { c.suave })
@@ -721,7 +741,7 @@ impl Janela {
             .p(px(18.))
             .gap(px(12.))
             .flex_none()
-            .rounded(px(20.))
+            .rounded(canto(20.))
             .bg(c.cartao)
             .border_1()
             .border_color(c.borda)
@@ -735,7 +755,7 @@ impl Janela {
                         .px(px(12.))
                         .gap(px(7.))
                         .flex_none()
-                        .rounded(px(12.))
+                        .rounded(canto(12.))
                         .cursor_pointer()
                         .font_weight(FontWeight::MEDIUM)
                         .bg(if mic { c.destaque_leve } else { c.ficha })
@@ -753,8 +773,8 @@ impl Janela {
                         botao("entrar", "Entrar", true, &c)
                             .h(px(52.))
                             .w(px(116.))
-                            .rounded(px(15.))
-                            .text_size(px(16.))
+                            .rounded(canto(15.))
+                            .text_size(letra(16.))
                             .on_click(cx.listener(|j, _, w, cx| j.entrar_do_campo(w, cx))),
                     ),
             )
@@ -765,7 +785,7 @@ impl Janela {
                         .p(px(3.))
                         .gap(px(2.))
                         .flex_none()
-                        .rounded(px(14.))
+                        .rounded(canto(14.))
                         .bg(c.ficha)
                         .child(lado("privada", "cadeado", "Privada", !publica, cx))
                         .child(lado("publica", "globo", "Pública", publica, cx)),
@@ -779,8 +799,8 @@ impl Janela {
                         botao("comecar", "Começar", false, &c)
                             .h(px(52.))
                             .w(px(116.))
-                            .rounded(px(15.))
-                            .text_size(px(16.))
+                            .rounded(canto(15.))
+                            .text_size(letra(16.))
                             .bg(c.destaque_leve)
                             .text_color(c.destaque_texto)
                             .on_click(cx.listener(|j, _, w, cx| j.criar_sala(w, cx))),
@@ -789,7 +809,7 @@ impl Janela {
             .child(
                 coluna()
                     .gap(px(2.))
-                    .text_size(px(13.))
+                    .text_size(letra(13.))
                     .text_color(c.fraca)
                     .child(if publica {
                         "Aparece na lista do Go Live: qualquer pessoa pode entrar."
@@ -872,9 +892,9 @@ impl Janela {
                             .flex_1()
                             .min_w_0()
                             .child(
-                                div().truncate().text_size(px(16.)).font_weight(FontWeight::MEDIUM).child(s.codigo),
+                                div().truncate().text_size(letra(16.)).font_weight(FontWeight::MEDIUM).child(s.codigo),
                             )
-                            .child(div().truncate().text_size(px(13.)).text_color(c.fraca).child(resumo)),
+                            .child(div().truncate().text_size(letra(13.)).text_color(c.fraca).child(resumo)),
                     )
                     .child(
                         botao_icone(
@@ -931,14 +951,14 @@ impl Janela {
                 linha()
                     .pt(px(16.))
                     .justify_between()
-                    .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child("Últimas chamadas"))
+                    .child(div().text_size(letra(16.)).font_weight(FontWeight::SEMIBOLD).child("Últimas chamadas"))
                     .when(!ultimas.is_empty(), |d| {
                         d.child(
                             div()
                                 .id("limpar")
                                 .px(px(6.))
                                 .cursor_pointer()
-                                .text_size(px(13.))
+                                .text_size(letra(13.))
                                 .text_color(c.destaque_texto)
                                 .child("Limpar")
                                 .on_click(cx.listener(|j, _, _, cx| j.esquecer(None, cx))),
@@ -962,7 +982,7 @@ impl Janela {
                     .h(px(50.))
                     .px(px(6.))
                     .gap(px(10.))
-                    .rounded(px(12.))
+                    .rounded(canto(12.))
                     .cursor_pointer()
                     .hover(move |s| s.bg(passa))
                     .child(retrato(&r.sala, 34., &c))
@@ -976,7 +996,7 @@ impl Janela {
                                     .font_weight(FontWeight::MEDIUM)
                                     .child(links::nome_da_sala(&r.sala).to_owned()),
                             )
-                            .child(div().text_size(px(12.)).text_color(c.fraca).child(ha_quanto(r.quando))),
+                            .child(div().text_size(letra(12.)).text_color(c.fraca).child(ha_quanto(r.quando))),
                     )
                     .child(
                         botao_icone(("esquece", i), "fechar", c.fraca, &c)
@@ -1000,11 +1020,11 @@ impl Janela {
             coluna()
                 .gap(px(12.))
                 .p(px(18.))
-                .rounded(px(16.))
+                .rounded(canto(16.))
                 .bg(c.cartao)
                 .border_1()
                 .border_color(c.borda)
-                .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child(t))
+                .child(div().text_size(letra(16.)).font_weight(FontWeight::SEMIBOLD).child(t))
         };
         let opcao = |nome: &'static str, detalhe: &'static str, chave: Stateful<Div>| {
             linha()
@@ -1014,7 +1034,7 @@ impl Janela {
                         .flex_1()
                         .min_w_0()
                         .child(div().font_weight(FontWeight::MEDIUM).child(nome))
-                        .child(div().text_size(px(13.)).text_color(c.fraca).child(detalhe)),
+                        .child(div().text_size(letra(13.)).text_color(c.fraca).child(detalhe)),
                 )
                 .child(chave)
         };
@@ -1027,7 +1047,7 @@ impl Janela {
                         .flex_1()
                         .min_w_0()
                         .child(div().truncate().font_weight(FontWeight::SEMIBOLD).child(conta.nome.clone()))
-                        .child(div().text_size(px(13.)).text_color(c.fraca).child("Seu nome nas salas vem da conta.")),
+                        .child(div().text_size(letra(13.)).text_color(c.fraca).child("Seu nome nas salas vem da conta.")),
                 )
                 .child(
                     botao("editar-perfil", "Editar perfil", true, &c)
@@ -1070,7 +1090,8 @@ impl Janela {
             .child(
                 bloco("Aparência")
                     .child(self.modos(cx))
-                    .child(self.paletas(cx)),
+                    .child(self.paletas(cx))
+                    .child(self.temas_da_pessoa(cx)),
             )
             .child(
                 bloco("Som")
@@ -1163,7 +1184,7 @@ impl Janela {
         let agora = self.g.escuro;
         linha().gap(px(8.)).children([("Como o sistema", None), ("Claro", Some(false)), ("Escuro", Some(true))].map(
             |(nome, v)| {
-                botao(nome, nome, agora == v, &c).on_click(cx.listener(move |j, _, w, cx| match v {
+                botao(nome, nome, agora == v && self.g.tema.is_none(), &c).on_click(cx.listener(move |j, _, w, cx| match v {
                     Some(e) => j.trocar_tema(e, cx),
                     None => {
                         let e = matches!(
@@ -1182,7 +1203,8 @@ impl Janela {
     fn paletas(&self, cx: &mut Cx) -> impl IntoElement {
         let c = self.cores;
         let escuro = self.escuro;
-        let atual = if escuro { self.g.escura } else { self.g.clara };
+        // Com um tema da pessoa, nenhuma paleta de fábrica está em uso.
+        let atual = if self.g.tema.is_some() { usize::MAX } else if escuro { self.g.escura } else { self.g.clara };
         div().flex().flex_wrap().gap(px(10.)).children((0..cores::QUANTAS).map(|i| {
             let p = cores::paleta(escuro, i);
             coluna()
@@ -1190,34 +1212,11 @@ impl Janela {
                 .w(px(112.))
                 .gap(px(6.))
                 .cursor_pointer()
-                .child(
-                    linha()
-                        .h(px(64.))
-                        .p(px(8.))
-                        .gap(px(6.))
-                        .items_start()
-                        .rounded(px(14.))
-                        .border_2()
-                        .border_color(if i == atual { c.destaque } else { c.borda })
-                        .bg(degrade(180., p.fundo))
-                        .child(div().w(px(18.)).h_full().rounded(px(6.)).bg(p.painel[0]))
-                        .child(
-                            coluna()
-                                .flex_1()
-                                .h_full()
-                                .p(px(6.))
-                                .gap(px(5.))
-                                .rounded(px(6.))
-                                .bg(p.folha[0])
-                                .child(div().h(px(5.)).w(relative(0.7)).rounded_full().bg(p.tinta))
-                                .child(div().h(px(5.)).w(relative(0.5)).rounded_full().bg(p.fraca))
-                                .child(div().h(px(9.)).w(relative(0.45)).rounded(px(3.)).bg(p.destaque)),
-                        ),
-                )
+                .child(amostra(&p, i == atual, &c))
                 .child(
                     div()
                         .text_center()
-                        .text_size(px(13.))
+                        .text_size(letra(13.))
                         .when(i == atual, |d| d.font_weight(FontWeight::SEMIBOLD))
                         .child(cores::nome(escuro, i)),
                 )
@@ -1227,6 +1226,32 @@ impl Janela {
                 }))
         }))
     }
+}
+
+/// Uma janela em miniatura com as cores de um tema.
+pub fn amostra(p: &Cores, aqui: bool, c: &Cores) -> Div {
+    linha()
+        .h(px(64.))
+        .p(px(8.))
+        .gap(px(6.))
+        .items_start()
+        .rounded(canto(14.))
+        .border_2()
+        .border_color(if aqui { c.destaque } else { c.borda })
+        .bg(degrade(180., p.fundo))
+        .child(div().w(px(18.)).h_full().rounded(canto(6.)).bg(p.painel[0]))
+        .child(
+            coluna()
+                .flex_1()
+                .h_full()
+                .p(px(6.))
+                .gap(px(5.))
+                .rounded(canto(6.))
+                .bg(p.folha[0])
+                .child(div().h(px(5.)).w(relative(0.7)).rounded_full().bg(p.tinta))
+                .child(div().h(px(5.)).w(relative(0.5)).rounded_full().bg(p.fraca))
+                .child(div().h(px(9.)).w(relative(0.45)).rounded(canto(3.)).bg(p.destaque)),
+        )
 }
 
 // --- chamada ---
@@ -1356,7 +1381,7 @@ impl Janela {
             self.em_grade(todos, window, cx)
         };
         if self.cheia {
-            return div().size_full().bg(gpui::black()).child(palco).into_any_element();
+            return div().size_full().bg(c.video).child(palco).into_any_element();
         }
         let conversa = self.ch.as_ref().is_some_and(|c| c.conversa_aberta);
         coluna()
@@ -1398,7 +1423,7 @@ impl Janela {
                 .flex_none()
                 .gap(px(8.))
                 .overflow_x_scroll()
-                .child(div().flex_none().text_size(px(13.)).text_color(c.fraca).child("Você fechou"))
+                .child(div().flex_none().text_size(letra(13.)).text_color(c.fraca).child("Você fechou"))
                 .children(l.into_iter().map(|(id, canal, nome)| {
                     botao_vazio(SharedString::from(format!("volta-{id}-{canal}")), false, &c)
                         .h(px(32.))
@@ -1426,10 +1451,10 @@ impl Janela {
                 .pr(px(12.))
                 .gap(px(8.))
                 .flex_none()
-                .rounded(px(12.))
+                .rounded(canto(12.))
                 .bg(c.ficha)
                 .border_2()
-                .border_color(if l.fala { hsla(0.4, 0.7, 0.45, 1.) } else { gpui::transparent_black() })
+                .border_color(if l.fala { c.fala } else { gpui::transparent_black() })
                 .child(rosto(foto, &l.nome, 28., &c))
                 .child(div().max_w(px(130.)).truncate().child(l.rotulo()))
                 .when(!l.mic, |d| d.child(icone("mic-mudo", c.fraca).size(px(14.))))
@@ -1501,7 +1526,7 @@ impl Janela {
             .items_center()
             .justify_center()
             .gap(px(10.))
-            .rounded(px(14.))
+            .rounded(canto(14.))
             .bg(c.ficha)
             .child(img("onca.png").size(px(120.)))
             .child(titulo("Entrando na sala"))
@@ -1574,7 +1599,7 @@ impl Janela {
             .items_center()
             .justify_center()
             .gap(px(10.))
-            .rounded(px(14.))
+            .rounded(canto(14.))
             .bg(c.mata.opacity(0.16))
             .child(rosto(self.minha_foto(), &self.nome(), 120., &c))
             .child(titulo("Só você por aqui").mt(px(8.)))
@@ -1601,7 +1626,7 @@ impl Janela {
         let ch = self.ch.as_ref().expect("em chamada");
         let video = self.videos.get(&(l.id.clone(), l.canal.to_owned())).cloned();
         let tom = [c.destaque, c.mata, c.noite][fundo(&l.nome)];
-        let atras = if l.imagem() { gpui::black() } else { tom.opacity(0.22) };
+        let atras = if l.imagem() { c.video } else { tom.opacity(0.22) };
         let rotulo = l.rotulo();
         let foto = if l.eu { self.minha_foto() } else { self.foto(l.foto.as_deref()) };
         let som = l.som().filter(|_| !l.eu).map(|canal| (canal, self.som_de(&l.id, canal)));
@@ -1616,7 +1641,7 @@ impl Janela {
             .size_full()
             .relative()
             .overflow_hidden()
-            .rounded(px(if self.cheia { 0. } else { 14. }))
+            .rounded(canto(if self.cheia { 0. } else { 14. }))
             .bg(atras)
             .flex()
             .items_center()
@@ -1626,7 +1651,7 @@ impl Janela {
                 d.cursor_pointer()
                     .children(video.clone().map(|v| img_do_video(&v, window, cx)))
                     .when(video.is_none(), |d| {
-                        d.child(div().text_color(hsla(0., 0., 1., 0.75)).child("A imagem está chegando"))
+                        d.child(div().text_color(c.texto_video.opacity(0.75)).child("A imagem está chegando"))
                     })
                     // Quem envia recebe o tamanho deste quadro: não chega imagem maior do que se vê.
                     .child(
@@ -1676,10 +1701,10 @@ impl Janela {
                             .top(px(8.))
                             .px(px(10.))
                             .py(px(4.))
-                            .rounded(px(8.))
+                            .rounded(canto(8.))
                             .bg(c.destaque)
                             .text_color(c.no_destaque)
-                            .text_size(px(12.))
+                            .text_size(letra(12.))
                             .child("Mostrando sua tela · Ver"),
                     )
                 })
@@ -1694,13 +1719,13 @@ impl Janela {
                     .h(px(26.))
                     .px(px(10.))
                     .gap(px(6.))
-                    .rounded(px(8.))
-                    .bg(hsla(0., 0., 0., 0.68))
-                    .text_color(gpui::white())
-                    .text_size(px(13.))
+                    .rounded(canto(8.))
+                    .bg(c.sobre_video)
+                    .text_color(c.texto_video)
+                    .text_size(letra(13.))
                     .when(l.rosto(), |d| {
                         d.child(
-                            icone(if l.mic { "mic" } else { "mic-mudo" }, if l.mic { gpui::white() } else { hsla(0.02, 1., 0.75, 1.) })
+                            icone(if l.mic { "mic" } else { "mic-mudo" }, if l.mic { c.texto_video } else { MUDO_NO_VIDEO })
                                 .size(px(14.)),
                         )
                     })
@@ -1734,15 +1759,15 @@ impl Janela {
                         .h(px(26.))
                         .px(px(7.))
                         .gap(px(6.))
-                        .rounded(px(8.))
-                        .bg(hsla(0., 0., 0.16, 0.9))
-                        .text_color(gpui::white())
-                        .text_size(px(13.))
+                        .rounded(canto(8.))
+                        .bg(c.sobre_video)
+                        .text_color(c.texto_video)
+                        .text_size(letra(13.))
                         .cursor_pointer()
                         .invisible()
                         .group_hover(grupo, |s| s.visible())
-                        .hover(|s| s.bg(hsla(0.02, 0.75, 0.42, 0.95)))
-                        .child(icone("fechar", gpui::white()).size(px(14.)))
+                        .hover(move |s| s.bg(c.alerta_video))
+                        .child(icone("fechar", c.texto_video).size(px(14.)))
                         .when(grande, |d| d.child("Fechar"))
                         .on_click(cx.listener(move |j, _, _, cx| {
                             cx.stop_propagation();
@@ -1761,13 +1786,13 @@ impl Janela {
                     .h(px(26.))
                     .px(px(7.))
                     .gap(px(6.))
-                    .rounded(px(8.))
-                    .bg(if mudo { hsla(0.02, 0.75, 0.42, 0.95) } else { hsla(0., 0., 0., 0.68) })
-                    .text_color(gpui::white())
-                    .text_size(px(13.))
+                    .rounded(canto(8.))
+                    .bg(if mudo { c.alerta_video } else { c.sobre_video })
+                    .text_color(c.texto_video)
+                    .text_size(letra(13.))
                     .cursor_pointer()
                     .hover(|s| s.opacity(0.85))
-                    .child(icone(if mudo { "surdo" } else { "som" }, gpui::white()).size(px(15.)))
+                    .child(icone(if mudo { "surdo" } else { "som" }, c.texto_video).size(px(15.)))
                     .when(mudo && grande, |d| d.child("Mudo para você"))
                     .on_click(cx.listener(move |j, _, _, cx| {
                         cx.stop_propagation();
@@ -1781,7 +1806,7 @@ impl Janela {
                 }))
             })
             .when(l.fala, |d| {
-                d.child(div().absolute().inset_0().rounded(px(14.)).border_2().border_color(hsla(0.4, 0.7, 0.45, 1.)))
+                d.child(div().absolute().inset_0().rounded(canto(14.)).border_2().border_color(c.fala))
             })
     }
 
@@ -1798,9 +1823,9 @@ impl Janela {
                 .items_center()
                 .justify_center()
                 .gap(px(4.))
-                .rounded(px(12.))
+                .rounded(canto(12.))
                 .cursor_pointer()
-                .text_size(px(12.))
+                .text_size(letra(12.))
                 .text_color(cor)
                 .hover(move |s| s.bg(if id == "b-tela" { cheio } else { ficha }))
                 .active(|s| s.opacity(0.7))
@@ -1889,7 +1914,7 @@ impl Janela {
                                 .rounded_full()
                                 .bg(c.destaque)
                                 .text_color(c.no_destaque)
-                                .text_size(px(11.))
+                                .text_size(letra(11.))
                                 .child(if nao_lidas > 99 { "99+".into() } else { nao_lidas.to_string() }),
                         )
                     })
@@ -1921,20 +1946,20 @@ impl Janela {
                             div()
                                 .truncate()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_size(px(13.))
+                                .text_size(letra(13.))
                                 .text_color(if m.de == ch.eu { c.destaque_texto } else { c.suave })
                                 .child(if m.de == ch.eu { "Você".to_owned() } else { m.nome.clone() }),
                         )
                     })
                     .when(!m.texto.is_empty(), |d| d.child(div().w_full().child(m.texto.clone())))
-                    .children(anexos.map(|a| div().text_color(c.fraca).text_size(px(13.)).child(a))),
+                    .children(anexos.map(|a| div().text_color(c.fraca).text_size(letra(13.)).child(a))),
             );
         }
         coluna()
             .w(px(264.))
             .flex_none()
             .h_full()
-            .rounded(px(14.))
+            .rounded(canto(14.))
             .bg(c.cartao)
             .border_1()
             .border_color(c.borda)
@@ -1984,7 +2009,7 @@ impl Janela {
             .right(px(28.))
             .bottom(px(84.))
             .w(px(300.))
-            .rounded(px(18.))
+            .rounded(canto(18.))
             .bg(c.cartao)
             .border_1()
             .border_color(c.borda)
@@ -2005,7 +2030,7 @@ impl Janela {
                                     .on_click(cx.listener(|j, _, _, cx| j.fechar_parceiro(cx))),
                             ),
                     )
-                    .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child(p.titulo.clone()))
+                    .child(div().text_size(letra(16.)).font_weight(FontWeight::SEMIBOLD).child(p.titulo.clone()))
                     .child(div().line_clamp(3).text_color(c.fraca).child(p.descricao.clone()))
                     .when(!p.link.is_empty(), |d| {
                         let rotulo = if p.botao.is_empty() { "Conhecer".into() } else { p.botao.clone() };
@@ -2020,7 +2045,7 @@ impl Janela {
             );
         Some(cartao.with_animation(
             SharedString::from(format!("parceiro-{}-{saindo}", p.id)),
-            Animation::new(Duration::from_millis(if saindo { 240 } else { 420 })).with_easing(suave),
+            Animation::new(dura(if saindo { 240 } else { 420 })).with_easing(suave),
             move |d, t| {
                 let fora = if saindo { t } else { 1. - t };
                 d.right(px(28. - fora * 340.))
@@ -2053,9 +2078,9 @@ impl Janela {
                     div()
                         .h(px(315.))
                         .w_full()
-                        .rounded(px(14.))
+                        .rounded(canto(14.))
                         .overflow_hidden()
-                        .bg(gpui::black())
+                        .bg(c.video)
                         .flex()
                         .items_center()
                         .justify_center()
@@ -2086,7 +2111,7 @@ impl Janela {
                 div()
                     .id("parar-na-pausa")
                     .text_color(c.fraca)
-                    .text_size(px(13.))
+                    .text_size(letra(13.))
                     .cursor_pointer()
                     .underline()
                     .child("Parar de mostrar a tela")
@@ -2104,20 +2129,21 @@ impl Janela {
             .flex()
             .items_center()
             .justify_center()
-            .bg(hsla(0.05, 0.3, 0.06, 0.42))
+            .bg(c.veu)
             .occlude()
             .child(
                 div()
                     .p(px(24.))
-                    .rounded(px(22.))
-                    .bg(degrade(135., c.folha))
+                    .rounded(canto(22.))
+                    // Sempre opaco: por cima de um vídeo, um tema transparente não daria para ler.
+                    .bg(degrade(estilo(|e| e.angulo_folha), c.folha.map(|f| Hsla { a: 1., ..f })))
                     .border_1()
                     .border_color(c.borda)
                     .shadow(sombra(&c))
                     .child(dentro)
                     .with_animation(
                         id,
-                        Animation::new(Duration::from_millis(220)).with_easing(suave),
+                        Animation::new(dura(220)).with_easing(suave),
                         |d, t| d.opacity(t).mt(px((1. - t) * 14.)),
                     ),
             )
@@ -2205,6 +2231,18 @@ impl Janela {
                         )
                     })),
             ),
+            Dialogo::ApagarTema { id, nome } => {
+                let id = id.clone();
+                (
+                    "d-apagar-tema",
+                    base("Apagar este tema?")
+                        .child(texto(&format!("“{nome}” sai deste computador e não dá para trazer de volta.")))
+                        .child(pe().child(cancela(cx)).child(
+                            botao("ok-apagar-tema", "Apagar", true, &c)
+                                .on_click(cx.listener(move |j, _, _, cx| j.apagar_tema(&id, cx))),
+                        )),
+                )
+            }
             Dialogo::Volume(id) => ("d-volume", self.volumes(id, cx)?),
             Dialogo::Perfil(e) => ("d-perfil", self.perfil_aberto(e.as_ref(), window, cx)),
             Dialogo::Queda { relato, sala } => {
@@ -2221,10 +2259,10 @@ impl Janela {
                                 .id("relato")
                                 .max_h(px(200.))
                                 .p(px(12.))
-                                .rounded(px(12.))
+                                .rounded(canto(12.))
                                 .bg(c.ficha)
                                 .overflow_y_scroll()
-                                .text_size(px(12.))
+                                .text_size(letra(12.))
                                 .text_color(c.suave)
                                 .child(relato.clone()),
                         )
@@ -2262,8 +2300,21 @@ impl Janela {
             let s = self.som_de(id, canal);
             let (i1, i2) = (id.to_owned(), id.to_owned());
             let mudo = s.vale() == 0.;
+            let video = if canal == "mic" { "camera" } else { canal };
+            let saude = ch.saude.get(&(id.to_owned(), video)).map(|s| {
+                let (texto, bem) = como_chega(s);
+                coluna()
+                    .gap(px(2.))
+                    .p(px(10.))
+                    .rounded(canto(12.))
+                    .bg(c.ficha)
+                    .text_size(letra(13.))
+                    .child(div().text_color(if bem { c.ok } else { c.destaque_texto }).child(texto))
+                    .child(div().text_size(letra(12.)).text_color(c.fraca).child(numeros_da_imagem(s)))
+            });
             coluna()
                 .gap(px(2.))
+                .children(saude.map(|s| s.mb(px(4.))))
                 .child(div().font_weight(FontWeight::MEDIUM).child(nome_do_canal(canal).unwrap_or_else(|| "Voz".into())))
                 .child(
                     linha()
@@ -2339,7 +2390,7 @@ impl Janela {
                 .flex_1()
                 .min_w_0()
                 .gap(px(6.))
-                .child(div().text_size(px(13.)).text_color(c.suave).child(nome))
+                .child(div().text_size(letra(13.)).text_color(c.suave).child(nome))
                 .child(caixa(campo, &c))
         };
         let escolhida = e.foto.as_ref().unwrap_or(&e.antes.foto).clone();
@@ -2355,7 +2406,7 @@ impl Janela {
                 div()
                     .id(("foto", i))
                     .p(px(3.))
-                    .rounded(px(20.))
+                    .rounded(canto(20.))
                     .border_2()
                     .border_color(if aqui { c.destaque } else { gpui::transparent_black() })
                     .cursor_pointer()
@@ -2393,7 +2444,7 @@ impl Janela {
                         .when(!e.fotos.envia, |d| {
                             d.child(
                                 div()
-                                    .text_size(px(13.))
+                                    .text_size(letra(13.))
                                     .text_color(c.fraca)
                                     .child("Escolha uma das fotos abaixo. Usar uma sua faz parte do Go Live Pro."),
                             )
@@ -2421,7 +2472,7 @@ impl Janela {
         .child(campo("Sobre você", &self.campos.bio))
         .child(
             div()
-                .text_size(px(13.))
+                .text_size(letra(13.))
                 .text_color(c.fraca)
                 .child("O usuário é o do seu login e só muda duas vezes por semana."),
         )
@@ -2453,7 +2504,7 @@ impl Janela {
                 .min_w_0()
                 .p(px(12.))
                 .gap(px(4.))
-                .rounded(px(14.))
+                .rounded(canto(14.))
                 .border_2()
                 .border_color(if aqui { c.destaque } else { c.borda })
                 .bg(if aqui { c.destaque_leve } else { c.cartao })
@@ -2464,7 +2515,7 @@ impl Janela {
                         .text_color(if aqui { c.destaque_texto } else { c.tinta })
                         .child(linha().gap(px(6.)).child(p.nome).when(falta, |d| d.child(pro(&c)))),
                 )
-                .child(div().text_size(px(12.)).text_color(c.fraca).child(p.para))
+                .child(div().text_size(letra(12.)).text_color(c.fraca).child(p.para))
                 .on_click(cx.listener(move |j, _, _, cx| {
                     j.som(Som::Toque);
                     if falta { j.e_do_pro(cx) } else { j.envio(|e| e.usar(&PRONTAS[i]), cx) }
@@ -2530,7 +2581,7 @@ impl Janela {
                         .child(div().flex_1())
                         .child(
                             div()
-                                .text_size(px(13.))
+                                .text_size(letra(13.))
                                 .text_color(c.fraca)
                                 .child(if em_dia { "" } else { "A tela continua no ar durante a troca." }),
                         )
@@ -2561,7 +2612,7 @@ impl Janela {
             botao(SharedString::from(id), rotulo, aqui, &c)
                 .h(px(32.))
                 .px(px(12.))
-                .text_size(px(13.))
+                .text_size(letra(13.))
                 .when(falta, |d| d.child(pro(&c)))
                 .on_click(cx.listener(move |j, _, _, cx| if falta { j.e_do_pro(cx) } else { j.envio(|e| f(e, v), cx) }))
         };
@@ -2596,24 +2647,24 @@ impl Janela {
                 botao(SharedString::from(format!("cod-{nome}")), nome, self.g.codificador.as_deref() == e, &c)
                     .h(px(32.))
                     .px(px(12.))
-                    .text_size(px(13.))
+                    .text_size(letra(13.))
                     .on_click(cx.listener(move |j, _, _, cx| j.usar_codificador(e.map(Into::into), cx)))
             })
             .collect();
         coluna()
             .p(px(14.))
             .gap(px(10.))
-            .rounded(px(14.))
+            .rounded(canto(14.))
             .bg(c.ficha)
             .child(ajuste("Resolução").children(alturas))
             .child(ajuste("Quadros por segundo").children(quadros))
             .child(ajuste("Limite por pessoa").children(taxas))
             .child(ajuste("Quando faltar rede").children(prefere))
             .child(ajuste("Cursor do mouse").children(cursor).when(no_ar && !cfg!(windows), |d| {
-                d.child(div().text_size(px(12.)).text_color(c.fraca).child("Vale ao escolher outra tela."))
+                d.child(div().text_size(letra(12.)).text_color(c.fraca).child("Vale ao escolher outra tela."))
             }))
             .child(ajuste("Codifica com").flex_wrap().children(quem_codifica).child(
-                div().min_w_0().text_size(px(12.)).text_color(c.fraca).child(if lento {
+                div().min_w_0().text_size(letra(12.)).text_color(c.fraca).child(if lento {
                     "Sem placa compatível, o envio fica em 720p a 30 quadros.".to_owned()
                 } else {
                     format!("Agora: {quem}, em H.264")
@@ -2625,19 +2676,19 @@ impl Janela {
     fn som_da_tela(&self, cx: &mut Cx) -> impl IntoElement + use<> {
         let c = self.cores;
         let e = &self.g.envio;
-        let modos = [(SomDaTela::Tudo, "Todo o computador"), (SomDaTela::Apps, "Só alguns apps"), (SomDaTela::Nenhum, "Sem som")];
+        let modos = [(SomDaTela::Tudo, "Com som"), (SomDaTela::Nenhum, "Sem som")];
         let modos = modos.into_iter().map(|(m, nome)| {
             botao(nome, nome, e.som == m, &c)
                 .h(px(36.))
                 .flex_1()
                 .on_click(cx.listener(move |j, _, _, cx| j.envio(|e| e.som = m, cx)))
         });
-        // Os já escolhidos ficam na lista mesmo calados: valem assim que tocarem.
+        // Os tirados ficam na lista mesmo calados: continuam de fora quando tocarem.
         let mut apps: Vec<(String, bool)> = self.apps.iter().map(|a| (a.clone(), true)).collect();
-        apps.extend(e.apps.iter().filter(|a| !self.apps.contains(a)).map(|a| (a.clone(), false)));
+        apps.extend(e.fora.iter().filter(|a| !self.apps.contains(a)).map(|a| (a.clone(), false)));
         let vazio = apps.is_empty();
         let lista = apps.into_iter().enumerate().map(|(i, (nome, toca))| {
-            let vai = e.apps.contains(&nome);
+            let vai = !e.fora.contains(&nome);
             let passa = c.destaque_leve;
             linha()
                 .id(("app", i))
@@ -2645,18 +2696,18 @@ impl Janela {
                 .px(px(12.))
                 .gap(px(10.))
                 .flex_none()
-                .rounded(px(12.))
+                .rounded(canto(12.))
                 .bg(if vai { c.destaque_leve } else { c.ficha })
                 .cursor_pointer()
                 .hover(move |s| s.bg(passa))
-                .child(icone("som", if vai { c.destaque_texto } else { c.fraca }))
+                .child(icone(if vai { "som" } else { "surdo" }, if vai { c.destaque_texto } else { c.fraca }))
                 .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(nome.clone()))
-                .when(!toca, |d| d.child(div().text_size(px(12.)).text_color(c.fraca).child("sem som agora")))
+                .when(!toca, |d| d.child(div().text_size(letra(12.)).text_color(c.fraca).child("sem som agora")))
                 .child(
                     linha()
                         .size(px(20.))
                         .justify_center()
-                        .rounded(px(6.))
+                        .rounded(canto(6.))
                         .border_2()
                         .border_color(if vai { c.destaque } else { c.fraca })
                         .when(vai, |d| d.bg(c.destaque).child(icone("certo", c.no_destaque).size(px(14.)))),
@@ -2665,8 +2716,8 @@ impl Janela {
                     let nome = nome.clone();
                     j.envio(
                         |e| {
-                            if !e.apps.remove(&nome) {
-                                e.apps.insert(nome);
+                            if !e.fora.remove(&nome) {
+                                e.fora.insert(nome);
                             }
                         },
                         cx,
@@ -2680,7 +2731,7 @@ impl Janela {
                 linha()
                     .min_w_0()
                     .gap(px(6.))
-                    .text_size(px(13.))
+                    .text_size(letra(13.))
                     .text_color(if calada { c.fraca } else { c.destaque_texto })
                     .child(icone(if calada { "surdo" } else { "som" }, if calada { c.fraca } else { c.destaque_texto }).size(px(15.)))
                     .child(div().min_w_0().truncate().child(if calada {
@@ -2691,23 +2742,13 @@ impl Janela {
             })))
             .child(linha().gap(px(6.)).children(modos))
             .map(|d| match e.som {
-                SomDaTela::Tudo => d.child(
-                    div().text_size(px(13.)).text_color(c.fraca).child("Vai tudo o que toca aqui, até as notificações. Só a voz da chamada fica de fora."),
-                ),
-                SomDaTela::Apps if vazio => d.child(
-                    div()
-                        .text_size(px(13.))
-                        .text_color(c.fraca)
-                        .child("Nenhum app com som agora. Toque algo no app e ele aparece aqui."),
-                ),
-                SomDaTela::Apps => d.child(coluna().gap(px(4.)).children(lista)).when(e.apps.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .text_size(px(13.))
-                            .text_color(c.destaque_texto)
-                            .child("Marque pelo menos um. Sem nenhum, a tela vai muda."),
-                    )
-                }),
+                SomDaTela::Tudo => d
+                    .child(div().text_size(letra(13.)).text_color(c.fraca).child(if vazio {
+                        "Vai tudo o que tocar aqui. Quando um app fizer som, ele aparece nesta lista e você pode tirar."
+                    } else {
+                        "Vai tudo o que toca aqui. Desmarque o app que a sala não deve ouvir. A voz da chamada nunca vai."
+                    }))
+                    .child(coluna().gap(px(4.)).children(lista)),
                 SomDaTela::Nenhum => d,
             })
     }
@@ -2728,7 +2769,7 @@ impl Janela {
                     .px(px(12.))
                     .gap(px(10.))
                     .flex_none()
-                    .rounded(px(10.))
+                    .rounded(canto(10.))
                     .cursor_pointer()
                     .bg(if aqui { c.destaque_leve } else { c.ficha })
                     .child(icone("tela", if aqui { c.destaque_texto } else { c.fraca }))
@@ -2741,14 +2782,34 @@ impl Janela {
     }
 }
 
+/// Em que pé está a imagem, em uma frase, e se está tudo bem.
+fn como_chega(s: &Saude) -> (&'static str, bool) {
+    match s.lado {
+        Lado::Bem => ("A imagem está chegando bem.", true),
+        Lado::Rede => ("Pedaços da imagem se perdem no caminho: é a internet, a sua ou a dessa pessoa.", false),
+        Lado::Envio => (
+            "Chega tudo o que essa pessoa manda, mas ela manda pouco: tela parada, ajustes dela, ou a internet ou o \
+             computador dela no limite.",
+            false,
+        ),
+        Lado::Aqui => ("Chega tudo, mas este computador não está conseguindo mostrar no mesmo ritmo.", false),
+        Lado::Nada => ("Nada está chegando dessa pessoa agora.", false),
+    }
+}
+
+fn numeros_da_imagem(s: &Saude) -> String {
+    let mbps = format!("{:.1}", s.mbps).replace('.', ",");
+    format!("{}p · {:.0} quadros por segundo · {mbps} Mbps · {}", s.altura, s.quadros, contar(s.faltas as usize, "falha", "falhas"))
+}
+
 /// Marca o que é do plano pago do Go Live.
 fn pro(c: &Cores) -> Div {
     div()
         .px(px(5.))
-        .rounded(px(5.))
+        .rounded(canto(5.))
         .bg(c.destaque_leve)
         .text_color(c.destaque_texto)
-        .text_size(px(10.))
+        .text_size(letra(10.))
         .font_weight(FontWeight::SEMIBOLD)
         .child("PRO")
 }

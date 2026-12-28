@@ -1,6 +1,7 @@
 pub mod adaptacao;
 pub mod anuncio;
 pub mod api;
+pub mod atento;
 pub mod atualiza;
 pub mod captura;
 pub mod computador;
@@ -9,6 +10,7 @@ pub mod diario;
 pub mod emissor;
 pub mod encoder;
 mod espaco;
+mod folego;
 pub mod hub;
 pub mod links;
 #[cfg(target_os = "linux")]
@@ -21,6 +23,7 @@ pub mod receptor;
 pub mod rede;
 pub mod ritmo;
 pub mod saida;
+pub mod saude;
 pub mod sessao;
 pub mod transmissao;
 pub mod unico;

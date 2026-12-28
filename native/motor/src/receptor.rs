@@ -4,8 +4,9 @@ use crate::Trancar;
 use crate::{
     conexao::{Conexao, Estado, Ice},
     emissor::TWCC,
+    folego::{Acao, Espera, Folego},
     niveis::{Nivel, por_nome},
-    placa::{Leitura, leitura},
+    placa::{Leitura, leitura, leitura_reserva},
     proto::{Candidato, Midia, Papel, Pessoa, Sdp, Tipo},
     rede::Rede,
     saida::{Entrada, Saida, energia_de},
@@ -17,7 +18,10 @@ use gstreamer_video::{self as gst_video, prelude::*};
 use gstreamer_webrtc as gst_webrtc;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU32, Ordering::Relaxed},
+    },
     time::Duration,
 };
 use tokio::{
@@ -26,14 +30,26 @@ use tokio::{
     time::{Instant, interval},
 };
 
-/// Espera por pacotes fora de ordem ou reenviados, em ms.
-const ESPERA: u32 = 60;
+/// Espera da voz por pacotes fora de ordem, em ms. A imagem e o som dela esperam o que `Espera` disser.
+const ESPERA_VOZ: u32 = 60;
 const PEDIR_MAX: Duration = Duration::from_secs(30);
+/// Decodificador que quebrou esta quantidade de vezes dá lugar ao do processador.
+const QUEBRAS: u32 = 2;
+/// Sem quebrar por este tempo, a placa volta a ter crédito.
+const PERDOAR: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone, Default)]
 pub struct Numeros {
     pub quadros: u64,
     pub largura: u32,
+    pub altura: u32,
+    /// O que chegou pela rede, só da imagem.
+    pub pacotes: u64,
+    pub bytes: u64,
+    /// Vezes em que faltou pedaço da imagem, mesmo com o reenvio.
+    pub perdidos: u64,
+    /// Quadros que chegaram pela rede, antes de decodificar.
+    pub chegaram: u64,
     pub energia_audio: f64,
     pub canais: u32,
     pub decodificador: String,
@@ -98,6 +114,9 @@ fn caber((l, a): (u32, u32), (ql, qa): (u32, u32)) -> (u32, u32) {
 struct Receptor {
     c: Conexao,
     numeros: Arc<Mutex<Numeros>>,
+    /// Por onde a imagem sai da conexão.
+    imagem: Arc<Mutex<Option<gst::Pad>>>,
+    alargado: bool,
 }
 
 impl Receptor {
@@ -111,8 +130,10 @@ impl Receptor {
         faixa: mpsc::UnboundedSender<Chave>,
         fim: Fim,
     ) -> Result<Self> {
+        let imagem: Arc<Mutex<Option<gst::Pad>>> = Arc::default();
+        let por_onde = imagem.clone();
         let c = Conexao::nova(canal, de, Papel::Viewer, s, ice)?;
-        c.webrtc.set_property("latency", ESPERA);
+        c.webrtc.set_property("latency", fim.espera.load(Relaxed));
         let medida = numero_da_medida(oferta);
         c.webrtc.connect("on-new-transceiver", false, move |v| {
             let t = v[1].get::<gst_webrtc::WebRTCRTPTransceiver>().ok()?;
@@ -136,7 +157,10 @@ impl Receptor {
                 return;
             };
             match receber(&p, pad, &chave, &guarda, &fim) {
-                Ok(true) => drop(faixa.send(chave.clone())),
+                Ok(true) => {
+                    *por_onde.trancar() = Some(pad.clone());
+                    drop(faixa.send(chave.clone()));
+                }
                 Ok(false) => {}
                 Err(e) => crate::anota!("recepção: {e:#}"),
             }
@@ -173,7 +197,15 @@ impl Receptor {
             w.emit_by_name::<()>("create-answer", &[&None::<gst::Structure>, &resposta]);
         });
         c.remota(gst_webrtc::WebRTCSDPType::Offer, oferta, Some(aplicada));
-        Ok(Self { c, numeros })
+        Ok(Self { c, numeros, imagem, alargado: false })
+    }
+
+    /// Pede a quem transmite uma imagem inteira, que não dependa do que se perdeu.
+    fn pedir_imagem(&self) {
+        let pad = self.imagem.trancar().clone();
+        if let Some(p) = pad {
+            p.send_event(gst_video::UpstreamForceKeyUnitEvent::builder().all_headers(true).build());
+        }
     }
 }
 
@@ -226,6 +258,9 @@ fn preferir(t: &gst_webrtc::WebRTCRTPTransceiver, medida: Option<u8>) {
 /// Para onde vai o que chega de um canal.
 #[derive(Clone)]
 struct Fim {
+    espera: Arc<AtomicU32>,
+    /// Decodificar no processador.
+    reserva: bool,
     saida: Option<Arc<Saida>>,
     janela: Option<Janela>,
     ajuste: Arc<Mutex<Ajuste>>,
@@ -258,7 +293,7 @@ fn receber(
             converter,
             recurso,
             descer,
-        } = *leitura();
+        } = *if fim.reserva { leitura_reserva() } else { leitura() };
         numeros.trancar().decodificador = d.into();
         let ver = if fim.janela.is_some() {
             let r = recurso.map(|r| format!("({r})")).unwrap_or_default();
@@ -283,6 +318,7 @@ fn receber(
             true,
         )?
     };
+    let recebidos = numeros.clone();
     let numeros = numeros.clone();
     if video {
         contar_imagem(&bin, numeros.clone(), fim)?;
@@ -308,7 +344,7 @@ fn receber(
             gst::PadProbeReturn::Ok
         });
     }
-    let janela = fim.janela.clone();
+    let (janela, espera) = (fim.janela.clone(), fim.espera.clone());
     let chave = chave.clone();
     let fim = bin
         .by_name("fim")
@@ -319,21 +355,51 @@ fn receber(
             return gst::PadProbeReturn::Ok;
         };
         if let Some(mesa) = &mesa {
-            mesa.tocar(b.to_owned());
+            let mut b = b.to_owned();
+            // A mesa toca no horário marcado: o som da tela anda junto com a imagem, que esperou mais.
+            let a_mais = espera.load(Relaxed).saturating_sub(ESPERA_VOZ);
+            if let Some(t) = b.pts().filter(|_| a_mais > 0) {
+                b.make_mut().set_pts(t + gst::ClockTime::from_mseconds(a_mais.into()));
+            }
+            mesa.tocar(b);
         }
-        if let Some((j, img)) = janela
-            .as_ref()
-            .filter(|_| video)
-            .zip(pad.current_caps().and_then(|c| copiar(b, &c)))
+        if let Some(j) = janela.as_ref().filter(|_| video)
+            && let Some(img) = pad.current_caps().and_then(|c| copiar(b, &c))
         {
             j(&chave.0, &chave.1, img);
         }
         gst::PadProbeReturn::Ok
     });
+    if video {
+        let numeros = recebidos;
+        entrada_de(&bin)?.add_probe(gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST, move |_, i| {
+            // O último pacote de cada quadro vem marcado.
+            let acaba = |b: &gst::BufferRef| {
+                let mut c = [0; 2];
+                (b.copy_to_slice(0, &mut c).is_ok() && c[1] & 0x80 != 0) as u64
+            };
+            let (n, bytes, perdeu, fins) = match &i.data {
+                Some(gst::PadProbeData::Buffer(b)) => (1, b.size(), b.flags().contains(gst::BufferFlags::DISCONT), acaba(b)),
+                Some(gst::PadProbeData::BufferList(l)) => (l.len(), l.calculate_size(), false, l.iter().map(acaba).sum()),
+                _ => (0, 0, false, 0),
+            };
+            let mut m = numeros.trancar();
+            // O primeiro pacote de todos também vem marcado.
+            m.perdidos += (perdeu && m.pacotes > 0) as u64;
+            m.pacotes += n as u64;
+            m.chegaram += fins;
+            m.bytes += bytes as u64;
+            gst::PadProbeReturn::Ok
+        });
+    }
     p.add(&bin)?;
     bin.sync_state_with_parent()?;
     pad.link(&bin.static_pad("sink").context("entrada")?)?;
     Ok(video)
+}
+
+fn entrada_de(bin: &gst::Bin) -> Result<gst::Pad> {
+    bin.static_pad("sink").context("entrada")
 }
 
 /// Conta os quadros na saída do decodificador e acompanha o tamanho original.
@@ -352,7 +418,10 @@ fn contar_imagem(bin: &gst::Bin, numeros: Arc<Mutex<Numeros>>, fim: &Fim) -> Res
             } else if let Some(gst::EventView::Caps(c)) = i.event().map(|e| e.view())
                 && let Ok(v) = gst_video::VideoInfo::from_caps(c.caps())
             {
-                numeros.trancar().largura = v.width();
+                {
+                    let mut n = numeros.trancar();
+                    (n.largura, n.altura) = (v.width(), v.height());
+                }
                 let mut a = ajuste.trancar();
                 a.fonte = Some((v.width(), v.height()));
                 a.aplicar();
@@ -408,6 +477,12 @@ struct Vindo {
     /// Última `quality` enviada. Vazio até a primeira imagem.
     dito: Option<Instant>,
     falhas: u32,
+    folego: Folego,
+    espera: Espera,
+    /// A mesma, para quem marca a hora do som.
+    ms: Arc<AtomicU32>,
+    /// Quantas vezes a recepção quebrou, e a última.
+    quebras: (u32, Instant),
     ajuste: Arc<Mutex<Ajuste>>,
 }
 
@@ -417,6 +492,8 @@ struct Dentro {
     tempos: Tempos,
     pessoas: BTreeMap<String, Pessoa>,
     canais: BTreeMap<Chave, Vindo>,
+    /// Quem está em pausa de anúncio: a imagem dele para de propósito.
+    em_anuncio: BTreeSet<String>,
     rede: Rede,
     faixa: mpsc::UnboundedSender<Chave>,
     saida: Option<Arc<Saida>>,
@@ -432,6 +509,7 @@ impl Plateia {
             tempos,
             pessoas: BTreeMap::new(),
             canais: BTreeMap::new(),
+            em_anuncio: BTreeSet::new(),
             rede: Rede::nova(),
             faixa,
             saida: None,
@@ -579,6 +657,10 @@ impl Vindo {
             turn: false,
             dito: None,
             falhas: 0,
+            folego: Folego::novo(Instant::now().into_std()),
+            espera: Espera::default(),
+            ms: Arc::new(ESPERA_VOZ.into()),
+            quebras: (0, Instant::now()),
             ajuste: Default::default(),
         }
     }
@@ -589,6 +671,7 @@ impl Vindo {
         self.guardados.clear();
         self.dito = None;
         self.desde = agora;
+        self.folego.recomecar(agora.into_std());
         s.enviar(de, Midia::nova(canal, Papel::Viewer, Tipo::Resume));
     }
 }
@@ -608,6 +691,10 @@ impl Dentro {
             Evento::Saiu(id) => {
                 self.canais.retain(|(de, _), _| *de != id);
                 self.pessoas.remove(&id);
+                self.em_anuncio.remove(&id);
+            }
+            Evento::Mostra { id, anuncio, .. } => {
+                if anuncio { self.em_anuncio.insert(id) } else { self.em_anuncio.remove(&id) };
             }
             Evento::Midia { de, dado } if dado.role == Papel::Broadcaster => self.midia(de, dado),
             _ => {}
@@ -637,7 +724,12 @@ impl Dentro {
                 let v = self.canais.entry(c.clone()).or_insert_with(Vindo::novo);
                 // A antiga sai antes, para as duas não disputarem o decodificador.
                 (v.r, v.desde, v.dito, v.turn) = (None, Instant::now(), None, false);
+                v.folego.recomecar(v.desde.into_std());
+                v.espera.recomecar();
+                v.ms.store(if c.1 == "mic" { ESPERA_VOZ } else { v.espera.ms() }, Relaxed);
                 let fim = Fim {
+                    reserva: v.quebras.0 >= QUEBRAS,
+                    espera: v.ms.clone(),
                     saida: self.saida.clone(),
                     janela: self.janela.clone(),
                     ajuste: v.ajuste.clone(),
@@ -675,13 +767,25 @@ impl Dentro {
         let sumiram = self.rede.sumiram(agora);
         let mut dizer = vec![];
         for (c, v) in &mut self.canais {
+            if v.quebras.0 > 0 && agora > v.quebras.1 + PERDOAR {
+                v.quebras.0 = 0;
+            }
+            if let Some(m) = v.r.as_ref().and_then(|r| r.c.quebrou()) {
+                // Quebrando sem parar, cada tentativa espera mais.
+                if agora >= v.desde + Duration::from_secs(1 << v.quebras.0.min(5)) {
+                    v.quebras = (v.quebras.0 + 1, agora);
+                    crate::anota!("a recepção de {} quebrou e será refeita: {m}", c.1);
+                    v.refazer(c, &self.s, agora);
+                }
+                continue;
+            }
             let espera = self
                 .tempos
                 .conectar
                 .saturating_mul(1 << v.falhas.min(8))
                 .min(PEDIR_MAX.max(self.tempos.conectar));
             let no_prazo = agora < v.desde + espera;
-            let bom = match &v.r {
+            let bom = match &mut v.r {
                 Some(r)
                     if !sumiram.is_empty()
                         && r.c.endereco().is_none_or(|e| sumiram.contains(&e)) =>
@@ -691,6 +795,9 @@ impl Dentro {
                 Some(r) => match r.c.estado() {
                     Estado::Ligado => {
                         v.falhas = 0;
+                        if c.1 != "mic" && !std::mem::replace(&mut r.alargado, true) {
+                            r.c.alargar();
+                        }
                         let turn = r.c.por_turn();
                         if turn != v.turn && c.1 != "mic" {
                             v.turn = turn;
@@ -703,7 +810,32 @@ impl Dentro {
                                 },
                             );
                         }
-                        true
+                        let (pacotes, quadros, perdidos, imagem) = {
+                            let n = r.numeros.trancar();
+                            (n.pacotes, n.quadros, n.perdidos, r.imagem.trancar().is_some())
+                        };
+                        if imagem && let Some(ms) = v.espera.olhar(agora.into_std(), perdidos) {
+                            crate::anota!("{}: faltou pedaço da imagem mais de uma vez, a espera vai a {ms} ms", c.1);
+                            r.c.webrtc.set_property("latency", ms);
+                            v.ms.store(ms, Relaxed);
+                        }
+                        let quer = imagem && !v.pedido.1 && !self.em_anuncio.contains(&c.0);
+                        match v.folego.olhar(agora.into_std(), pacotes, quadros, quer) {
+                            Acao::Nada => true,
+                            Acao::PedirImagem => {
+                                crate::anota!("{} travou com dados chegando: pedindo imagem nova", c.1);
+                                r.pedir_imagem();
+                                true
+                            }
+                            Acao::Redizer => {
+                                dizer.push(c.clone());
+                                true
+                            }
+                            Acao::Refazer => {
+                                crate::anota!("{} continuou parada: refazendo a conexão", c.1);
+                                false
+                            }
+                        }
                     }
                     Estado::Conectando => no_prazo,
                     Estado::Falhou => false,
@@ -775,5 +907,144 @@ mod testes_da_copia {
         assert_eq!(juntar(&[1, 2, 0, 3, 4], 2, 3, 2), Some(vec![1, 2, 3, 4]), "a última linha pode vir sem a sobra");
         assert_eq!(juntar(&[1, 2, 0, 3], 2, 3, 2), None);
         assert_eq!(juntar(&[], 4, 0, 1), None);
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/comum/servidor.rs"]
+mod servidor;
+
+#[cfg(test)]
+mod testes_de_folego {
+    use super::{servidor::Servidor, *};
+    use crate::{
+        encoder::Fonte,
+        sessao::Config,
+        transmissao::{Opcoes, Transmissao},
+    };
+    use tokio::time::sleep;
+
+    async fn sessao(serv: &Servidor, nome: &str) -> (Sessao, mpsc::Receiver<Evento>) {
+        Sessao::abrir(Config {
+            conta: None,
+            confirmar: false,
+            url: serv.url(),
+            nome: nome.into(),
+            sala: "sala".into(),
+            captcha: Arc::new(|| Box::pin(async { Ok("ficha".into()) })),
+            tempos: Tempos::default(),
+        })
+        .await
+        .unwrap()
+    }
+
+    /// Alguém mostra a tela e a imagem já está chegando. Devolve o canal.
+    async fn vendo(serv: &Servidor) -> (Transmissao, Plateia, Chave) {
+        let (s, e) = sessao(serv, "Ana").await;
+        let o = Opcoes {
+            canal: "screen".into(),
+            fonte: Some(Fonte::Teste),
+            som: None,
+            escolhido: por_nome("720p30").unwrap(),
+            teto_kbps: None,
+            texto: false,
+            codec: Default::default(),
+            ice: Ice::default(),
+            tempos: Tempos::default(),
+            parados: Default::default(),
+        };
+        let t = Transmissao::abrir(s, e, o).unwrap();
+        let (s, e) = sessao(serv, "Bia").await;
+        let p = Plateia::abrir(s, e, Ice::default(), Tempos::default());
+        for _ in 0..300 {
+            let quem = p.pessoas().into_iter().find(|x| x.name == "Ana").map(|x| (x.id, "screen".to_owned()));
+            if let Some(c) = quem
+                && p.numeros(&c.0, &c.1).is_some_and(|n| n.quadros > 60)
+            {
+                return (t, p, c);
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        panic!("a imagem não chegou");
+    }
+
+    fn webrtc(p: &Plateia, c: &Chave) -> gst::Element {
+        tranca(&p.dentro).canais[c].r.as_ref().unwrap().c.webrtc.clone()
+    }
+
+    fn quadros(p: &Plateia, c: &Chave) -> u64 {
+        p.numeros(&c.0, &c.1).map_or(0, |n| n.quadros)
+    }
+
+    /// Pacotes que somem levam junto o pedido de imagem nova, que vai pela mesma rede. Sem insistir, a tela
+    /// fica parada até o próximo quadro inteiro, que pode levar minutos ou nunca vir.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pedido_de_imagem_perdido_nao_congela() {
+        let _so_eu = crate::VEZ.lock().unwrap_or_else(|e| e.into_inner());
+        let serv = Servidor::abrir("127.0.0.1", 0).await.unwrap();
+        let (_t, p, c) = vendo(&serv).await;
+        let pad = webrtc(&p, &c).src_pads().into_iter().next().unwrap();
+        let zero = std::time::Instant::now();
+        let ruim = move || zero.elapsed() < Duration::from_millis(300);
+        pad.add_probe(gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST, move |_, _| {
+            if ruim() { gst::PadProbeReturn::Drop } else { gst::PadProbeReturn::Ok }
+        });
+        // O pedido sai junto com o primeiro pacote que volta a chegar.
+        pad.add_probe(gst::PadProbeType::EVENT_UPSTREAM, move |_, i| {
+            let pede = i.event().is_some_and(|e| gst_video::UpstreamForceKeyUnitEvent::parse(e).is_ok());
+            if pede && zero.elapsed() < Duration::from_millis(600) { gst::PadProbeReturn::Drop } else { gst::PadProbeReturn::Ok }
+        });
+        sleep(Duration::from_millis(700)).await;
+        let antes = quadros(&p, &c);
+        sleep(Duration::from_millis(2500)).await;
+        let n = quadros(&p, &c) - antes;
+        assert!(n > 20, "a imagem ficou parada: {n} quadros em 2,5 s");
+    }
+
+    /// O decodificador que quebra (placa ocupada com um jogo, driver que reinicia) não pode deixar a tela parada.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn recepcao_que_quebra_e_refeita() {
+        let _so_eu = crate::VEZ.lock().unwrap_or_else(|e| e.into_inner());
+        let serv = Servidor::abrir("127.0.0.1", 0).await.unwrap();
+        let (_t, p, c) = vendo(&serv).await;
+        let velha = webrtc(&p, &c);
+        velha.post_error_message(gst::error_msg!(gst::StreamError::Decode, ["quebrou de propósito"]));
+        velha.src_pads()[0].add_probe(gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST, |_, _| gst::PadProbeReturn::Drop);
+        for _ in 0..100 {
+            sleep(Duration::from_millis(50)).await;
+            let outra = tranca(&p.dentro).canais[&c].r.as_ref().is_some_and(|r| r.c.webrtc != velha);
+            if outra && quadros(&p, &c) > 10 {
+                return;
+            }
+        }
+        panic!("a recepção não foi refeita em 5 s");
+    }
+
+
+    /// Em uma rede ruim montada por fora, sem sair deste computador:
+    /// `unshare -rn sh -c 'ip link set lo up; ip link add d0 type dummy; ip addr add 10.9.9.1/24 dev d0; ip link set d0 up;
+    /// tc qdisc add dev lo root netem delay 20ms loss 1%; <teste> medir_rede --ignored --nocapture'`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "mede uma rede montada por fora"]
+    async fn medir_rede() {
+        let serv = Servidor::abrir("127.0.0.1", 0).await.unwrap();
+        let (_t, p, c) = vendo(&serv).await;
+        sleep(Duration::from_secs(5)).await;
+        let zero = p.numeros(&c.0, &c.1).unwrap();
+        let (mut parada, mut maior, mut vista, mut ultimo) = (0, 0, Instant::now(), zero.quadros);
+        let inicio = Instant::now();
+        while inicio.elapsed() < Duration::from_secs(40) {
+            sleep(Duration::from_millis(10)).await;
+            let q = quadros(&p, &c);
+            if q != ultimo {
+                let ms = vista.elapsed().as_millis();
+                if ms > 150 { parada += ms }
+                maior = maior.max(ms);
+                (vista, ultimo) = (Instant::now(), q);
+            }
+        }
+        let n = p.numeros(&c.0, &c.1).unwrap();
+        println!("quadros/s {:.1}, parado {parada} ms de 40 s, maior {maior} ms, faltas {}, kbps {}",
+            (n.quadros - zero.quadros) as f64 / 40., n.perdidos - zero.perdidos, (n.bytes - zero.bytes) * 8 / 40_000);
     }
 }

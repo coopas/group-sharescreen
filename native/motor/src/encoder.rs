@@ -87,7 +87,10 @@ pub fn acertar_relogio(p: &gst::Pipeline) {
 }
 
 /// Por que o pipeline parou sozinho. Vazio enquanto ele anda.
-type Parou = Arc<OnceLock<String>>;
+pub(crate) type Parou = Arc<OnceLock<String>>;
+
+/// O fim comum, sem erro.
+pub(crate) const ACABOU: &str = "a captura terminou";
 
 /// Guarda por que o pipeline parou: sem isto a sala veria a última imagem congelada para sempre.
 pub(crate) fn vigiar(p: &gst::Pipeline, quem: &'static str) -> Parou {
@@ -104,7 +107,7 @@ pub(crate) fn vigiar(p: &gst::Pipeline, quem: &'static str) -> Parou {
                     }
                     let _ = parou.set(e.error().to_string());
                 }
-                gst::MessageView::Eos(_) => drop(parou.set("a captura terminou".into())),
+                gst::MessageView::Eos(_) => drop(parou.set(ACABOU.into())),
                 _ => {}
             }
             gst::BusSyncReply::Drop
@@ -872,7 +875,7 @@ impl CodificadorAudio {
         }
         let quieto = e.is_none();
         if let Some(o) = &self.ouvinte {
-            o.escolher(e.unwrap_or(Escolha::So(Default::default())));
+            o.escolher(e.unwrap_or(Escolha::Nada));
         }
         if !quieto {
             self.calar(false);

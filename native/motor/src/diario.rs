@@ -290,8 +290,10 @@ pub fn ouvir_gstreamer() {
     gst::log::remove_default_log_function();
     gst::log::set_default_threshold(gst::DebugLevel::Error);
     gst::log::add_log_function(|c, nivel, _, funcao, linha, _, m| {
-        if nivel == gst::DebugLevel::Error {
-            anotar(format_args!("gst {} {funcao}:{linha}: {}", c.name(), m.get().unwrap_or_default()));
+        let m = m.get().unwrap_or_default();
+        // Acontece uma vez por segundo em toda chamada, sem efeito nenhum, e enchia o diário.
+        if nivel == gst::DebugLevel::Error && !m.contains("generated empty RTCP messages") {
+            anotar(format_args!("gst {} {funcao}:{linha}: {m}", c.name()));
         }
     });
 }
@@ -418,7 +420,12 @@ mod testes {
         let f = novo(&p, "1").unwrap();
         assert_eq!(quedas(&p, ligado_em()), None);
         drop(f);
-        assert!(quedas(&p, ligado_em()).is_some());
+        // Um programa aberto por outro teste neste instante segura uma cópia do arquivo até começar a rodar.
+        let solto = (0..100).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            quedas(&p, ligado_em()).is_some()
+        });
+        assert!(solto);
         fs::remove_dir_all(p).unwrap();
     }
 

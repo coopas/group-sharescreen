@@ -119,7 +119,7 @@ fn leva_os_outros_programas_e_nao_o_nosso() {
 }
 
 #[test]
-fn vai_so_o_programa_escolhido_e_da_para_trocar_no_meio() {
+fn programa_tirado_nao_vai_e_da_para_trocar_no_meio() {
     let _vez = VEZ.lock().unwrap_or_else(|e| e.into_inner());
     let _mudo = Mudo::novo();
     let mut outro = Command::new("gst-launch-1.0")
@@ -134,28 +134,28 @@ fn vai_so_o_programa_escolhido_e_da_para_trocar_no_meio() {
         .find(|n| n.contains("gst-launch"))
         .expect("quem toca aparece na lista")
         .clone();
-    let so = |n: &str| Escolha::So([n.to_owned()].into());
+    let menos = |n: &str| Escolha::Menos([n.to_owned()].into());
     let hub = Hub::novo(1);
     let assinatura = hub.assinar(0);
     let recebe = assinatura.receber();
-    let c = CodificadorAudio::novo(FonteAudio::Sistema(so("Outro que não existe")), true, hub).unwrap();
+    let c = CodificadorAudio::novo(FonteAudio::Sistema(menos(&nome)), true, hub).unwrap();
     sleep(Duration::from_secs(2));
     let [_, fora] = tons(&recebe);
-    c.escolher(Some(so(&nome)));
+    c.escolher(Some(menos("Outro que não existe")));
     sleep(Duration::from_secs(1));
     let [_, dentro] = tons(&recebe);
-    c.escolher(Some(so("Outro que não existe")));
+    c.escolher(Some(menos(&nome)));
     sleep(Duration::from_secs(1));
     let [_, tirado] = tons(&recebe);
     outro.kill().unwrap();
     outro.wait().unwrap();
     println!("fora {fora:.4}, dentro {dentro:.4}, tirado {tirado:.4}");
-    assert!(fora == 0.0, "quem não foi escolhido não vai");
-    assert!(dentro > 0.9, "escolhido no meio entra");
+    assert!(fora == 0.0, "quem foi tirado não vai");
+    assert!(dentro > 0.9, "devolvido no meio entra");
     assert!(tirado == 0.0, "tirado no meio sai");
 }
 
-/// As nove trocas entre tudo, um app e nada, com o som ligado o tempo todo: só passa o que foi escolhido.
+/// As trocas entre tudo, tudo menos um app e nada, com o som ligado o tempo todo: só passa o que não foi tirado.
 #[test]
 fn calar_e_trocar_valem_na_hora() {
     let _vez = VEZ.lock().unwrap_or_else(|e| e.into_inner());
@@ -167,8 +167,8 @@ fn calar_e_trocar_valem_na_hora() {
     let mut outro = Command::new("gst-launch-1.0").arg("-q").args(tom(OUTRO).split(' ')).spawn().unwrap();
     sleep(Duration::from_secs(2));
     let nome = computador::programas().into_iter().find(|p| p.contains("gst-launch")).unwrap();
-    let so = |n: &str| Some(Escolha::So([n.to_owned()].into()));
-    let modos = [("tudo", Some(Escolha::Tudo), true), ("outro app", so("nenhum destes"), false), ("nada", None, false), ("este app", so(&nome), true)];
+    let menos = |n: &str| Some(Escolha::Menos([n.to_owned()].into()));
+    let modos = [("tudo", Some(Escolha::Tudo), true), ("sem este app", menos(&nome), false), ("nada", None, false), ("sem outro app", menos("nenhum destes"), true)];
     let mut erros = vec![];
     for (de, antes, _) in &modos {
         for (para, depois, passa) in &modos {

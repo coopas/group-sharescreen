@@ -33,7 +33,7 @@ pub struct Editando {
     pub erro: Option<String>,
 }
 
-fn abrir_imagem(b: &[u8]) -> Result<image::DynamicImage> {
+pub fn abrir_imagem(b: &[u8]) -> Result<image::DynamicImage> {
     let mut r = image::ImageReader::new(Cursor::new(b)).with_guessed_format()?;
     // Uma imagem pequena no disco pode pedir gigabytes ao abrir.
     let mut l = image::Limits::default();

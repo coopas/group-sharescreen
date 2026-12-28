@@ -5,9 +5,11 @@ use crate::{
     bandeja::{self, Bandeja, Toque},
     campo::{Campo, Enviou},
     cores::{self, Cores},
+    editor::Editor,
     guardado::{self, Conta, Envio, Guardado, SomDaTela},
     sala::{Aviso, Conexao, EU, Entrada, PAUSA, Pausa, Pedido, Quadros, Tela},
     sons::{self, Som},
+    temas::{self, Tema},
 };
 use flume::{Receiver, Sender};
 use gpui::{AppContext, AsyncApp, ClipboardItem, Context, Entity, FocusHandle, Focusable, Image, ImageFormat, RenderImage, SharedString, Subscription, WeakEntity, Window, WindowAppearance, ScrollHandle, px};
@@ -18,6 +20,7 @@ use motor::{
     links,
     proto::{Mensagem, Pessoa},
     receptor::Imagem,
+    saude::Saude,
 };
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -60,6 +63,7 @@ pub enum Dialogo {
     },
     Aviso { titulo: String, texto: String },
     Volume(String),
+    ApagarTema { id: String, nome: String },
     /// Vazio enquanto o perfil não chega.
     Perfil(Option<crate::perfil::Editando>),
 }
@@ -94,6 +98,7 @@ pub struct Chamada {
     /// O som de quem não tem identidade fixa: vale só nesta chamada.
     sons: HashMap<(String, &'static str), guardado::Som>,
     pub extras: BTreeSet<(String, &'static str)>,
+    pub saude: HashMap<(String, &'static str), Saude>,
     /// O que a pessoa escolheu não ver: nem imagem nem som chegam até ela abrir de novo.
     pub fechadas: BTreeSet<(String, &'static str)>,
     pub pausa: Option<Pausa>,
@@ -159,11 +164,14 @@ pub struct Campos {
     pub apelido: Entity<Campo>,
     pub usuario: Entity<Campo>,
     pub bio: Entity<Campo>,
+    pub tema: Entity<Campo>,
+    pub cor: Entity<Campo>,
+    pub fonte: Entity<Campo>,
 }
 
 impl Campos {
-    fn todos(&self) -> [&Entity<Campo>; 7] {
-        [&self.busca, &self.nome, &self.sala, &self.mensagem, &self.apelido, &self.usuario, &self.bio]
+    fn todos(&self) -> [&Entity<Campo>; 10] {
+        [&self.busca, &self.nome, &self.sala, &self.mensagem, &self.apelido, &self.usuario, &self.bio, &self.tema, &self.cor, &self.fonte]
     }
 }
 
@@ -172,6 +180,12 @@ pub struct Janela {
     pub conta: Option<Conta>,
     pub cores: Cores,
     pub escuro: bool,
+    /// Os temas da pessoa: arquivo e conteúdo.
+    pub temas: Vec<(String, Tema)>,
+    pub imagem_do_tema: Option<Arc<RenderImage>>,
+    /// De qual arquivo veio a imagem, e com que desfoque.
+    pub imagem_de: Option<(String, u32)>,
+    pub editor: Option<Editor>,
     pub pagina: Pagina,
     pub salas: Salas,
     pub dialogo: Option<Dialogo>,
@@ -201,7 +215,7 @@ pub struct Janela {
     vistos: HashSet<(String, &'static str)>,
     pede: Sender<Pedido>,
     pub api: Api,
-    pasta: PathBuf,
+    pub pasta: PathBuf,
     /// Cada recado e cada cartão somem no seu tempo; o número diz de qual relógio é.
     vez: usize,
     /// Qual janela de login ainda vale.
@@ -279,6 +293,8 @@ impl Janela {
         let conta: Option<Conta> = guardado::ler(&l.pasta, "conta.json");
         let escuro = g.escuro.unwrap_or_else(|| sistema_escuro(cx.window_appearance()));
         let cores = cores::paleta(escuro, if escuro { g.escura } else { g.clara });
+        let (temas, erros) = temas::todos(&l.pasta);
+        erros.iter().for_each(|e| motor::anota!("tema {e}"));
         let campo = |dica: &str, limite, cx: &mut Context<Self>| cx.new(|cx| Campo::novo(dica, limite, cores, cx));
         let campos = Campos {
             busca: campo("Link, código ou nome da sala", 300, cx),
@@ -288,12 +304,17 @@ impl Janela {
             apelido: campo("Seu nome", crate::perfil::NOME_MAX, cx),
             usuario: campo("usuario", crate::perfil::USUARIO_MAX, cx),
             bio: campo("Uma frase sobre você", crate::perfil::BIO_MAX, cx),
+            tema: campo("Nome do tema", temas::NOME_MAX, cx),
+            cor: campo("#rrggbb", 9, cx),
+            fonte: campo("Fonte do computador", 60, cx),
         };
         campos.nome.update(cx, |c, cx| c.por(&g.nome, cx));
         let ouvintes = vec![
             cx.observe(&campos.busca, |_, _, cx| cx.notify()),
             cx.subscribe(&campos.nome, |j, _, _: &Enviou, cx| j.confirmar_nome(cx)),
             cx.observe(&campos.sala, |_, _, cx| cx.notify()),
+            cx.observe(&campos.cor, |j, _, cx| j.cor_escrita(cx)),
+            cx.observe(&campos.fonte, |j, _, cx| j.fonte_escrita(cx)),
             cx.subscribe(&campos.mensagem, |j, _, _: &Enviou, cx| j.dizer(cx)),
             cx.observe_self(|j, _| {
                 let e = j.na_bandeja();
@@ -305,6 +326,10 @@ impl Janela {
             conta,
             cores,
             escuro,
+            temas,
+            imagem_do_tema: None,
+            imagem_de: None,
+            editor: None,
             pagina: Pagina::Inicio,
             salas: Salas::Buscando,
             dialogo: None,
@@ -347,6 +372,10 @@ impl Janela {
         j.acompanhar_salas(cx);
         j.renovar_conta(cx);
         j.acompanhar_versoes(cx);
+        j.acompanhar_temas(cx);
+        if j.g.tema.is_some() {
+            j.pintar(cx);
+        }
         let esta = env!("CARGO_PKG_VERSION");
         if j.g.versao != esta {
             if !std::mem::replace(&mut j.g.versao, esta.into()).is_empty() {
@@ -407,7 +436,7 @@ impl Janela {
     }
 
     fn seguir_o_sistema(&mut self, a: WindowAppearance, cx: &mut Context<Self>) {
-        if self.g.escuro.is_none() && self.escuro != sistema_escuro(a) {
+        if self.g.escuro.is_none() && !self.com_tema() && self.escuro != sistema_escuro(a) {
             self.escuro = !self.escuro;
             self.pintar(cx);
         }
@@ -531,6 +560,16 @@ impl Janela {
     }
 
     fn aviso(&mut self, a: Aviso, cx: &mut Context<Self>) {
+        if let Aviso::Saude(s) = a {
+            // Só aparece no volume de uma pessoa: fora dali não vale redesenhar.
+            if matches!(self.dialogo, Some(Dialogo::Volume(_))) {
+                cx.notify();
+            }
+            if let Some(ch) = &mut self.ch {
+                ch.saude = s;
+            }
+            return;
+        }
         cx.notify();
         if let Aviso::Recado(r) = a {
             return self.recado(r, cx);
@@ -629,7 +668,7 @@ impl Janela {
             }
             Aviso::Parceiro(p, imagem) => self.mostrar_parceiro(p, imagem, cx),
             Aviso::Fora(motivo) => self.fora(&motivo, cx),
-            Aviso::Recado(_) => {}
+            Aviso::Recado(_) | Aviso::Saude(_) => {}
         }
     }
 
@@ -804,7 +843,17 @@ impl Janela {
     }
 
     pub fn pintar(&mut self, cx: &mut Context<Self>) {
-        self.cores = cores::paleta(self.escuro, if self.escuro { self.g.escura } else { self.g.clara });
+        let tema = self.tema_em_uso().cloned();
+        let e = tema.as_ref().map(|t| t.estilo.clone()).unwrap_or_default();
+        self.cores = match &tema {
+            Some(t) => t.cores,
+            None => cores::paleta(self.escuro, if self.escuro { self.g.escura } else { self.g.clara }),
+        };
+        if let Some(t) = tema {
+            self.escuro = t.escuro;
+        }
+        self.buscar_imagem_do_tema(&e, cx);
+        temas::vestir(e);
         let c = self.cores;
         for campo in self.campos.todos() {
             campo.update(cx, |x, cx| {
@@ -816,8 +865,12 @@ impl Janela {
     }
 
     pub fn trocar_tema(&mut self, escuro: bool, cx: &mut Context<Self>) {
+        if self.editor.is_some() {
+            return self.recado("Salve ou descarte o tema antes de trocar.", cx);
+        }
         self.escuro = escuro;
         self.g.escuro = Some(escuro);
+        self.g.tema = None;
         self.gravar();
         self.pintar(cx);
     }
@@ -908,6 +961,7 @@ impl Janela {
             grade: false,
             sons: HashMap::new(),
             extras: BTreeSet::new(),
+            saude: HashMap::new(),
             fechadas: BTreeSet::new(),
             pausa: None,
             entrada: None,
@@ -1080,7 +1134,7 @@ impl Janela {
         self.ch.as_ref().and_then(|c| c.no_ar.as_ref()).is_some_and(|n| {
             // Calar vale na hora; só pôr som em uma tela que começou sem ele precisa da troca.
             (n.som != SomDaTela::Nenhum || agora.som == SomDaTela::Nenhum)
-                && Envio { som: n.som, apps: n.apps.clone(), ..agora.clone() } == *n
+                && Envio { som: n.som, fora: n.fora.clone(), ..agora.clone() } == *n
         })
     }
 
@@ -1155,9 +1209,8 @@ impl Janela {
         Some(match e.som {
             _ if no_ar.som == SomDaTela::Nenhum => "nenhum".into(),
             SomDaTela::Nenhum => "nenhum".into(),
-            SomDaTela::Tudo => "todo o computador".into(),
-            SomDaTela::Apps if e.apps.is_empty() => "nenhum".into(),
-            SomDaTela::Apps => e.apps.iter().cloned().collect::<Vec<_>>().join(", "),
+            SomDaTela::Tudo if e.fora.is_empty() => "todo o computador".into(),
+            SomDaTela::Tudo => format!("tudo, menos {}", e.fora.iter().cloned().collect::<Vec<_>>().join(", ")),
         })
     }
 

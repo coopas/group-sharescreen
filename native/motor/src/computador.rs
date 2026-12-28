@@ -1,5 +1,5 @@
 //! O som que os outros programas tocam, sem o que este aqui toca: quem está na chamada não pode se
-//! ouvir de volta. A pessoa escolhe se vai tudo ou só alguns programas, e pode trocar no meio.
+//! ouvir de volta. Vai tudo, menos os programas que a pessoa tirar, e ela pode trocar no meio.
 
 use crate::Trancar;
 use crate::{
@@ -30,15 +30,17 @@ pub use windows::programas;
 pub enum Escolha {
     #[default]
     Tudo,
-    /// Só destes. Vale também para o que eles tocarem depois.
-    So(BTreeSet<String>),
+    /// Tudo, menos estes. Vale também para o que eles tocarem depois, e quem começar a tocar entra sozinho.
+    Menos(BTreeSet<String>),
+    Nada,
 }
 
 impl Escolha {
     fn leva(&self, programa: &str) -> bool {
         match self {
             Self::Tudo => true,
-            Self::So(s) => s.contains(programa),
+            Self::Menos(s) => !s.contains(programa),
+            Self::Nada => false,
         }
     }
 }
@@ -55,6 +57,9 @@ pub fn fonte() -> String {
 struct Aberto {
     programa: String,
     endereco: u64,
+    /// Os processos que abriram este, do mais perto ao mais longe. Só no Windows, onde a captura de um programa
+    /// leva junto o que ele abriu.
+    acima: Vec<u64>,
 }
 
 struct Mesa {
@@ -84,14 +89,51 @@ impl Mesa {
 
 fn quem_vai(abertos: &BTreeMap<u64, Aberto>, e: &Escolha) -> BTreeMap<u64, u64> {
     // O Windows sabe tirar só este programa do som inteiro: uma captura basta.
-    if cfg!(windows) && *e == Escolha::Tudo {
+    let tudo = match e {
+        Escolha::Tudo => true,
+        Escolha::Menos(s) => s.is_empty(),
+        Escolha::Nada => false,
+    };
+    if cfg!(windows) && tudo {
         return [(0, 0)].into();
+    }
+    if cfg!(windows) {
+        return sem_familia(abertos, e, std::process::id() as u64);
     }
     abertos
         .iter()
         .filter(|(_, a)| e.leva(&a.programa))
         .map(|(no, a)| (*no, a.endereco))
         .collect()
+}
+
+/// No Windows, capturar um programa captura também os que ele abriu. Quem abriu alguém que não pode ir, ou este app,
+/// fica de fora inteiro: melhor faltar um som do que vazar o que a pessoa tirou. E quem já vai dentro de outro não
+/// é capturado de novo, para não tocar em dobro.
+fn sem_familia(abertos: &BTreeMap<u64, Aberto>, e: &Escolha, eu: u64) -> BTreeMap<u64, u64> {
+    let mut proibidos: BTreeSet<u64> = nossos_pais(eu);
+    for a in abertos.values().filter(|a| !e.leva(&a.programa)) {
+        proibidos.insert(a.endereco);
+        proibidos.extend(&a.acima);
+    }
+    let vai: BTreeMap<u64, u64> = abertos
+        .iter()
+        // O que este app abriu também é dele.
+        .filter(|(_, a)| !proibidos.contains(&a.endereco) && !a.acima.contains(&eu))
+        // Um programa aberto por outro que foi tirado é outro programa, e continua indo.
+        .map(|(no, a)| (*no, a.endereco))
+        .collect();
+    let enderecos: BTreeSet<u64> = vai.values().copied().collect();
+    vai.into_iter().filter(|(no, _)| !abertos[no].acima.iter().any(|p| enderecos.contains(p))).collect()
+}
+
+/// Quem abriu este app, e ele mesmo.
+fn nossos_pais(eu: u64) -> BTreeSet<u64> {
+    #[cfg(windows)]
+    let acima = windows::acima(eu, &windows::pais());
+    #[cfg(not(windows))]
+    let acima: Vec<u64> = vec![];
+    acima.into_iter().chain([eu]).collect()
 }
 
 /// Acompanha quem começa e para de tocar, até ser solto.
@@ -320,7 +362,7 @@ mod linux {
             return Some(Mudanca::Parou(no));
         }
         let endereco = numero(&o["info"]["props"]["object.serial"])?;
-        Some(Mudanca::Toca(no, Aberto { programa, endereco }))
+        Some(Mudanca::Toca(no, Aberto { programa, endereco, acima: vec![] }))
     }
 
     #[cfg(test)]
@@ -331,7 +373,7 @@ mod linux {
         #[test]
         fn so_quem_toca_e_nao_somos_nos() {
             let o = |classe: &str, pid| json!({"id":7,"info":{"state":"running","props":{"media.class":classe,"object.serial":99,"application.process.id":pid,"application.name":"Jogo"}}});
-            let jogo = Aberto { programa: "Jogo".into(), endereco: 99 };
+            let jogo = Aberto { programa: "Jogo".into(), endereco: 99, acima: vec![] };
             assert_eq!(mudanca(&o("Stream/Output/Audio", 1), 5), Some(Mudanca::Toca(7, jogo)));
             assert_eq!(mudanca(&o("Stream/Output/Audio", 5), 5), None, "a própria chamada");
             assert_eq!(mudanca(&o("Stream/Input/Audio", 1), 5), None, "quem grava não toca");
@@ -365,6 +407,9 @@ mod windows {
                 IMMDeviceEnumerator, MMDeviceEnumerator, eRender,
             },
             System::{
+                Diagnostics::ToolHelp::{
+                    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+                },
                 Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx},
                 Threading::{
                     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
@@ -407,8 +452,37 @@ mod windows {
         Ok(Vigia)
     }
 
+    /// Quem abriu cada processo.
+    pub fn pais() -> BTreeMap<u64, u64> {
+        let mut pais = BTreeMap::new();
+        // SAFETY: `p` tem o tamanho declarado, e a lista é fechada aqui mesmo.
+        unsafe {
+            let Ok(lista) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return pais };
+            let mut p = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+            let mut ha = Process32FirstW(lista, &mut p).is_ok();
+            while ha {
+                pais.insert(p.th32ProcessID as u64, p.th32ParentProcessID as u64);
+                ha = Process32NextW(lista, &mut p).is_ok();
+            }
+            let _ = CloseHandle(lista);
+        }
+        pais
+    }
+
+    /// O Windows reaproveita números, então a corrente pode dar voltas: cada um conta uma vez.
+    pub fn acima(processo: u64, pais: &BTreeMap<u64, u64>) -> Vec<u64> {
+        let mut v = vec![];
+        let mut atual = processo;
+        while let Some(p) = pais.get(&atual).copied().filter(|p| *p != 0 && *p != processo && !v.contains(p)) {
+            v.push(p);
+            atual = p;
+        }
+        v
+    }
+
     fn sessoes() -> Result<BTreeMap<u64, Aberto>> {
         let mut abertos = BTreeMap::new();
+        let pais = pais();
         // SAFETY: chamadas COM comuns; cada interface se libera sozinha ao sair de escopo.
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -424,7 +498,8 @@ mod windows {
                         continue;
                     }
                     if let Some(programa) = nome(p) {
-                        abertos.insert(p as u64, Aberto { programa, endereco: p as u64 });
+                        let acima = acima(p as u64, &pais);
+                        abertos.insert(p as u64, Aberto { programa, endereco: p as u64, acima });
                     }
                 }
             }
@@ -463,14 +538,39 @@ mod testes {
         assert_eq!(f.hora(depois, 20), depois, "ficou calado: recomeça");
     }
 
+    fn aberto(p: &str, endereco: u64, acima: &[u64]) -> Aberto {
+        Aberto { programa: p.into(), endereco, acima: acima.into() }
+    }
+
+    fn menos(n: &[&str]) -> Escolha {
+        Escolha::Menos(n.iter().map(|n| (*n).into()).collect())
+    }
+
     #[test]
-    fn vai_so_quem_foi_escolhido() {
-        let a = |p: &str, endereco| Aberto { programa: p.into(), endereco };
-        let abertos = [(1, a("Jogo", 11)), (2, a("Discord", 12)), (3, a("Jogo", 13))].into();
-        let so = |n: &[&str]| Escolha::So(n.iter().map(|n| (*n).into()).collect());
-        assert_eq!(quem_vai(&abertos, &so(&["Jogo"])), [(1, 11), (3, 13)].into());
-        assert!(quem_vai(&abertos, &so(&[])).is_empty());
-        let tudo = quem_vai(&abertos, &Escolha::Tudo).len();
-        assert_eq!(tudo, if cfg!(windows) { 1 } else { 3 });
+    fn vai_tudo_menos_quem_foi_tirado() {
+        let abertos = [(1, aberto("Jogo", 11, &[])), (2, aberto("Discord", 12, &[])), (3, aberto("Jogo", 13, &[]))].into();
+        assert_eq!(quem_vai(&abertos, &menos(&["Discord"])), [(1, 11), (3, 13)].into());
+        assert!(quem_vai(&abertos, &Escolha::Nada).is_empty());
+        for tudo in [Escolha::Tudo, menos(&[])] {
+            assert_eq!(quem_vai(&abertos, &tudo).len(), if cfg!(windows) { 1 } else { 3 });
+        }
+    }
+
+    #[test]
+    fn quem_foi_tirado_nao_vaza_por_quem_o_abriu() {
+        // O Explorer (5) abriu o jogo, o Discord e este app (900).
+        let abertos = [
+            (5, aberto("Explorer", 5, &[1])),
+            (11, aberto("Jogo", 11, &[5, 1])),
+            (12, aberto("Discord", 12, &[5, 1])),
+            (13, aberto("Jogo", 13, &[11, 5, 1])),
+            (14, aberto("Verificação", 14, &[900, 5, 1])),
+        ]
+        .into();
+        let vai = sem_familia(&abertos, &menos(&["Discord"]), 900);
+        assert_eq!(vai, [(11, 11)].into(), "o 13 já vai dentro do 11, e o Explorer levaria o Discord junto");
+        // Tirar quem abriu não tira o que foi aberto por ele.
+        assert_eq!(sem_familia(&abertos, &menos(&["Explorer"]), 900), [(11, 11), (12, 12)].into());
+        assert!(sem_familia(&abertos, &Escolha::Nada, 900).is_empty());
     }
 }

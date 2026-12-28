@@ -2,7 +2,7 @@
 
 use crate::Trancar;
 use crate::{
-    encoder::{acertar_relogio, vigiar},
+    encoder::{ACABOU, Parou, acertar_relogio, vigiar},
     proto::{Candidato, Midia, Papel, Tipo},
     sessao::Sessao,
 };
@@ -21,6 +21,10 @@ pub struct Ice {
     /// Só aceita caminho pelo TURN. Serve para provar que ele funciona.
     pub so_turn: bool,
 }
+
+/// Quanto o sistema guarda do que chega e do que sai enquanto o app não é atendido. O Windows dá 64 KB: menos que
+/// uma imagem inteira, e com um jogo ocupando o computador o resto se perde.
+const GUARDA: i32 = 2 << 20;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Estado {
@@ -41,6 +45,7 @@ pub struct Conexao {
     pub webrtc: gst::Element,
     remoto: Mutex<Remoto>,
     estado: watch::Receiver<Estado>,
+    parou: Parou,
 }
 
 impl Conexao {
@@ -49,7 +54,7 @@ impl Conexao {
         gst::init()?;
         let pipeline = gst::Pipeline::new();
         acertar_relogio(&pipeline);
-        vigiar(&pipeline, "conexão");
+        let parou = vigiar(&pipeline, "conexão");
         let webrtc = gst::ElementFactory::make("webrtcbin")
             .property_from_str("bundle-policy", "max-bundle")
             .build()?;
@@ -103,6 +108,7 @@ impl Conexao {
             webrtc,
             remoto: Default::default(),
             estado,
+            parou,
         })
     }
 
@@ -149,6 +155,30 @@ impl Conexao {
         self.estado.clone()
     }
 
+    /// Por que o caminho da mídia parou por dentro, se parou: a conexão continua de pé, mas nada mais anda.
+    /// O fim comum não conta: quem transmite parou, ou vai mandar outra oferta.
+    pub fn quebrou(&self) -> Option<String> {
+        self.parou.get().filter(|m| *m != ACABOU).cloned()
+    }
+
+    /// Aumenta o espaço do sistema para esta conexão. Só vale depois de ligada, quando o soquete é conhecido.
+    pub fn alargar(&self) {
+        if let Some(t) = self.transporte() {
+            t.set_property("receive-buffer-size", GUARDA);
+            t.set_property("send-buffer-size", GUARDA);
+        }
+    }
+
+    fn transporte(&self) -> Option<gst_webrtc::WebRTCICETransport> {
+        let t = self
+            .webrtc
+            .pads()
+            .into_iter()
+            .next()?
+            .property::<Option<gst_webrtc::WebRTCRTPTransceiver>>("transceiver")?;
+        t.sender()?.transport()?.transport()
+    }
+
     /// O endereço deste computador que a conexão usa agora.
     pub fn endereco(&self) -> Option<IpAddr> {
         let c = self.daqui()?;
@@ -164,17 +194,7 @@ impl Conexao {
 
     /// Tipo, endereço e endereço relacionado do candidato em uso.
     fn daqui(&self) -> Option<(String, Option<String>, Option<String>)> {
-        let t = self
-            .webrtc
-            .pads()
-            .into_iter()
-            .next()?
-            .property::<Option<gst_webrtc::WebRTCRTPTransceiver>>("transceiver")?;
-        let par = t
-            .sender()?
-            .transport()?
-            .transport()?
-            .selected_candidate_pair()?;
+        let par = self.transporte()?.selected_candidate_pair()?;
         let c = par.local()?.stats()?;
         Some((
             c.type_()?.to_owned(),

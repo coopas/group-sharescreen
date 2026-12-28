@@ -11,14 +11,15 @@ use motor::{
     encoder::{Fonte, FonteAudio, Previa},
     niveis::{Codec, Nivel, por_nome},
     proto::{Mensagem, ParaServidor, Pessoa},
-    receptor::{Imagem, Plateia},
+    receptor::{Imagem, Numeros, Plateia},
     saida::{Destino, Saida},
+    saude::{self, Saude},
     sessao::{Captcha, Config, Evento, Sessao, Tempos},
     transmissao::{Opcoes, Transmissao},
 };
 use std::{
     path::PathBuf,
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, VecDeque},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -32,6 +33,11 @@ const TROCA_MAX: Duration = Duration::from_secs(8);
 /// Quanto cada parceiro fica, como no site.
 const TROCA_PARCEIRO: Duration = Duration::from_secs(180);
 const PRIMEIRO_PARCEIRO: Duration = Duration::from_secs(20);
+/// De quanto em quanto tempo se olha como a imagem chega, e quantas vezes seguidas contam juntas.
+const EXAME: Duration = Duration::from_secs(2);
+const EXAMES: usize = 6;
+/// Um resumo no diário, para entender depois o que alguém contar.
+const RESUMO: Duration = Duration::from_secs(60);
 /// Nome da imagem do anúncio da pausa entre os quadros.
 pub const PAUSA: &str = "pausa";
 /// E o da própria tela. O número que o servidor nos dá muda quando a conexão volta; este não.
@@ -88,6 +94,8 @@ pub enum Aviso {
     Entrou { eu: String },
     Pessoas(Vec<Pessoa>),
     Falando(BTreeSet<String>),
+    /// Como cada imagem à vista está chegando.
+    Saude(HashMap<(String, &'static str), Saude>),
     /// Segunda tela, outra câmera, arquivo tocando: pessoa e canal.
     Extras(BTreeSet<(String, &'static str)>),
     Conversa(Vec<Mensagem>),
@@ -173,6 +181,7 @@ struct Gate {
 }
 
 struct Chamada {
+    _atento: motor::atento::Atento,
     s: Sessao,
     eventos: mpsc::Receiver<Evento>,
     ramos: Vec<mpsc::Sender<Evento>>,
@@ -195,6 +204,9 @@ struct Chamada {
     cabem: HashMap<(String, &'static str), (u32, u32)>,
     previa: Previa,
     energias: HashMap<String, f64>,
+    exames: HashMap<(String, &'static str), VecDeque<(Instant, Numeros)>>,
+    proximo_exame: Instant,
+    proximo_resumo: Instant,
     falando: BTreeSet<String>,
     extras: BTreeSet<(String, &'static str)>,
     anuncio: bool,
@@ -381,13 +393,13 @@ impl Centro {
         plateia.mostrar_em(Arc::new(move |id, canal, i| quadros.por(id, canal, i)));
         let quadros = self.quadros.clone();
         self.c = Some(Chamada {
+            _atento: motor::atento::Atento::novo(),
             s,
             eventos,
             ramos: vec![ramo],
             plateia,
             _saida: saida,
             ice,
-
             eu: String::new(),
             pessoas: vec![],
             mic: None,
@@ -401,6 +413,9 @@ impl Centro {
             cabem: HashMap::new(),
             previa: Arc::new(move |i| quadros.por(EU, "screen", i)),
             energias: HashMap::new(),
+            exames: HashMap::new(),
+            proximo_exame: Instant::now() + EXAME,
+            proximo_resumo: Instant::now() + RESUMO,
             falando: BTreeSet::new(),
             extras: BTreeSet::new(),
             anuncio: false,
@@ -482,7 +497,7 @@ impl Centro {
                 let nivel = por_nome(&t.nivel).unwrap_or(por_nome("1080p60").expect("nível"));
                 let novo = c.som_novo.take().filter(|_| t.som.is_some());
                 let som = match &novo {
-                    Some(e) => Some(e.clone().unwrap_or(Escolha::So(Default::default()))),
+                    Some(e) => Some(e.clone().unwrap_or(Escolha::Nada)),
                     None => t.som,
                 };
                 let som = som.map(|e| if teste { FonteAudio::Teste } else { FonteAudio::Sistema(e) });
@@ -665,6 +680,10 @@ impl Centro {
             c.falando = falando.clone();
             avisos.push(Aviso::Falando(falando));
         }
+        if Instant::now() >= c.proximo_exame {
+            c.proximo_exame = Instant::now() + EXAME;
+            avisos.push(Aviso::Saude(c.examinar()));
+        }
         if let Some(g) = &mut c.gate {
             let mut passou = g.desde.elapsed();
             if let Some(v) = &g.video {
@@ -786,6 +805,43 @@ impl Chamada {
             }
             self.plateia.qualidade(id, canal, nivel_para(*a), !visivel);
         }
+    }
+
+    /// Compara o que chegou de cada imagem à vista nos últimos segundos.
+    fn examinar(&mut self) -> HashMap<(String, &'static str), Saude> {
+        let agora = Instant::now();
+        let resumir = agora >= self.proximo_resumo;
+        if resumir {
+            self.proximo_resumo = agora + RESUMO;
+        }
+        let mut saude = HashMap::new();
+        let vistas = self.cabem.iter().filter(|((id, _), (_, a))| *a > 0 && id != EU);
+        let mut exames = HashMap::new();
+        for (chave, (_, altura)) in vistas {
+            let Some(n) = self.plateia.numeros(&chave.0, chave.1) else { continue };
+            let mut l = self.exames.remove(chave).unwrap_or_default();
+            // Conexão refeita recomeça a conta.
+            if l.back().is_some_and(|(_, v)| v.pacotes > n.pacotes) {
+                l.clear();
+            }
+            l.push_back((agora, n));
+            if l.len() > EXAMES {
+                l.pop_front();
+            }
+            let (de, antes) = &l[0];
+            if let Some(s) = saude::comparar(antes, &l[l.len() - 1].1, agora - *de, *altura) {
+                if resumir {
+                    motor::anota!(
+                        "{}: {}p, {:.0} quadros/s, {:.1} Mbps, {} faltas, {}, {:?}",
+                        chave.1, s.altura, s.quadros, s.mbps, s.faltas, s.decodificador, s.lado
+                    );
+                }
+                saude.insert(chave.clone(), s);
+            }
+            exames.insert(chave.clone(), l);
+        }
+        self.exames = exames;
+        saude
     }
 
     fn ouvir(&mut self) -> BTreeSet<String> {

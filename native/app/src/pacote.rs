@@ -62,6 +62,18 @@ pub fn abrir(url: &str, cx: &gpui::App) {
     cx.open_url(url);
 }
 
+/// Mostra uma pasta no gerenciador de arquivos.
+pub fn abrir_pasta(p: &Path, cx: &gpui::App) {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os(NOSSAS[0]).is_some() {
+        let mut c = std::process::Command::new("xdg-open");
+        limpar(c.arg(p));
+        std::thread::spawn(move || c.status().inspect_err(|e| motor::anota!("xdg-open: {e}")));
+        return;
+    }
+    cx.open_with_system(p);
+}
+
 #[cfg(test)]
 mod testes {
     use super::*;

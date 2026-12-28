@@ -7,6 +7,7 @@ mod bandeja;
 mod campo;
 mod captcha;
 mod cores;
+mod editor;
 mod guardado;
 mod janela;
 mod pacote;
@@ -14,6 +15,7 @@ mod perfil;
 mod sala;
 mod sons;
 mod telas;
+mod temas;
 mod vida;
 
 use gpui::{AppContext, AsyncApp, QuitMode};

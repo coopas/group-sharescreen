@@ -373,6 +373,16 @@ const LEITURAS: &[Leitura] = &[
     },
 ];
 
+/// O do processador, para quando o da placa quebra.
+pub fn leitura_reserva() -> &'static Leitura {
+    let da_placa = |l: &&Leitura| l.recurso.is_some() || l.decodificador.starts_with("va");
+    LEITURAS
+        .iter()
+        .filter(|l| !da_placa(l))
+        .find(|l| gst::ElementFactory::find(l.decodificador).is_some())
+        .unwrap_or(&LEITURAS[LEITURAS.len() - 1])
+}
+
 pub fn leitura() -> &'static Leitura {
     let pedida = std::env::var("GOLIVE_DECODIFICADOR").ok();
     let mut ha = LEITURAS

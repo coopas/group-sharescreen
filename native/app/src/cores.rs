@@ -2,7 +2,7 @@
 
 use gpui::{Background, Hsla, Rgba, linear_color_stop, linear_gradient};
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Cores {
     pub fundo: [Hsla; 2],
     pub painel: [Hsla; 2],
@@ -24,6 +24,16 @@ pub struct Cores {
     pub perigo: Hsla,
     pub ok: Hsla,
     pub sombra: Hsla,
+    /// A borda de quem está falando.
+    pub fala: Hsla,
+    /// Atrás dos vídeos, onde a imagem não alcança.
+    pub video: Hsla,
+    /// O fundo dos nomes e botões por cima dos vídeos, e o texto deles.
+    pub sobre_video: Hsla,
+    pub texto_video: Hsla,
+    pub alerta_video: Hsla,
+    /// Escurece a janela atrás de um diálogo.
+    pub veu: Hsla,
 }
 
 struct Paleta {
@@ -126,6 +136,74 @@ pub fn oklch(l: f32, c: f32, h: f32, a: f32) -> Hsla {
     .into()
 }
 
+/// O que é igual em todas as paletas; só um tema da pessoa muda.
+fn de_toda_paleta() -> Cores {
+    let n = gpui::transparent_black();
+    Cores {
+        fundo: [n; 2],
+        painel: [n; 2],
+        folha: [n; 2],
+        tinta: n,
+        suave: n,
+        fraca: n,
+        linha: n,
+        cartao: n,
+        borda: n,
+        ficha: n,
+        campo: n,
+        destaque: n,
+        no_destaque: n,
+        destaque_leve: n,
+        destaque_texto: n,
+        mata: n,
+        noite: n,
+        perigo: n,
+        ok: n,
+        sombra: n,
+        fala: gpui::hsla(0.4, 0.7, 0.45, 1.),
+        video: gpui::black(),
+        sobre_video: gpui::hsla(0., 0., 0., 0.68),
+        texto_video: gpui::white(),
+        alerta_video: gpui::hsla(0.02, 0.75, 0.42, 0.95),
+        veu: gpui::hsla(0.05, 0.3, 0.06, 0.42),
+    }
+}
+
+/// Uma paleta inteira a partir de uma cor de destaque.
+pub fn da_cor(escuro: bool, destaque: Hsla) -> Cores {
+    let (l, c, h) = para_oklch(destaque);
+    let k = if c < 0.02 { 0. } else { 1. };
+    let l = if escuro { l.clamp(0.76, 0.94) } else if l > 0.68 { l.max(0.8) } else { l.min(0.52) };
+    let p = Paleta { nome: "", h, k, a: (l, c, h), h1: h - 30., h2: h + 45., preto: false };
+    if escuro { escura(&p) } else { clara(&p) }
+}
+
+fn linear(v: f32) -> f32 {
+    if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+}
+
+fn para_oklch(c: Hsla) -> (f32, f32, f32) {
+    let c: Rgba = c.into();
+    let (r, g, b) = (linear(c.r), linear(c.g), linear(c.b));
+    let l = (0.412_221_46 * r + 0.536_332_55 * g + 0.051_445_995 * b).cbrt();
+    let m = (0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b).cbrt();
+    let s = (0.088_302_46 * r + 0.281_718_85 * g + 0.629_978_7 * b).cbrt();
+    let x = 1.977_998_5 * l - 2.428_592_2 * m + 0.450_593_7 * s;
+    let y = 0.025_904_037 * l + 0.782_771_77 * m - 0.808_675_77 * s;
+    (0.210_454_26 * l + 0.793_617_8 * m - 0.004_072_047 * s, x.hypot(y), y.atan2(x).to_degrees().rem_euclid(360.))
+}
+
+fn luz(c: Hsla) -> f32 {
+    let c: Rgba = c.into();
+    0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
+}
+
+/// De 1 a 21. Texto comum precisa de 4,5 para ser lido por todos.
+pub fn contraste(a: Hsla, b: Hsla) -> f32 {
+    let (a, b) = (luz(a), luz(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
 fn pessego() -> Cores {
     Cores {
         fundo: [hex(0xc9c3c0), hex(0xe3d3c6)],
@@ -148,6 +226,7 @@ fn pessego() -> Cores {
         perigo: hex(0xb3261e),
         ok: hex(0x17693a),
         sombra: hexa(0x2d180f38),
+        ..de_toda_paleta()
     }
 }
 
@@ -173,6 +252,7 @@ fn brasa() -> Cores {
         perigo: hex(0xff7a6e),
         ok: hex(0x4cc483),
         sombra: hexa(0x00000099),
+        ..de_toda_paleta()
     }
 }
 
@@ -201,6 +281,7 @@ fn clara(p: &Paleta) -> Cores {
         perigo: hex(0xb3261e),
         ok: hex(0x17693a),
         sombra: oklch(0.25, 0.05 * p.k, p.h, 0.24),
+        ..de_toda_paleta()
     }
 }
 
@@ -230,23 +311,13 @@ fn escura(p: &Paleta) -> Cores {
         perigo: hex(0xff7a6e),
         ok: hex(0x4cc483),
         sombra: hexa(0x00000099),
+        ..de_toda_paleta()
     }
 }
 
 #[cfg(test)]
 mod testes {
     use super::*;
-
-    fn luz(c: Hsla) -> f32 {
-        let c: Rgba = c.into();
-        let l = |v: f32| if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
-        0.2126 * l(c.r) + 0.7152 * l(c.g) + 0.0722 * l(c.b)
-    }
-
-    fn contraste(a: Hsla, b: Hsla) -> f32 {
-        let (a, b) = (luz(a), luz(b));
-        (a.max(b) + 0.05) / (a.min(b) + 0.05)
-    }
 
     #[test]
     fn todo_texto_se_le_nas_24_paletas() {
@@ -260,6 +331,20 @@ mod testes {
                     assert!(contraste(c.destaque_texto, fundo) >= 4.5, "{quem}: destaque_texto");
                 }
                 assert!(contraste(c.no_destaque, c.destaque) >= 4.5, "{quem}: botão {}", contraste(c.no_destaque, c.destaque));
+            }
+        }
+    }
+
+    #[test]
+    fn paleta_de_qualquer_cor_se_le() {
+        for escuro in [false, true] {
+            for h in 0..12 {
+                for l in [0.1, 0.35, 0.5, 0.65, 0.9] {
+                    let c = da_cor(escuro, gpui::hsla(h as f32 / 12., 0.9, l, 1.));
+                    assert!(contraste(c.tinta, c.folha[1]) >= 7. && contraste(c.fraca, c.folha[1]) >= 4.5);
+                    let b = contraste(c.no_destaque, c.destaque);
+                    assert!(b >= 4., "escuro {escuro}, matiz {h}, luz {l}: botão {b}");
+                }
             }
         }
     }

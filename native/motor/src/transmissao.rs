@@ -402,6 +402,7 @@ impl Sala {
         self.trocou_de_rede(agora);
         for (id, q) in &mut self.pessoas {
             match &mut q.vez {
+                Vez::Aberta(a) if a.e.quebrou() => q.refazer(),
                 Vez::Aberta(a) => match a.e.estado() {
                     Estado::Ligado => {
                         q.falhas = 0;
@@ -492,6 +493,7 @@ impl Aberta {
     fn cuidar(&mut self, ad: &mut Adaptacao, anuncio: bool, agora: Instant) {
         if self.aplicado.is_none() {
             ad.conectou(agora.into_std());
+            self.e.alargar();
             (self.amostra, self.pedidos) = (agora, self.e.pedidos_de_imagem());
         } else if agora >= self.amostra + AMOSTRA {
             let pedidos = self.e.pedidos_de_imagem();

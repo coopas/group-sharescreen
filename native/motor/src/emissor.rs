@@ -24,7 +24,11 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::{sync::watch, task::JoinHandle, time::sleep};
+use tokio::{
+    sync::{Notify, watch},
+    task::JoinHandle,
+    time::timeout,
+};
 
 pub(crate) const TWCC: &str =
     "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01";
@@ -33,7 +37,8 @@ pub(crate) const TWCC: &str =
 /// chegar pioraria a imagem de todos.
 const BANDA_INICIAL: u32 = 8_000;
 const REENVIO_MS: u32 = 500;
-const ESPIAR: Duration = Duration::from_millis(4);
+/// O envio avisa quando esvazia; isto é só para o aviso que se perder.
+const ESPIAR: Duration = Duration::from_millis(50);
 const BANDA_MAX: u32 = 20_000;
 
 pub struct Emissor {
@@ -160,6 +165,14 @@ impl Emissor {
 
     pub fn estado(&self) -> Estado {
         self.c.estado()
+    }
+
+    pub fn quebrou(&self) -> bool {
+        self.c.quebrou().is_some()
+    }
+
+    pub fn alargar(&self) {
+        self.c.alargar();
     }
 
     /// Quantas vezes a pessoa perdeu imagem e pediu para recomeçar.
@@ -289,13 +302,23 @@ async fn alimentar(a: Arc<Assinatura>, entrada: gst_app::AppSrc) {
     let Ok(q) = fila.recv_async().await else {
         return;
     };
+    // Olhar de tempos em tempos custava até 31 ms por quadro no Windows, cujo relógio anda de 15,6 em 15,6: a 60
+    // quadros por segundo a fila crescia sozinha.
+    let saiu = Arc::new(Notify::new());
+    if let Some(p) = entrada.static_pad("src") {
+        let saiu = saiu.clone();
+        p.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+            saiu.notify_one();
+            gst::PadProbeReturn::Ok
+        });
+    }
     let _ = entrada.push_buffer(q.dados);
     a.pausar(true);
     while fila.try_recv().is_ok() {}
     while let Ok(q) = {
         // Quem espera fica na nossa fila, onde um quadro inteiro novo dispensa os velhos.
         while entrada.property::<u64>("current-level-buffers") > 0 {
-            sleep(ESPIAR).await;
+            let _ = timeout(ESPIAR, saiu.notified()).await;
         }
         fila.recv_async().await
     } {
