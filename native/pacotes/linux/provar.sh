@@ -43,7 +43,7 @@ fi
 # Um tema com código que não deixa botão nenhum: Ctrl+Shift+T tem de tirar.
 kill $app 2>/dev/null; wait $app 2>/dev/null
 c=$HOME/.config/golive-rust; t=$c/temas/prova; mkdir -p $t
-echo '{"nome":"Prova"}' >$t/tema.json
+echo '{"nome":"Prova","base":"escuro","cores":{}}' >$t/tema.json
 echo 'fn desenhar_tela(g) { texto("sem botões " + g.versao, #{ tamanho: 40 }) }' >$t/tela.rhai
 echo '{"nome":"Prova","tema":"prova/tema","sons":false}' >$c/preferencias.json
 GOLIVE_TESTE=1 GOLIVE_URL=ws://127.0.0.1:9/ws golive-rust >/tmp/app.log 2>&1 & app=$!
@@ -51,4 +51,4 @@ sleep 8
 grep -qx 'Tudo certo.' $t/erros.txt && echo "ok: tema com código" || { echo "FALHOU: tema com código"; cat $t/erros.txt; }
 import -window root "/prova/$ID-$VERSION_ID-tema.png" 2>/dev/null; chmod 666 /prova/*.png
 xdotool mousemove 600 300 click 1; sleep .5; xdotool key ctrl+shift+t; sleep 2
-grep -q 'prova/tema' $c/preferencias.json && echo "FALHOU: Ctrl+Shift+T" || echo "ok: Ctrl+Shift+T"
+grep -q 'prova/tema' $c/preferencias.json && echo "FALHOU: Ctrl+Shift+T" || { grep -q '"tema"' $c/preferencias.json && echo "ok: Ctrl+Shift+T"; }
