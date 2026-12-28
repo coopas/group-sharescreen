@@ -237,6 +237,7 @@ static PROVADOR: OnceLock<PathBuf> = OnceLock::new();
 static ESCOLHIDA: Mutex<Option<(Option<String>, Option<&'static Placa>)>> = Mutex::new(None);
 static PEDIDA: Mutex<Option<String>> = Mutex::new(None);
 const PROVAR: &str = "--provar-codificador";
+const PROVAR_LEITURA: &str = "--provar-decodificador";
 
 /// Um driver quebrado pode fechar o programa que o testa. Com isto, quem fecha é um filho, não o app.
 pub fn provar_fora(exe: PathBuf) {
@@ -245,13 +246,17 @@ pub fn provar_fora(exe: PathBuf) {
 
 /// Se este processo é o filho da prova, prova e devolve o código de saída. Chame no começo do programa.
 pub fn sou_a_prova(mut args: impl Iterator<Item = String>) -> Option<u8> {
-    if args.next()? != PROVAR {
+    let o_que = args.next()?;
+    if o_que != PROVAR && o_que != PROVAR_LEITURA {
         return None;
     }
     let nome = args.next()?;
-    let r = gst::init().map_err(Into::into).and_then(|()| {
+    let r = if o_que == PROVAR_LEITURA {
+        let l = nome.parse::<usize>().ok().and_then(|i| LEITURAS.get(i)).context("não conheço");
+        gst::init().map_err(Into::into).and_then(|()| l?.funciona())
+    } else { gst::init().map_err(Into::into).and_then(|()| {
         CANDIDATAS.iter().find(|p| p.codificador == nome).context("não conheço")?.funciona()
-    });
+    }) };
     if let Err(e) = &r {
         let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("{e:#}").as_bytes());
     }
@@ -260,9 +265,20 @@ pub fn sou_a_prova(mut args: impl Iterator<Item = String>) -> Option<u8> {
 
 fn provar(p: &Placa) -> Result<()> {
     gst::ElementFactory::find(p.codificador).context("não há")?;
-    let Some(exe) = PROVADOR.get() else { return p.funciona() };
+    fora(PROVAR, p.codificador).unwrap_or_else(|| p.funciona())
+}
+
+/// Prova em outro programa. Vazio quando não há qual.
+fn fora(o_que: &str, qual: &str) -> Option<Result<()>> {
+    PROVADOR.get().map(|exe| esperar(exe, o_que, qual))
+}
+
+fn esperar(exe: &PathBuf, o_que: &str, qual: &str) -> Result<()> {
+    // Uma de cada vez: com a placa ocupada, um codificador bom recusa os primeiros quadros e pareceria quebrado.
+    static VEZ: Mutex<()> = Mutex::new(());
+    let _so_eu = VEZ.trancar();
     let mut f = Command::new(exe)
-        .args([PROVAR, p.codificador])
+        .args([o_que, qual])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -362,11 +378,26 @@ const LEITURAS: &[Leitura] = &[
         recurso: Some("memory:D3D11Memory"),
         descer: "! d3d11download ",
     },
+    // O Direct3D 12 reduz por um programa nosso na placa, sem o redutor do driver: em AMD é a primeira tentativa.
+    #[cfg(windows)]
+    Leitura {
+        decodificador: "d3d12h264dec",
+        converter: "d3d12convert",
+        recurso: Some("memory:D3D12Memory"),
+        descer: "! d3d12download ",
+    },
     // Em placa AMD: o redutor do driver (VideoProcessorBlt) derruba o app. A placa decodifica e o processador reduz.
     #[cfg(windows)]
     Leitura {
         decodificador: "d3d11h264dec",
         converter: "d3d11download ! videoconvertscale n-threads=2",
+        recurso: None,
+        descer: "",
+    },
+    #[cfg(windows)]
+    Leitura {
+        decodificador: "d3d12h264dec",
+        converter: "d3d12download ! videoconvertscale n-threads=2",
         recurso: None,
         descer: "",
     },
@@ -415,6 +446,7 @@ fn fabricante() -> u32 {
 
 /// O redutor da placa só serve onde o driver o aguenta.
 fn serve(l: &Leitura, fabricante: impl Fn() -> u32) -> bool {
+    // Fora da AMD, o Direct3D 12 fica para quando o 11 falha.
     l.decodificador != "d3d11h264dec" || l.recurso.is_none() == (fabricante() == AMD)
 }
 
@@ -428,16 +460,112 @@ pub fn leitura_reserva() -> &'static Leitura {
         .unwrap_or(&LEITURAS[LEITURAS.len() - 1])
 }
 
+/// O primeiro que acerta as cores de um vídeo conhecido. Um driver pode entregar todos os quadros no tempo certo, sem
+/// erro nenhum, e todos pretos: foi assim em uma RX 7800 XT.
 pub fn leitura() -> &'static Leitura {
+    static ESCOLHIDA: OnceLock<&'static Leitura> = OnceLock::new();
     if SEM_PLACA.load(Relaxed) {
         return leitura_reserva();
     }
-    let pedida = std::env::var("GOLIVE_DECODIFICADOR").ok();
-    let mut ha = LEITURAS
-        .iter()
-        .filter(|l| pedida.as_deref().is_none_or(|q| q == l.decodificador));
-    ha.find(|l| gst::ElementFactory::find(l.decodificador).is_some() && serve(l, fabricante))
-        .unwrap_or(&LEITURAS[LEITURAS.len() - 1])
+    ESCOLHIDA.get_or_init(|| {
+        if gst::init().is_err() {
+            return leitura_reserva();
+        }
+        let pedida = std::env::var("GOLIVE_DECODIFICADOR").ok();
+        let certa = LEITURAS.iter().enumerate().find(|(i, l)| {
+            if pedida.as_deref().is_some_and(|q| q != l.decodificador)
+                || gst::ElementFactory::find(l.decodificador).is_none()
+                || !serve(l, fabricante)
+            {
+                return false;
+            }
+            let nome = format!("{} ! {}", l.decodificador, l.converter);
+            match fora(PROVAR_LEITURA, &i.to_string()).unwrap_or_else(|| l.funciona()) {
+                Ok(()) => {
+                    crate::anota!("decodifica com {nome}");
+                    true
+                }
+                Err(e) => {
+                    crate::anota!("decodificador {nome}: {e:#}");
+                    false
+                }
+            }
+        });
+        certa.map_or_else(leitura_reserva, |(_, l)| l)
+    })
+}
+
+/// Barras de cor em 1080p, 720p e 576p, dez quadros de cada, como sai do codificador de uma placa.
+const BARRAS: &[u8] = include_bytes!("../provas/barras.h264");
+const QUADROS: usize = 30;
+/// Vermelho, verde e azul de cada barra, da esquerda para a direita.
+const CORES: [[u8; 3]; 7] =
+    [[245, 245, 245], [245, 245, 0], [0, 245, 245], [0, 245, 0], [245, 0, 245], [245, 0, 0], [0, 0, 245]];
+
+/// As barras ocupam dois terços da altura. Olhar muitas linhas pega também a imagem torta.
+fn conferir(i: &crate::receptor::Imagem) -> Result<()> {
+    let (l, a) = (i.largura as usize, i.altura as usize);
+    for linha in 0..40 {
+        let y = a * (2 + linha * 3 / 2) / 100;
+        for (b, cor) in CORES.iter().enumerate() {
+            let p = (y * l + l * (2 * b + 1) / 14) * 4;
+            let veio = i.bgra.get(p..p + 3).map(|p| [p[2], p[1], p[0]]).context("faltou imagem")?;
+            // Folgado: sem dizerem qual é o padrão de cor, cada decodificador adivinha o seu.
+            if veio.iter().zip(cor).any(|(v, c)| v.abs_diff(*c) > 90) {
+                let preta = i.bgra.chunks_exact(4).all(|p| p[..3] == [0, 0, 0]);
+                anyhow::bail!("{} em {l}x{a}, barra {b}, linha {y}: era {cor:?} e veio {veio:?}", if preta { "saiu preta" } else { "cor errada" });
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Leitura {
+    fn funciona(&self) -> Result<()> {
+        use gstreamer_app as gst_app;
+        let r = self.recurso.map(|r| format!("({r})")).unwrap_or_default();
+        let caps = |l: u32, a: u32| format!("video/x-raw{r},format=BGRA,width={l},height={a},pixel-aspect-ratio=1/1");
+        let p = gst::parse::launch(&format!(
+            "appsrc name=entra format=time caps=video/x-h264,stream-format=byte-stream,framerate=30/1 ! h264parse ! {} \
+             ! queue max-size-buffers=1 ! {} ! capsfilter name=tamanho caps={} {} ! appsink name=sai sync=false max-buffers=1",
+            self.decodificador,
+            self.converter,
+            caps(1378, 774),
+            self.descer
+        ))?
+        .downcast::<gst::Pipeline>()
+        .map_err(|_| anyhow::anyhow!("não é um pipeline"))?;
+        let pega = |n: &str| p.by_name(n).context("peça");
+        let entra = pega("entra")?.downcast::<gst_app::AppSrc>().map_err(|_| anyhow::anyhow!("entrada"))?;
+        let sai = pega("sai")?.downcast::<gst_app::AppSink>().map_err(|_| anyhow::anyhow!("saída"))?;
+        let tamanho = pega("tamanho")?;
+        p.set_state(gst::State::Playing)?;
+        entra.push_buffer(gst::Buffer::from_slice(BARRAS))?;
+        entra.end_of_stream()?;
+        let mut quantos = 0;
+        let r = loop {
+            let Some(q) = sai.try_pull_sample(gst::ClockTime::from_seconds(5)) else {
+                let erro = p.bus().and_then(|b| b.pop_filtered(&[gst::MessageType::Error]));
+                break match erro.as_ref().map(|m| m.view()) {
+                    Some(gst::MessageView::Error(e)) => Err(e.error().into()),
+                    // O decodificador pode segurar os últimos na troca de tamanho.
+                    _ if quantos + 3 >= QUADROS => Ok(()),
+                    _ => Err(anyhow::anyhow!("só saíram {quantos} quadros de {QUADROS}")),
+                };
+            };
+            let i = q.buffer().zip(q.caps()).and_then(|(b, c)| crate::receptor::copiar(b, c));
+            if let Err(e) = i.context("imagem ilegível").and_then(|i| conferir(&i)) {
+                break Err(e.context(format!("quadro {quantos}")));
+            }
+            quantos += 1;
+            // Como quando a pessoa muda o tamanho da janela.
+            if quantos == 5 {
+                tamanho.set_property("caps", caps(642, 362).parse::<gst::Caps>()?);
+            }
+        };
+        let _ = p.set_state(gst::State::Null);
+        r
+    }
 }
 
 #[cfg(test)]
@@ -476,6 +604,37 @@ mod testes {
         let fim = p.bus().unwrap().timed_pop_filtered(gst::ClockTime::from_seconds(20), &[gst::MessageType::Eos, gst::MessageType::Error]);
         let _ = p.set_state(gst::State::Null);
         assert!(matches!(fim.unwrap().view(), gst::MessageView::Eos(_)));
+    }
+
+    #[test]
+    fn todo_decodificador_daqui_acerta_as_cores() {
+        let _so_eu = crate::VEZ.lock().unwrap_or_else(|e| e.into_inner());
+        gst::init().unwrap();
+        for l in LEITURAS.iter().filter(|l| gst::ElementFactory::find(l.decodificador).is_some()) {
+            // As máquinas que testam o Windows não têm placa.
+            if cfg!(windows) && l.decodificador.starts_with("d3d") {
+                continue;
+            }
+            l.funciona().unwrap_or_else(|e| panic!("{}: {e:#}", l.decodificador));
+        }
+    }
+
+    #[test]
+    fn imagem_preta_ou_torta_nao_passa() {
+        let (l, a) = (700usize, 300usize);
+        let mut certa = vec![0; l * a * 4];
+        for (i, p) in certa.chunks_exact_mut(4).enumerate() {
+            let c = CORES[i % l / 100];
+            p.copy_from_slice(&[c[2], c[1], c[0], 255]);
+        }
+        let img = |bgra| crate::receptor::Imagem { largura: l as u32, altura: a as u32, bgra };
+        conferir(&img(certa.clone())).unwrap();
+        assert!(conferir(&img(vec![0; l * a * 4])).unwrap_err().to_string().contains("preta"));
+        let mut torta = certa.clone();
+        for y in 0..a {
+            torta[y * l * 4..(y + 1) * l * 4].rotate_left(y % l * 4);
+        }
+        assert!(conferir(&img(torta)).is_err());
     }
 
     #[test]

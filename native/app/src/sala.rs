@@ -1168,7 +1168,7 @@ mod testes {
         let e = Entrada { sala: "s".into(), nome: "Ana".into(), conta: None, confirmar: false, mic: false, pelo_servidor: false };
         pede.send(Pedido::Entrar(e)).ok().unwrap();
         let espera = async { while ouve.recv_async().await.unwrap() != Aviso::Fora("full".into()) {} };
-        tokio::time::timeout(Duration::from_secs(5), espera).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(20), espera).await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]

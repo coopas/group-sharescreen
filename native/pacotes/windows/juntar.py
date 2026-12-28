@@ -9,7 +9,7 @@ import sys
 import pefile
 
 PLUGINS = """app audiobuffersplit audioconvert audiomixer audioparsers audioresample audiotestsrc autodetect
-amfcodec coreelements d3d11 debug dtls isomp4 level matroska mediafoundation nice nvcodec openh264 opus opusparse pbtypes
+amfcodec coreelements d3d11 d3d12 debug dtls isomp4 level matroska mediafoundation nice nvcodec openh264 opus opusparse pbtypes
 playback qsv reqwest rsrtp rtp rtpmanager sctp srtp typefindfunctions videoconvertscale videoparsersbad videorate
 videotestsrc volume vpx wasapi2 webrtc webrtcdsp""".split()
 

@@ -407,6 +407,8 @@ impl Janela {
             motor::anota!("recebendo pelo processador: o driver de vídeo já caiu nesta versão");
             motor::placa::receber_sem_placa();
         }
+        // A prova leva um instante: feita agora, a primeira tela da chamada não espera por ela.
+        std::thread::spawn(|| motor::placa::leitura());
         // Só serve para voltar de uma queda: em outro fim, ninguém precisa saber onde a pessoa estava.
         if j.g.ultima.take().is_some() {
             j.gravar();
